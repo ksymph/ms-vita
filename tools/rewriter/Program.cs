@@ -13,6 +13,7 @@
 // Exit code 0 on success, 1 on error.
 using System.Text;
 using Mono.Cecil;
+using Mono.Cecil.Cil;
 
 namespace MsVita.Rewriter;
 
@@ -32,6 +33,8 @@ internal static class Program
             {
                 case "rename":
                     return Rename(args.Skip(1).ToArray());
+                case "stub":
+                    return Stub(args.Skip(1).ToArray());
                 case "info":
                     return Info(args.Skip(1).ToArray());
                 default:
@@ -46,8 +49,69 @@ internal static class Program
         }
     }
 
-    private static int Info(string[] args)
+    /// <summary>
+    /// Emit a minimal assembly exposing one static type with one static method returning null.
+    ///
+    /// This is deliberately written with Cecil rather than a C# compiler: the target project
+    /// is a .NET 4.x Unity 2018.2 project, and a `netstandard2.0` assembly is rejected
+    /// ("The Assembly netstandard is referenced by ... But the dll is not allowed to be
+    /// included or could not be found"). Cecil emits an assembly that references mscorlib
+    /// only, with no framework profile to get wrong.
+    /// </summary>
+    private static int Stub(string[] args)
     {
+        // stub --out <file.dll> --assembly <name> --type <Namespace.Type> --method <Name>
+        string outPath = null, assemblyName = null, typeName = null, methodName = null;
+        for (int i = 0; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--out": outPath = args[++i]; break;
+                case "--assembly": assemblyName = args[++i]; break;
+                case "--type": typeName = args[++i]; break;
+                case "--method": methodName = args[++i]; break;
+            }
+        }
+
+        if (outPath == null || assemblyName == null || typeName == null || methodName == null)
+        {
+            Console.Error.WriteLine("usage: msrewriter stub --out <file.dll> --assembly <name> --type <Namespace.Type> --method <Name>");
+            return 1;
+        }
+
+        int split = typeName.LastIndexOf('.');
+        string ns = split > 0 ? typeName[..split] : string.Empty;
+        string cls = split > 0 ? typeName[(split + 1)..] : typeName;
+
+        var assembly = AssemblyDefinition.CreateAssembly(
+            new AssemblyNameDefinition(assemblyName, new Version(0, 0, 0, 0)),
+            assemblyName + ".dll",
+            ModuleKind.Dll);
+
+        var module = assembly.MainModule;
+        var type = new TypeDefinition(
+            ns,
+            cls,
+            TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed | TypeAttributes.BeforeFieldInit,
+            module.TypeSystem.Object);
+
+        var method = new MethodDefinition(
+            methodName,
+            MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig,
+            module.TypeSystem.Object);
+
+        method.Body.Instructions.Add(Instruction.Create(OpCodes.Ldnull));
+        method.Body.Instructions.Add(Instruction.Create(OpCodes.Ret));
+        type.Methods.Add(method);
+        module.Types.Add(type);
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        assembly.Write(outPath);
+        Console.WriteLine($"stub {outPath}: {assemblyName}!{typeName}.{methodName}() -> null");
+        return 0;
+    }
+
+    private static int Info(string[] args)    {
         if (args.Length < 1)
         {
             Console.Error.WriteLine("usage: msrewriter info <assembly.dll>");

@@ -44,22 +44,26 @@ def build_rewriter() -> bool:
 
 
 def build_rewired_stub() -> Path | None:
-    """Build the Rewired_Windows stub assembly (netstandard2.0, no dependencies)."""
-    project = C.repo_root() / "tools" / "compat" / "RewiredWindows" / "RewiredWindows.csproj"
-    if not project.is_file():
-        print(f"[code] no stub project at {project}")
+    """Emit the Rewired_Windows stub assembly with Cecil (mscorlib-only, no framework profile).
+
+    The game calls exactly one member from Rewired_Windows:
+        Rewired.Utils.Platforms.Windows.Main.GetPlatformInitializer()
+    Returning null makes Rewired fall back to the Unity input backend.
+    """
+    out = C.work_dir() / "compat" / f"{C.REWIRED_WINDOWS}.dll"
+    args = [
+        "dotnet", str(_rewriter_dll()), "stub",
+        "--out", str(out),
+        "--assembly", C.REWIRED_WINDOWS,
+        "--type", "Rewired.Utils.Platforms.Windows.Main",
+        "--method", "GetPlatformInitializer",
+    ]
+    cp = C.run_host(args, check=False, timeout=300)
+    print((cp.stdout or "").strip())
+    if cp.returncode != 0 or not out.is_file():
+        print((cp.stderr or "").strip())
         return None
-    out = C.work_dir() / "compat" / C.REWIRED_WINDOWS
-    out.mkdir(parents=True, exist_ok=True)
-    cp = C.run_host(["dotnet", "publish", str(project), "-c", "Release", "-o", str(out),
-                     "--nologo", "-v", "quiet"], check=False, timeout=600)
-    dll = out / f"{C.REWIRED_WINDOWS}.dll"
-    if cp.returncode != 0 or not dll.is_file():
-        print("[code] failed to build the Rewired_Windows stub")
-        print((cp.stdout or "")[-1500:])
-        print((cp.stderr or "")[-1500:])
-        return None
-    return dll
+    return out
 
 
 def run(*, force: bool = False) -> bool:

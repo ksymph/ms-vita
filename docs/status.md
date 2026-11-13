@@ -52,6 +52,25 @@ resolve. Details: [`analysis.md`](analysis.md) §2.
 
 ## Build findings (Phase 2)
 
+### Backend status: one assembly each
+
+**IL2CPP** — after **7.3 hours** `il2cpp.exe` failed with
+`Error while creating VTable for <obfuscated type>` inside Rewired's obfuscated
+`Rewired_Core.dll` (a base method and a property getter collide).
+
+**Mono AOT** — three assemblies that cannot be AOT-compiled at all (2018.4 profiling/analytics
+modules, `Rewired_Windows`) are now dropped or stubbed, but `mono-xcompiler.exe` then **crashes
+under Wine** on `Assembly-CSharp.dll` and `Assembly-CSharp-firstpass.dll`:
+
+```text
+Unhandled page fault on read access to 00000014 at address 100165C6 (wow64 32-bit code)
+```
+
+Reproduced outside Unity in the captured staging folder against the **pristine** game DLLs, so
+neither AssetRipper nor the `MS.Vita.*` renaming is responsible. The same compiler emits 57 MB
+of assembly for `Rewired_Core` and succeeds on `mscorlib`, `System`, `System.Xml`,
+`System.Core` and every `UnityEngine.*` module — it is specific to these two assemblies.
+
 ### Mono AOT does not work for this project (yet)
 
 The PSP2 Mono path failed at `CrossCompileAOT`:
