@@ -3,7 +3,11 @@
 **Last updated:** 2026-11-13
 
 **Current phase:** Phase 0 (Wine host) PASS · Phase 1 (rip + script binding) **PASS** ·
-Phase 2 (first player build) **in progress**.
+Phase 2 pipeline **PASS** (`doctor` 22/22, VPK verified) · first game player **BLOCKED** — one
+assembly per backend, see "Backend status" below.
+
+**Read next:** `../../docs/handoff.md` (session start), then `analysis.md` (why things are the
+way they are).
 
 ---
 
@@ -71,32 +75,17 @@ neither AssetRipper nor the `MS.Vita.*` renaming is responsible. The same compil
 of assembly for `Rewired_Core` and succeeds on `mscorlib`, `System`, `System.Xml`,
 `System.Core` and every `UnityEngine.*` module — it is specific to these two assemblies.
 
-### Mono AOT does not work for this project (yet)
-
-The PSP2 Mono path failed at `CrossCompileAOT`:
-
-| Assembly | Failure |
-|---|---|
-| `Unity.MemoryProfiler` | `UnityEngine.Profiling.Memory.Experimental.MetaData` does not exist in 2018.2 |
-| `Unity.Analytics.DataPrivacy` | same class of 2018.4-only dependency |
-| `Rewired_Windows` | Windows backend, cannot AOT |
-| `MS.Vita.Firstpass` | `System.InvalidOperationException: Process must exit before requested information can be determined` in `MonoProcessUtility.RunMonoProcess` — the AOT job pool's process handling under Wine, not an assembly problem |
-
-The two 2018.4 modules are now dropped and `Rewired_Windows` is stubbed, which removes three
-of the four. The fourth looks like a Wine/`Process` race in Unity's parallel AOT driver.
-
-### IL2CPP is the current path
-
-IL2CPP passed in Phase 0, so the build now defaults to it (`MS_SCRIPTING_BACKEND=IL2CPP`).
-On the real project: `UnityLinker.exe` succeeded (5.4 s), then `il2cpp` began converting and
-compiling C++ — **55+ minutes and still running** under Wine for the game's 1,453 types.
-
-### Shader errors are expected and block nothing yet
+### Shader errors are expected — and now have a decided fix
 
 All six exported shaders are AssetRipper dummy bodies, so PSP2 shader compilation fails
 (`expected type specifier, but found 'identifier'`, `undeclared identifier '_MainTex'`). The
-build continues; the player would render those materials with the error shader. **The
-`shader_rules` stage is required before the title screen can look correct.**
+build continues; the player would render those materials with the error shader.
+
+**Decision (2026-11-13): hand-author the three custom shaders; do not decompile.** The shipped
+data pins the whole contract (one `_MainTex`, one pass, Transparent queue, `Cull Off`,
+`Lighting Off`, `ZTest LEqual`; alpha vs additive is the only difference). The three
+`Legacy Shaders/Particles/*` stubs are engine built-ins and only need deleting. Details:
+[`../shaders/README.md`](../shaders/README.md).
 
 ### Self-inflicted time sinks, now handled
 
@@ -115,9 +104,21 @@ build continues; the player would render those materials with the error shader. 
 
 ## Not yet done
 
-- Finish the IL2CPP player (or diagnose the Mono AOT process race under Wine).
-- `shader_rules`: real bodies for `16bitMonsters/*`, `tk2d/BlendVertexColor`, and the 5
-  materials with no shader; map the legacy particle shaders.
+- **First game player** — blocked in one assembly per backend (see above).
+- `shader_rules`: hand-author `16bitMonsters/*` + `tk2d/BlendVertexColor`, delete the three
+  legacy particle stubs, fix the 5 materials with no shader. Decision and extracted facts:
+  [`../shaders/README.md`](../shaders/README.md).
 - UGUI `EventSystem` GUID repair for `MainScene`.
 - Steamworks / `Team17.Online` stubs and the `Compat.Pad` input shim.
-- VPK on hardware; `ux0:data/…/log.txt`.
+- VPK of the game on hardware; `ux0:data/…/log.txt`.
+
+## Build tooling
+
+| File | Purpose |
+|---|---|
+| `tools/run-build.sh` | The build itself; must run on the host |
+| `tools/build-host.sh` | Starts `run-build.sh` detached so it survives the agent shell |
+| `tools/unity/BuildPSP2.cs` | Editor entry point (C# 4: no `=>`, no `BuildReport`, no `PlayerSettings.PSP2`) |
+| `tools/unity/SpikeInspect.cs` | Opens `MainMenu`, reports missing scripts / shaders / `Shader.Find` |
+| `tools/unity/SpikeProbe.cs` | Dumps the MonoScript file IDs Unity assigns to a plugin |
+| `tools/rewriter/` | Cecil `info` / `rename` / `stub` |

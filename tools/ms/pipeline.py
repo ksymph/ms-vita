@@ -189,54 +189,47 @@ def _trim_build_scenes(project: Path) -> None:
 
 
 def stage_build(**_) -> bool:
+    """Build the PSP2 player.
+
+    Delegates to tools/run-build.sh so the exact same steps run whether a human starts it or
+    the pipeline does. When running inside the Flatpak sandbox, use tools/build-host.sh
+    instead: `flatpak-spawn` children are reaped when the agent shell exits.
+    """
     project = C.project_dir()
     if not _require(project, "build", "run the project stage first"):
         return False
     C.ensure_dirs(C.builds_dir(), C.artifacts_dir())
-    out = C.player_dir()
-    log = C.artifacts_dir() / "unity-build.log"
+
+    script = C.repo_root() / "tools" / "run-build.sh"
     status = C.artifacts_dir() / "unity-build-status.txt"
-
-    env = dict(C.host_env())
-    env["MS_BUILD_OUTPUT"] = _win(out / "TempBuild")
-    env["MS_BUILD_STATUS"] = _win(status)
-    env["MS_SCRIPTING_BACKEND"] = os.environ.get("MS_SCRIPTING_BACKEND", "Mono2x")
-
+    out = C.player_dir()
     if status.exists():
         status.unlink()
 
-    args = [
-        "wine", C.UNITY_WIN_PATH,
-        "-batchmode", "-nographics", "-quit",
-        "-accept-apiupdate",
-        "-buildTarget", "PSP2",
-        "-projectPath", _win(project),
-        "-executeMethod", "MSBuild.Build",
-        # Unity writes one line per object read while packing 524 scenes; that reached
-        # multiple GB and throttled the build. Progress comes from unity-build-status.txt.
-        "-logFile", "NUL",
-    ]
-    _log("build", f"output={out}")
-    _log("build", f"status={status}")
-    try:
-        cp = C.run_host(args, env=env, check=False, timeout=None)
-        rc = cp.returncode
-    except Exception as exc:  # pragma: no cover - host failures
-        _log("build", f"{type(exc).__name__}: {exc}")
-        return False
+    env = {"MS_WORKSPACE": str(C.workspace_root())}
+    for key in ("MS_SCRIPTING_BACKEND", "MS_LOG_FILE", "MS_WINE_PREFIX"):
+        if os.environ.get(key):
+            env[key] = os.environ[key]
 
-    _log("build", f"Unity exited rc={rc}")
+    _log("build", f"player -> {out}")
+    _log("build", f"status -> {status}")
+    cp = C.run_host(["bash", str(script)], env=env, check=False, timeout=None)
+    rc = cp.returncode
+
+    _log("build", f"runner exited rc={rc}")
     if status.is_file():
         for line in status.read_text(errors="replace").splitlines()[-12:]:
             _log("build", line)
     else:
-        _log("build", "no status file was written — check the Wine prefix and the wldap32 stub")
+        _log("build", "no status file — did the runner start? see artifacts/unity-build-runner.stdout")
         return False
 
     self_files = sorted(out.glob("*.self")) if out.is_dir() else []
-    ok = rc == 0 and bool(self_files)
-    _log("build", "player: " + (", ".join(f"{p.name} ({p.stat().st_size:,} B)" for p in self_files) or "none"))
-    return ok
+    if self_files:
+        _log("build", "player: " + ", ".join(f"{p.name} ({p.stat().st_size:,} B)" for p in self_files))
+    else:
+        _log("build", "no .self produced")
+    return rc == 0 and bool(self_files)
 
 
 def stage_package(**_) -> bool:

@@ -232,5 +232,45 @@ not mistaken for a systemic texture problem.
    scene's resident set before deciding atlas policy.
 3. **MainMenu script coverage** — 196 MonoBehaviour components, all resolving to
    `MS.Vita.Game.dll`, spanning tk2d sprite/text/UI plus game UI types.
-4. **Backend** — IL2CPP dies on Rewired's obfuscated `Rewired_Core.dll` after 7.3 h; Mono AOT
-   is fast but hits a Wine process-state race on `MS.Vita.Firstpass`.
+4. **Backend** — one assembly each: IL2CPP dies on Rewired's obfuscated `Rewired_Core.dll`
+   after 7.3 h (VTable collision); Mono AOT dies because `mono-xcompiler.exe` crashes under
+   Wine on `Assembly-CSharp` + `firstpass`. See §5.
+
+---
+
+## 5. Investigation log — what was tried and ruled out
+
+Recorded so a later session does not repeat any of it.
+
+### 5.1 Script binding (solved, §2)
+
+| Hypothesis | Result |
+|---|---|
+| Scene file IDs wrong | **No** — `TryGetGUIDAndLocalFileIdentifier` matched all 196 scene refs |
+| Assembly not loaded | **No** — `AppDomain` had it, `Type.GetType` + `AddComponent` worked |
+| Plugin not enabled for Editor | **No** — flipping `Editor: enabled: 1` in the `.meta` changed nothing |
+| Import race / stale cache | **No** — reproduced on a warm import and after deleting `Library/metadata/<guid>` |
+| Reserved assembly *name* only | **No** — renaming the internal name alone still gave 0/842 |
+| **Plugin *file* name** | **Yes** — file name must equal the internal name (control: `Rewired_Core` 45/45) |
+
+### 5.2 Mono AOT crash (`mono-xcompiler.exe`, open)
+
+| Hypothesis | Result |
+|---|---|
+| Caused by AssetRipper's rewrite | **No** — the **pristine** `Managed/*.dll` crash identically |
+| Caused by the `MS.Vita.*` renaming | **No** — pre-rename exports crash too |
+| Missing BCL references | **No** — supplying `MONO_PATH` to `Tools/MonoPSP2` and a full staging copy still crashes |
+| Missing 2018.4-only types | **No** — those assemblies (`MemoryProfiler`, `Analytics`, `Rewired_Windows`) are removed/stubbed, crash persists |
+| Modern Roslyn metadata (`IsReadOnly`, `IsByRefLike`) | **No** — no such typerefs in any of the three assemblies |
+| Compiler broken under Wine generally | **No** — it emits 57 MB of asm for `Rewired_Core` and succeeds on the BCL + engine modules |
+| Assembly size | **No** — `firstpass` is 283 KB and crashes too |
+
+Still open: whether this is a 32-bit `wow64` bug, a specific IL construct, or a Wine/PE loader
+interaction. The next cheap experiments are listed in `../../docs/handoff.md` §9.2.
+
+### 5.3 IL2CPP (open, one defect)
+
+`UnityLinker` succeeds; `il2cpp.exe` fails creating a VTable for an obfuscated Rewired type whose
+base method is implemented twice (method + property getter). Bounded fix: remove the redundant
+member with Cecil. Cost is a 7.3-hour rebuild (first run), which is why Mono AOT is attempted
+first.
