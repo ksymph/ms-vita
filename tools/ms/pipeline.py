@@ -9,6 +9,7 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
+from . import code as code_mod
 from . import common as C
 from . import doctor as doctor_mod
 from . import package as package_mod
@@ -56,10 +57,8 @@ def stage_rip(force: bool = False, **_) -> bool:
     return rip_mod.run(force=force)
 
 
-def stage_code(**_) -> bool:
-    _log("code", "assembly retarget/rewriting is not implemented yet (see docs/status.md)")
-    _log("code", "planned: Mono.Cecil retarget 2018.4 -> 2018.2, Steamworks/Team17/Rewired shims")
-    return False
+def stage_code(force: bool = False, **_) -> bool:
+    return code_mod.run(force=force)
 
 
 def stage_link(**_) -> bool:
@@ -68,21 +67,55 @@ def stage_link(**_) -> bool:
 
 
 def stage_project(**_) -> bool:
-    """Assemble the buildable project from the rip plus editor-side scripts."""
+    """Assemble the buildable project from the rip, the rewritten assemblies and editor scripts."""
     rip = C.rip_project_dir()
     if not _require(rip, "project", "run the rip stage first"):
         return False
+    assemblies = C.assemblies_dir()
+    if not _require(assemblies, "project", "run the code stage first"):
+        return False
+
     out = C.project_dir()
     if out.exists():
         shutil.rmtree(out)
     _log("project", f"copying rip -> {out}")
     shutil.copytree(rip, out)
 
+    plugins = out / "Assets" / "Plugins"
+
     # Drop spike-only artefacts that must never ship.
     for stale in (out / "Assets" / "Editor" / "SpikeInspect.cs",
                   out / "Assets" / "Editor" / "SpikeInspect.cs.meta"):
         if stale.exists():
             stale.unlink()
+
+    # 2018.4-era modules that do not exist in 2018.2.
+    for name, why in C.DROP_PLUGINS.items():
+        p = plugins / name
+        if p.exists():
+            p.unlink()
+            meta = p.with_suffix(p.suffix + ".meta")
+            if meta.exists():
+                meta.unlink()
+            _log("project", f"removed {name}: {why}")
+
+    # Install the renamed assemblies. The exported .meta (with its GUID) travels with the
+    # file, so every scene/prefab reference keeps resolving.
+    for old, new in C.ASSEMBLY_RENAMES.items():
+        src_dll = assemblies / f"{old}.dll"
+        src_meta = plugins / f"{old}.dll.meta"
+        if not src_dll.is_file():
+            _log("project", f"missing rewritten assembly {src_dll}")
+            return False
+        dst_dll = plugins / f"{new}.dll"
+        shutil.copy2(src_dll, dst_dll)
+        if src_meta.is_file():
+            shutil.copy2(src_meta, plugins / f"{new}.dll.meta")
+        else:
+            _log("project", f"warning: no exported .meta for {old}; references may break")
+        (plugins / f"{old}.dll").unlink(missing_ok=True)
+        (plugins / f"{old}.dll.meta").unlink(missing_ok=True)
+        _log("project", f"installed {new}.dll (was {old}.dll), GUID preserved")
 
     # Editor-side build script (C# 4 compatible).
     src = C.repo_root() / "tools" / "unity" / "BuildPSP2.cs"

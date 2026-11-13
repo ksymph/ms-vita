@@ -23,3 +23,7 @@ tools/external/
 # Editor/QoL noise
 .DS_Store
 *.swp
+
+# .NET build output
+bin/
+obj/

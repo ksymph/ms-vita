@@ -1,6 +1,11 @@
 // PS Vita (PSP2) player build entry point for the Monster Sanctuary POC.
 // Copied into Assets/Editor/ by the `project` stage. Must compile as C# 4:
 // Unity 2018.2's default scripting runtime predates C# 6 (no interpolation, no `=>`).
+//
+// 2018.2 API notes (learned the hard way):
+//  * UnityEditor.Build.Reporting.BuildReport is NOT available here; do not annotate with it.
+//  * PlayerSettings.PSP2 does not exist in 2018.2; PSP2 player settings are not scriptable
+//    through that API, so the POC relies on the editor defaults (validated in Phase 0).
 using System;
 using System.IO;
 using System.Linq;
@@ -16,17 +21,15 @@ public static class MSBuild
         Debug.Log(LogPrefix + msg);
     }
 
-    // Set while the batch is running so a thrown exception still exits non-zero.
-    static int exitCode = 0;
-
     public static void Build()
     {
+        int exitCode = 0;
         try
         {
             Log("unity=" + Application.unityVersion);
-            Log("IsBuildTargetSupported(PSP2)=" + BuildPipeline.IsBuildTargetSupported(BuildTargetGroup.PSP2, BuildTarget.PSP2));
-
-            if (!BuildPipeline.IsBuildTargetSupported(BuildTargetGroup.PSP2, BuildTarget.PSP2))
+            bool supported = BuildPipeline.IsBuildTargetSupported(BuildTargetGroup.PSP2, BuildTarget.PSP2);
+            Log("IsBuildTargetSupported(PSP2)=" + supported);
+            if (!supported)
             {
                 Log("FAIL PSP2 module not installed");
                 EditorApplication.Exit(2);
@@ -35,7 +38,7 @@ public static class MSBuild
 
             if (EditorUserBuildSettings.activeBuildTarget != BuildTarget.PSP2)
             {
-                Log("switching build target to PSP2…");
+                Log("switching build target to PSP2");
                 bool switched = EditorUserBuildSettings.SwitchActiveBuildTarget(BuildTargetGroup.PSP2, BuildTarget.PSP2);
                 Log("switch result=" + switched + " active=" + EditorUserBuildSettings.activeBuildTarget);
                 if (!switched)
@@ -75,13 +78,14 @@ public static class MSBuild
             opts.targetGroup = BuildTargetGroup.PSP2;
             opts.options = BuildOptions.None;
 
-            BuildReport report = BuildPipeline.BuildPlayer(opts);
-            Log("result=" + report.summary.result
-                + " errors=" + report.summary.totalErrors
-                + " warnings=" + report.summary.totalWarnings
-                + " size=" + report.summary.totalSize
-                + " time=" + report.summary.totalTime);
-            if (report.summary.result != UnityEditor.Build.Reporting.BuildResult.Succeeded)
+            // Return type differs between editor versions; call without binding it.
+            BuildPipeline.BuildPlayer(opts);
+
+            string self = output + ".self";
+            bool ok = File.Exists(self);
+            Log("playerExists=" + ok + " path=" + self
+                + (ok ? " size=" + new FileInfo(self).Length : ""));
+            if (!ok)
             {
                 exitCode = 5;
             }
@@ -99,26 +103,14 @@ public static class MSBuild
 
     static void ApplyPlayerSettings()
     {
-        // Keep the POC deterministic; the asset/project stages own everything else.
+        // Deterministic POC identity; asset/project stages own everything else.
         PlayerSettings.companyName = "POC";
         PlayerSettings.productName = "MonsterSanctuary";
         PlayerSettings.bundleVersion = "2.2.2.1";
-        PlayerSettings.SetScriptingBackend(BuildTargetGroup.PSP2, ScriptingImplementation.Mono2x);
-
         PlayerSettings.defaultScreenWidth = 960;
         PlayerSettings.defaultScreenHeight = 544;
         PlayerSettings.runInBackground = true;
-
-        try
-        {
-            // PSP2-specific knobs live behind PlayerSettings.PSP2 in 2018.2.
-            PlayerSettings.PSP2.TitleId = "MSVT00001";
-            PlayerSettings.PSP2.MemoryBudget = PlayerSettings.PSP2.PSP2MemoryBudget.MemoryBudget_384;
-            Log("PSP2 TitleId=" + PlayerSettings.PSP2.TitleId);
-        }
-        catch (Exception e)
-        {
-            Log("warning: PSP2 player settings not applied (" + e.GetType().Name + ")");
-        }
+        PlayerSettings.SetScriptingBackend(BuildTargetGroup.PSP2, ScriptingImplementation.Mono2x);
+        Log("scriptingBackend=" + PlayerSettings.GetScriptingBackend(BuildTargetGroup.PSP2));
     }
 }

@@ -131,7 +131,56 @@ All dummy bodies are ~400 bytes of YAML stub. They must be replaced (see §3).
 
 ---
 
-## 2. Unity 2018.2 import behaviour
+## 2. Script binding: the assembly file name is load-bearing **[verified]**
+
+This was the one finding that decided whether the downgrade is viable at all.
+
+**Symptom.** After import, Unity 2018.2 opened `MainMenu` with `missingScripts=196` — every
+single MonoBehaviour in the scene was null — even though:
+
+* `Assembly-CSharp.dll` was in `Assets/Plugins` and its `m_Script` GUIDs resolved;
+* `AppDomain` contained the assembly and `Type.GetType("tk2dSprite, Assembly-CSharp")` worked;
+* `Assembly.Load(...).GetTypes()` enumerated all 1,452 types without a single loader exception;
+* `AssetDatabase.TryGetGUIDAndLocalFileIdentifier` returned exactly the file IDs the scene
+  referenced (196/196 matched).
+
+**Cause.** Unity 2018 derives a plugin's *script assembly name* from the **file name** of the
+plugin, not from the assembly's internal name. A plugin called `Assembly-CSharp.dll` collides
+with the `Assembly-CSharp` assembly Unity generates itself, so `MonoScript.GetClass()` returns
+`null` for every class in it and every `MonoBehaviour` deserialises as a missing script.
+
+Isolation evidence:
+
+| Assembly | MonoScripts | Bound (`GetClass() != null`) |
+|---|---:|---:|
+| `Assets/Plugins/Assembly-CSharp.dll` | 842 | **0** |
+| `Assets/Plugins/Rewired_Core.dll` | 45 | 45 |
+
+**Fix.** Rename the assembly *and* the file to the same non-reserved name, keeping the exported
+`.meta` (and therefore the GUID) so every scene/prefab reference survives:
+
+| Exported | In the generated project |
+|---|---|
+| `Assembly-CSharp.dll` | `MS.Vita.Game.dll` (assembly `MS.Vita.Game`) |
+| `Assembly-CSharp-firstpass.dll` | `MS.Vita.Firstpass.dll` (assembly `MS.Vita.Firstpass`) |
+
+Cross-references between the two are updated by the rewriter, so `MS.Vita.Game`'s reference to
+the firstpass assembly still resolves.
+
+**Result after the fix:** `missingScripts=0`, 23 distinct MonoBehaviour types bound in
+`MainMenu` (`MainMenu`, `MenuList`, `MenuListItem`, `ButtonView`, `SaveGameMenu`, `Localizer`,
+`ParallaxBackground`, `MouseEventHandler`, `JumpingMonster`, `RandomizerMonsterReplacer`,
+`Credits`, `CreditsEntry`, …).
+
+The same shape of bug appears when *any* dependency is unresolvable: a version of this test
+that renamed the assembly but not the `AssemblyRef` to the firstpass assembly put the binding
+back to 0/842. Class binding is all-or-nothing per assembly, so a single broken reference
+silently disables every script in it. `code.py` therefore updates references and records a
+manifest of input/output hashes.
+
+---
+
+## 3. Unity 2018.2 import behaviour
 
 * Unity runs its **API Updater** (`AssemblyUpdater.exe` under `MonoBleedingEdge/bin/mono.exe`)
   on every plugin DLL at first import. Under Wine each large assembly takes minutes of CPU.
@@ -141,9 +190,31 @@ All dummy bodies are ~400 bytes of YAML stub. They must be replaced (see §3).
 * Unity writes `Library/CrashedAssetImports.txt` for assets its importer cannot load; check it
   after every import.
 
+### 3.1 `Unity.TextMeshPro.dll` cannot load in 2018.2 **[verified]**
+
+The game ships `Unity.TextMeshPro.dll` and `UnityEngine.TextCoreModule.dll` built against
+2018.4. TMPro references `UnityEngine.ExecuteAlways` in `UnityEngine.CoreModule`, a type that
+does not exist in 2018.2, so the assembly fails to load:
+
+```text
+TypeLoadException: Could not resolve type with token 01000052
+  (class/assembly UnityEngine.ExecuteAlways, UnityEngine.CoreModule)
+```
+
+Nothing in `Assembly-CSharp` or `Assembly-CSharp-firstpass` references a TMPro type (confirmed
+from the metadata in Phase 0), so the correct fix is to **remove the 2018.4 TMPro and TextCore
+module DLLs from the generated project**, not to shim them. While present they also produce
+thousands of stack traces during asset preview generation, inflating the editor log to 46 MB.
+
+### 3.2 One texture fails to import **[verified]**
+
+`Assets/Texture2D/MoiRaiLogo.png` is listed in `Library/CrashedAssetImports.txt`. It is a
+splash-screen logo sprite and is not used by `MainMenu`; it is recorded here so the failure is
+not mistaken for a systemic texture problem.
+
 ---
 
-## 3. Open questions
+## 4. Open questions
 
 1. **UGUI package version for 2018.2** — pin the built-in UGUI and re-point the `EventSystem`
    in `MainScene.unity`, or stub the component.

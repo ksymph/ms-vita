@@ -60,6 +60,23 @@ BUILTIN_SHADERS = (
     "Particles/Standard Unlit",
 )
 
+# Unity 2018 binds a plugin's MonoScripts by the *file name* of the assembly, so the file
+# must be named after the assembly's internal name. A plugin called "Assembly-CSharp.dll"
+# collides with the assembly Unity generates itself and every script in it fails to bind
+# (GetClass() == null, so every MonoBehaviour in every scene reads as "missing script").
+# Renaming both the internal name and the file name fixes it. The exported .meta (and its
+# GUID) is preserved, so scene/prefab references keep resolving.
+ASSEMBLY_RENAMES = {
+    "Assembly-CSharp": "MS.Vita.Game",
+    "Assembly-CSharp-firstpass": "MS.Vita.Firstpass",
+}
+
+# 2018.4-era modules that do not exist in 2018.2 and must not be shipped as plugins.
+DROP_PLUGINS = {
+    "Unity.TextMeshPro.dll": "references UnityEngine.ExecuteAlways (2018.4+); game code never uses TMPro",
+    "UnityEngine.TextCoreModule.dll": "2018.4 text-core module; only TMPro needed it",
+}
+
 
 # --------------------------------------------------------------------------------------
 # Pinned toolchain
