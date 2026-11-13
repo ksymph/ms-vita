@@ -33,6 +33,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="pipeline stage to run")
     p.add_argument("--force", action="store_true", help="re-export even if the output exists")
     p.add_argument("--dry-run", action="store_true", help="print what would run, change nothing")
+    p.add_argument("--backend", choices=["Mono2x", "IL2CPP"], default=None,
+                   help="PSP2 scripting backend for the build stage (default: Mono2x)")
     args = p.parse_args(argv)
 
     if args.dry_run:
@@ -47,6 +49,10 @@ def main(argv: list[str] | None = None) -> int:
         print("vpk       :", C.vpk_path())
         print("stage     :", args.stage)
         return 0
+
+    if args.backend:
+        import os
+        os.environ["MS_SCRIPTING_BACKEND"] = args.backend
 
     if args.stage == "all":
         for stage in ("setup", "rip", "project", "build", "package"):

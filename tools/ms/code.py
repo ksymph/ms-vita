@@ -43,6 +43,25 @@ def build_rewriter() -> bool:
     return ok
 
 
+def build_rewired_stub() -> Path | None:
+    """Build the Rewired_Windows stub assembly (netstandard2.0, no dependencies)."""
+    project = C.repo_root() / "tools" / "compat" / "RewiredWindows" / "RewiredWindows.csproj"
+    if not project.is_file():
+        print(f"[code] no stub project at {project}")
+        return None
+    out = C.work_dir() / "compat" / C.REWIRED_WINDOWS
+    out.mkdir(parents=True, exist_ok=True)
+    cp = C.run_host(["dotnet", "publish", str(project), "-c", "Release", "-o", str(out),
+                     "--nologo", "-v", "quiet"], check=False, timeout=600)
+    dll = out / f"{C.REWIRED_WINDOWS}.dll"
+    if cp.returncode != 0 or not dll.is_file():
+        print("[code] failed to build the Rewired_Windows stub")
+        print((cp.stdout or "")[-1500:])
+        print((cp.stderr or "")[-1500:])
+        return None
+    return dll
+
+
 def run(*, force: bool = False) -> bool:
     src = C.rip_project_dir() / "Assets" / "Plugins"
     if not src.is_dir():
@@ -69,9 +88,16 @@ def run(*, force: bool = False) -> bool:
 
     # Record what the stage did, so later stages and the docs can point at evidence.
     from .common import sha256
+
+    stub = build_rewired_stub()
+    if stub is not None:
+        shutil.copy2(stub, out / f"{C.REWIRED_WINDOWS}.dll")
+        print(f"[code] installed {C.REWIRED_WINDOWS} stub (game calls only Main.GetPlatformInitializer)")
+
     manifest = {
         "target": C.target_version(),
         "renames": C.ASSEMBLY_RENAMES,
+        "stubs": {f"{C.REWIRED_WINDOWS}.dll": "Main.GetPlatformInitializer() -> null"},
         "inputs": {p.name: sha256(p) for p in sorted(src.glob("*.dll"))},
         "outputs": {p.name: sha256(p) for p in sorted(out.glob("*.dll"))},
     }

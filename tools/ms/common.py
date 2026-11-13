@@ -75,7 +75,16 @@ ASSEMBLY_RENAMES = {
 DROP_PLUGINS = {
     "Unity.TextMeshPro.dll": "references UnityEngine.ExecuteAlways (2018.4+); game code never uses TMPro",
     "UnityEngine.TextCoreModule.dll": "2018.4 text-core module; only TMPro needed it",
+    # Both fail Mono AOT against 2018.2's CoreModule (2018.4-only profiling types) and
+    # neither is used by the game.
+    "Unity.MemoryProfiler.dll": "2018.4 profiling types missing from 2018.2; unused by the game",
+    "Unity.Analytics.DataPrivacy.dll": "2018.4 analytics module; unused by the game",
+    "UnityEngine.Purchasing.dll": "2018.4 purchasing module; no managed reference from the game",
+    "UnityEngine.UnityTestProtocolModule.dll": "2018.4 test-protocol module; unused by the game",
 }
+
+# Windows-only Rewired backend, replaced by a tiny stub in tools/compat/RewiredWindows.
+REWIRED_WINDOWS = "Rewired_Windows"
 
 
 # --------------------------------------------------------------------------------------

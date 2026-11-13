@@ -6,6 +6,7 @@ compared (input hash, output hash, evidence) in isolation.
 
 from __future__ import annotations
 
+import os
 import shutil
 from pathlib import Path
 
@@ -76,10 +77,23 @@ def stage_project(**_) -> bool:
         return False
 
     out = C.project_dir()
+    cache = None
     if out.exists():
+        # The Library/ import cache is worth tens of minutes (audio transcoding for the PSP2
+        # target is the slow part), so keep it across rebuilds.
+        lib = out / "Library"
+        if lib.is_dir():
+            cache = C.work_dir() / f".library-cache-{C.target_version()}"
+            if cache.exists():
+                shutil.rmtree(cache)
+            _log("project", f"preserving import cache -> {cache}")
+            shutil.move(str(lib), str(cache))
         shutil.rmtree(out)
     _log("project", f"copying rip -> {out}")
     shutil.copytree(rip, out)
+    if cache is not None and cache.is_dir():
+        shutil.move(str(cache), str(out / "Library"))
+        _log("project", "import cache restored")
 
     plugins = out / "Assets" / "Plugins"
 
@@ -117,6 +131,13 @@ def stage_project(**_) -> bool:
         (plugins / f"{old}.dll.meta").unlink(missing_ok=True)
         _log("project", f"installed {new}.dll (was {old}.dll), GUID preserved")
 
+    # Install the Rewired Windows stub in place of the native-backed backend. The exported
+    # .meta (GUID) stays, so Rewired_Core's reference keeps resolving.
+    stub = assemblies / f"{C.REWIRED_WINDOWS}.dll"
+    if stub.is_file():
+        shutil.copy2(stub, plugins / f"{C.REWIRED_WINDOWS}.dll")
+        _log("project", f"installed {C.REWIRED_WINDOWS}.dll stub (GUID preserved)")
+
     # Editor-side build script (C# 4 compatible).
     src = C.repo_root() / "tools" / "unity" / "BuildPSP2.cs"
     dst = out / "Assets" / "Editor" / "BuildPSP2.cs"
@@ -124,8 +145,39 @@ def stage_project(**_) -> bool:
     shutil.copy2(src, dst)
     _log("project", f"installed {dst.relative_to(out)}")
 
+    _trim_build_scenes(out)
     _log("project", "asset/shader rules are not applied yet (data-driven rules come after the first player)")
     return True
+
+
+def _trim_build_scenes(project: Path) -> None:
+    """Keep only the scenes the POC needs in the build.
+
+    The POC target is the title screen. Packing all 524 scenes costs tens of minutes per
+    build under Wine and produces a multi-gigabyte player for content that is explicitly out
+    of scope. `MS_SCENE_LIMIT` controls how many leading scenes are kept (default 1 =
+    MainMenu). Set it to 0 to build the full list.
+    """
+    import os
+    import re
+
+    limit = int(os.environ.get("MS_SCENE_LIMIT", "1"))
+    if limit <= 0:
+        return
+    path = project / "ProjectSettings" / "EditorBuildSettings.asset"
+    if not path.is_file():
+        return
+    text = path.read_text()
+    m = re.search(r"(  m_Scenes:\n)((?:  - enabled: \d+\n    path: [^\n]+\n    guid: [^\n]+\n)+)", text)
+    if not m:
+        _log("project", "could not parse EditorBuildSettings; leaving scene list untouched")
+        return
+    entries = re.findall(r"  - enabled: \d+\n    path: [^\n]+\n    guid: [^\n]+\n", m.group(2))
+    kept = entries[:limit]
+    new_text = text[:m.start(2)] + "".join(kept) + text[m.end(2):]
+    path.write_text(new_text)
+    first = re.search(r"path: ([^\n]+)", kept[0]).group(1) if kept else "?"
+    _log("project", f"build scenes trimmed {len(entries)} -> {len(kept)} (first: {first}); MS_SCENE_LIMIT=0 keeps all")
 
 
 def stage_build(**_) -> bool:
@@ -140,6 +192,7 @@ def stage_build(**_) -> bool:
     env = dict(C.host_env())
     env["MS_BUILD_OUTPUT"] = _win(out / "TempBuild")
     env["MS_BUILD_STATUS"] = _win(status)
+    env["MS_SCRIPTING_BACKEND"] = os.environ.get("MS_SCRIPTING_BACKEND", "Mono2x")
 
     if status.exists():
         status.unlink()

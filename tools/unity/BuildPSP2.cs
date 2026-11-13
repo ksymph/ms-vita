@@ -138,7 +138,15 @@ public static class MSBuild
         PlayerSettings.defaultScreenWidth = 960;
         PlayerSettings.defaultScreenHeight = 544;
         PlayerSettings.runInBackground = true;
-        PlayerSettings.SetScriptingBackend(BuildTargetGroup.PSP2, ScriptingImplementation.Mono2x);
+        string backend = Environment.GetEnvironmentVariable("MS_SCRIPTING_BACKEND");
+        if (string.IsNullOrEmpty(backend))
+        {
+            backend = "Mono2x";
+        }
+        ScriptingImplementation impl = backend == "IL2CPP"
+            ? ScriptingImplementation.IL2CPP
+            : ScriptingImplementation.Mono2x;
+        PlayerSettings.SetScriptingBackend(BuildTargetGroup.PSP2, impl);
         Log("scriptingBackend=" + PlayerSettings.GetScriptingBackend(BuildTargetGroup.PSP2));
     }
 }
