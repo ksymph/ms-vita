@@ -224,11 +224,13 @@ not mistaken for a systemic texture problem.
 
 ## 4. Open questions
 
-1. **UGUI package version for 2018.2** — pin the built-in UGUI and re-point the `EventSystem`
-   in `MainScene.unity`, or stub the component.
-2. **Custom shaders** — `16bitMonsters/*` need real bodies for SGX543; the tk2d one likely
-   maps onto `Sprites/Default`.
-3. **Texture budget** — 206 MB uncompressed RGBA32 before compression; measure the title
+1. **Custom shaders — decided: hand-author, do not decompile.** The game data gives the whole
+   contract (one `_MainTex`, one pass, Transparent queue, `Cull Off`, `Lighting Off`,
+   `ZTest LEqual`; alpha-blend vs additive is the only difference), so each is ~40 lines.
+   See `../shaders/README.md` for the extracted facts.
+2. **Texture budget** — 206 MB uncompressed RGBA32 before compression; measure the title
    scene's resident set before deciding atlas policy.
-4. **MainMenu script coverage** — 196 MonoBehaviour components, all resolving to
-   `Assembly-CSharp.dll`, spanning tk2d sprite/text/UI plus game UI types.
+3. **MainMenu script coverage** — 196 MonoBehaviour components, all resolving to
+   `MS.Vita.Game.dll`, spanning tk2d sprite/text/UI plus game UI types.
+4. **Backend** — IL2CPP dies on Rewired's obfuscated `Rewired_Core.dll` after 7.3 h; Mono AOT
+   is fast but hits a Wine process-state race on `MS.Vita.Firstpass`.

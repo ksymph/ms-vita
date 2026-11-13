@@ -93,7 +93,15 @@ def stage_project(**_) -> bool:
     shutil.copytree(rip, out)
     if cache is not None and cache.is_dir():
         shutil.move(str(cache), str(out / "Library"))
-        _log("project", "import cache restored")
+        # The cached asset database can still list scripts that no longer exist (that showed
+        # up as `error CS2001: Source file 'Assets/Editor/SpikeInspect.cs' could not be found`).
+        # Dropping the compiled editor assemblies is cheap; the expensive part (imported
+        # textures/audio) stays cached.
+        for stale in ("ScriptAssemblies",):
+            p = out / "Library" / stale
+            if p.exists():
+                shutil.rmtree(p, ignore_errors=True)
+        _log("project", "import cache restored (script assemblies invalidated)")
 
     plugins = out / "Assets" / "Plugins"
 
