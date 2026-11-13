@@ -135,20 +135,28 @@ def stage_build(**_) -> bool:
     C.ensure_dirs(C.builds_dir(), C.artifacts_dir())
     out = C.player_dir()
     log = C.artifacts_dir() / "unity-build.log"
+    status = C.artifacts_dir() / "unity-build-status.txt"
 
     env = dict(C.host_env())
     env["MS_BUILD_OUTPUT"] = _win(out / "TempBuild")
+    env["MS_BUILD_STATUS"] = _win(status)
+
+    if status.exists():
+        status.unlink()
 
     args = [
         "wine", C.UNITY_WIN_PATH,
         "-batchmode", "-nographics", "-quit",
         "-accept-apiupdate",
+        "-buildTarget", "PSP2",
         "-projectPath", _win(project),
         "-executeMethod", "MSBuild.Build",
-        "-logFile", _win(log),
+        # Unity writes one line per object read while packing 524 scenes; that reached
+        # multiple GB and throttled the build. Progress comes from unity-build-status.txt.
+        "-logFile", "NUL",
     ]
     _log("build", f"output={out}")
-    _log("build", f"log={log}")
+    _log("build", f"status={status}")
     try:
         cp = C.run_host(args, env=env, check=False, timeout=None)
         rc = cp.returncode
@@ -156,17 +164,18 @@ def stage_build(**_) -> bool:
         _log("build", f"{type(exc).__name__}: {exc}")
         return False
 
-    _log("build", f"Unity exited rc={rc} (see {log})")
-    if not log.is_file():
-        _log("build", "no log was written — check the Wine prefix and the wldap32 stub")
+    _log("build", f"Unity exited rc={rc}")
+    if status.is_file():
+        for line in status.read_text(errors="replace").splitlines()[-12:]:
+            _log("build", line)
+    else:
+        _log("build", "no status file was written — check the Wine prefix and the wldap32 stub")
         return False
 
-    text = log.read_text(errors="replace")
-    if "[MSBUILD] result=" in text:
-        for line in text.splitlines():
-            if "[MSBUILD]" in line:
-                _log("build", line.split("[MSBUILD] ", 1)[1])
-    return rc == 0 and "[MSBUILD] result=Succeeded" in text
+    self_files = sorted(out.glob("*.self")) if out.is_dir() else []
+    ok = rc == 0 and bool(self_files)
+    _log("build", "player: " + (", ".join(f"{p.name} ({p.stat().st_size:,} B)" for p in self_files) or "none"))
+    return ok
 
 
 def stage_package(**_) -> bool:

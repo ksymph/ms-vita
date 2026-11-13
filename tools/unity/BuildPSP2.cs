@@ -19,6 +19,22 @@ public static class MSBuild
     static void Log(string msg)
     {
         Debug.Log(LogPrefix + msg);
+        Status(msg);
+    }
+
+    // Compact progress record, independent of the (suppressed) editor log.
+    static void Status(string msg)
+    {
+        try
+        {
+            string path = Environment.GetEnvironmentVariable("MS_BUILD_STATUS");
+            if (string.IsNullOrEmpty(path)) return;
+            File.AppendAllText(path, DateTime.Now.ToString("HH:mm:ss") + " " + msg + Environment.NewLine);
+        }
+        catch (Exception)
+        {
+            // Status reporting must never break a build.
+        }
     }
 
     public static void Build()
@@ -26,7 +42,19 @@ public static class MSBuild
         int exitCode = 0;
         try
         {
-            Log("unity=" + Application.unityVersion);
+            // 2018.2 emits a "Do not use ReadObjectThreaded on scene objects!" warning with a
+            // full stack trace for every object it reads while packing scenes. On a 524-scene
+            // project that is gigabytes of log and it throttles the build. Keep the messages,
+            // drop the stack traces.
+            Application.SetStackTraceLogType(LogType.Log, StackTraceLogType.None);
+            Application.SetStackTraceLogType(LogType.Warning, StackTraceLogType.None);
+            Application.SetStackTraceLogType(LogType.Assert, StackTraceLogType.None);
+            Application.SetStackTraceLogType(LogType.Error, StackTraceLogType.ScriptOnly);
+
+            // Even without stack traces Unity writes one line per object read while packing
+            // 524 scenes. That reached multiple GB and throttled the build, so the pipeline
+            // sends the editor log to NUL and follows this status file instead.
+            Status("start");
             bool supported = BuildPipeline.IsBuildTargetSupported(BuildTargetGroup.PSP2, BuildTarget.PSP2);
             Log("IsBuildTargetSupported(PSP2)=" + supported);
             if (!supported)

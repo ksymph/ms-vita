@@ -190,6 +190,14 @@ manifest of input/output hashes.
 * Unity writes `Library/CrashedAssetImports.txt` for assets its importer cannot load; check it
   after every import.
 
+### 3.0 Log volume throttles the build **[verified]**
+
+While packing 524 scenes, Unity 2018.2 emits `Do not use ReadObjectThreaded on scene objects!`
+with a full stack trace **for every object it reads**. On this project that produced a **1.3 GB
+editor log** and consumed enough wall time to dominate the build. `BuildPSP2.cs` therefore sets
+`Application.SetStackTraceLogType(..., StackTraceLogType.None)` for Log/Warning/Assert and
+`ScriptOnly` for Error before building. The messages are kept; the stack traces are not.
+
 ### 3.1 `Unity.TextMeshPro.dll` cannot load in 2018.2 **[verified]**
 
 The game ships `Unity.TextMeshPro.dll` and `UnityEngine.TextCoreModule.dll` built against
