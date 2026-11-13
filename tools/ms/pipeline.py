@@ -1,0 +1,163 @@
+"""Stage dispatch: rip -> code -> link -> project -> build -> package.
+
+The six stages of the upstream model are kept, so each one can be reasoned about and
+compared (input hash, output hash, evidence) in isolation.
+"""
+
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+
+from . import common as C
+from . import doctor as doctor_mod
+from . import package as package_mod
+from . import platform_setup, rip as rip_mod
+
+STAGES = ("rip", "code", "link", "project", "build", "package")
+
+
+# --------------------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------------------
+
+def _win(path: Path) -> str:
+    """Host path -> Wine Z: path for Unity arguments."""
+    p = str(Path(path).resolve())
+    return "Z:" + p.replace("/", "\\")
+
+
+def _log(stage: str, msg: str) -> None:
+    print(f"[{stage}] {msg}")
+
+
+def _require(path: Path, stage: str, hint: str) -> bool:
+    if Path(path).exists():
+        return True
+    _log(stage, f"missing {path} — {hint}")
+    return False
+
+
+# --------------------------------------------------------------------------------------
+# Stages
+# --------------------------------------------------------------------------------------
+
+def stage_doctor(**_) -> bool:
+    return doctor_mod.run()
+
+
+def stage_setup(**_) -> bool:
+    return platform_setup.run()
+
+
+def stage_rip(force: bool = False, **_) -> bool:
+    if not _require(C.game_dir() / "Monster Sanctuary_Data", "rip", "set MS_GAME to the game folder"):
+        return False
+    return rip_mod.run(force=force)
+
+
+def stage_code(**_) -> bool:
+    _log("code", "assembly retarget/rewriting is not implemented yet (see docs/status.md)")
+    _log("code", "planned: Mono.Cecil retarget 2018.4 -> 2018.2, Steamworks/Team17/Rewired shims")
+    return False
+
+
+def stage_link(**_) -> bool:
+    _log("link", "IL2CPP/linker stage is deferred; the POC targets the Mono AOT backend")
+    return False
+
+
+def stage_project(**_) -> bool:
+    """Assemble the buildable project from the rip plus editor-side scripts."""
+    rip = C.rip_project_dir()
+    if not _require(rip, "project", "run the rip stage first"):
+        return False
+    out = C.project_dir()
+    if out.exists():
+        shutil.rmtree(out)
+    _log("project", f"copying rip -> {out}")
+    shutil.copytree(rip, out)
+
+    # Drop spike-only artefacts that must never ship.
+    for stale in (out / "Assets" / "Editor" / "SpikeInspect.cs",
+                  out / "Assets" / "Editor" / "SpikeInspect.cs.meta"):
+        if stale.exists():
+            stale.unlink()
+
+    # Editor-side build script (C# 4 compatible).
+    src = C.repo_root() / "tools" / "unity" / "BuildPSP2.cs"
+    dst = out / "Assets" / "Editor" / "BuildPSP2.cs"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+    _log("project", f"installed {dst.relative_to(out)}")
+
+    _log("project", "asset/shader rules are not applied yet (data-driven rules come after the first player)")
+    return True
+
+
+def stage_build(**_) -> bool:
+    project = C.project_dir()
+    if not _require(project, "build", "run the project stage first"):
+        return False
+    C.ensure_dirs(C.builds_dir(), C.artifacts_dir())
+    out = C.player_dir()
+    log = C.artifacts_dir() / "unity-build.log"
+
+    env = dict(C.host_env())
+    env["MS_BUILD_OUTPUT"] = _win(out / "TempBuild")
+
+    args = [
+        "wine", C.UNITY_WIN_PATH,
+        "-batchmode", "-nographics", "-quit",
+        "-accept-apiupdate",
+        "-projectPath", _win(project),
+        "-executeMethod", "MSBuild.Build",
+        "-logFile", _win(log),
+    ]
+    _log("build", f"output={out}")
+    _log("build", f"log={log}")
+    try:
+        cp = C.run_host(args, env=env, check=False, timeout=None)
+        rc = cp.returncode
+    except Exception as exc:  # pragma: no cover - host failures
+        _log("build", f"{type(exc).__name__}: {exc}")
+        return False
+
+    _log("build", f"Unity exited rc={rc} (see {log})")
+    if not log.is_file():
+        _log("build", "no log was written — check the Wine prefix and the wldap32 stub")
+        return False
+
+    text = log.read_text(errors="replace")
+    if "[MSBUILD] result=" in text:
+        for line in text.splitlines():
+            if "[MSBUILD]" in line:
+                _log("build", line.split("[MSBUILD] ", 1)[1])
+    return rc == 0 and "[MSBUILD] result=Succeeded" in text
+
+
+def stage_package(**_) -> bool:
+    return package_mod.run()
+
+
+# --------------------------------------------------------------------------------------
+# Dispatch
+# --------------------------------------------------------------------------------------
+
+DISPATCH = {
+    "doctor": stage_doctor,
+    "setup": stage_setup,
+    "rip": stage_rip,
+    "code": stage_code,
+    "link": stage_link,
+    "project": stage_project,
+    "build": stage_build,
+    "package": stage_package,
+}
+
+
+def run(stage: str, **kwargs) -> bool:
+    if stage not in DISPATCH:
+        print(f"unknown stage {stage!r}; choose from {', '.join(DISPATCH)}")
+        return False
+    return bool(DISPATCH[stage](**kwargs))

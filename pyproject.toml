@@ -1,0 +1,13 @@
+[project]
+name = "ms-vita"
+version = "0.1.0"
+description = "Monster Sanctuary -> PS Vita POC pipeline (Wine-first, Linux-native stages)"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+# Only needed by the deep rip verification and assembly inspection helpers.
+inspect = ["dnfile>=0.15", "UnityPy>=1.20"]
+
+[tool.uv]
+package = false

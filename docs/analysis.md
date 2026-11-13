@@ -1,0 +1,155 @@
+# Analysis — Monster Sanctuary → PS Vita
+
+Facts marked **[verified]** were measured in this workspace; everything else is planned.
+
+---
+
+## 1. Rip: AssetRipper 2.0.0 Free
+
+### 1.1 Driving the HTTP API **[verified]**
+
+AssetRipper Free has no CLI export. `--headless --port <n>` serves a web UI; the endpoints
+below were read from the running instance's `/openapi.json`:
+
+| Call | Body | Notes |
+|---|---|---|
+| `POST /Settings/Update` | `application/x-www-form-urlencoded`, fields from `/Settings/Edit` | returns 302 → `/Settings/Edit` |
+| `POST /LoadFolder` | `path=<abs path>` | returns 302 after the import completes |
+| `POST /Export/UnityProject` | `path=<abs path>` | returns 302 after the export completes |
+
+Settings used for the spike:
+
+```text
+TargetVersion            2018.2.19f1
+DefaultVersion           2018.2.19f1
+ShaderExportMode         Dummy
+ScriptExportMode         DllExportWithoutRenaming
+ScriptContentLevel       Level2
+ScriptLanguageVersion    AutoSafe
+ImageExportFormat        Png
+AudioExportFormat        Default
+TextExportMode           Parse
+SpriteExportMode         Yaml
+LightmapTextureExportFormat Yaml
+BundledAssetsExportMode  DirectExport
+PreferOriginalTextureExtension true
+```
+
+Import of the 762 MB game: **≈13 s**. Export of 17,375 objects: **≈2 min**, producing a
+1.1 GB project.
+
+### 1.2 Downgrade result at `TargetVersion=2018.2.19f1` **[verified]**
+
+| Exit criterion | Result |
+|---|---|
+| `ProjectVersion.txt` | `m_EditorVersion: 2018.2.19f1` |
+| Scenes | **524**, `Assets/Scenes/MainMenu.unity` first in `EditorBuildSettings.asset` (524 entries) |
+| Materials | 98 ✓ |
+| AudioClips | 206 ✓ |
+| RenderTextures | 2 ✓ |
+| Fonts | 3 ✓ |
+| Shaders | 8 accounted for (6 `.shader` files + the `Sprites/Default` and `Particles/Standard Unlit` engine builtins) |
+| Textures | 103 PNG + 3 Sprite assets; 107 asset objects = 103 + 3 zero-sized font textures (embedded in the Font assets) + 1 built-in `Default-Particle` |
+| Assembly hashes | **do not match the source** — see §1.3 |
+| tk2d sprite collections | **intact**, see §1.4 |
+| GUID references | 237,872 scanned; **1** non-builtin unresolved, see §1.5 |
+| Custom shaders | all 3 present by name (dummy bodies, as expected in Free) |
+
+### 1.3 The assemblies are rewritten, not copied **[verified]**
+
+`ScriptExportMode=DllExportWithoutRenaming` does **not** copy the DLLs byte-for-byte.
+AssetRipper round-trips the metadata (tokens are renumbered), so:
+
+| Assembly | source SHA-256 | exported SHA-256 |
+|---|---|---|
+| `Assembly-CSharp.dll` | `1b20cca3…91da9e1` (1,738,240 B) | `6eb55bac…40b44b3` (1,688,576 B) |
+| `Assembly-CSharp-firstpass.dll` | `bce600aa…302ee8e` | `39439630…07a82e2` |
+
+This is **not** a recompile. Verified structurally in two independent ways:
+
+1. **Metadata equality** — same 1,453 types, 10,296 methods, 8,185 fields; the same 18
+   assembly references (only reordered).
+2. **Decompile equality** — `ilspycmd 9.1.0.7988` on both DLLs:
+   - `Assembly-CSharp`: 129,547 vs 129,543 lines; the only difference is one explicit
+     interface implementation rendered as a property instead of a method
+     (`ICanvasElement.transform`) — semantically identical.
+   - `Assembly-CSharp-firstpass`: **0 diff lines** (16,677 lines each).
+
+**Consequence for the pipeline:** the "assembly hash must equal the pin" exit criterion is
+the wrong test. `rip.verify()` compares structure and reference resolution instead, and the
+source hashes stay pinned in `common.py` to detect an unexpected game build.
+
+Raw IL-body hashes are *not* a valid comparison (token renumbering changes the bytes), which
+is why the decompile diff is the check of record.
+
+### 1.4 tk2d survived the downgrade **[verified]**
+
+tk2d collection data exports inside prefabs (e.g. `Assets/GameObject/Protagonist.prefab`,
+4.9 MB) with full `spriteDefinitions`: names, bounds, UVs, indices, `material`,
+`sourceTextureGUID`, regions and collider data.
+
+Reference chain verified end to end:
+
+```text
+tk2dSpriteAnimator.clips[].spriteCollection  → <character>.prefab (collection data)
+spriteDefinitions[].material                 → Assets/Material/atlas0 material_NN.mat
+_MainTex                                     → Assets/Texture2D/atlas0_NN.png
+```
+
+`sourceTextureGUID` points at the *original* texture GUID and does not resolve in the export;
+it is informational for tk2d and is not used for rendering. All 196 material references in
+`Assets/Material/*.mat` resolve, and all tk2d collection → material references resolve.
+
+### 1.5 One dangling GUID: a UGUI script **[verified]**
+
+Of 237,872 GUID references across scenes, prefabs, assets and materials, only one non-builtin
+GUID fails to resolve:
+
+```text
+f5f67c52d1564df4a8936ccd202a3bd8  →  MainScene.unity, EventSystem (m_FirstSelected/m_DragThreshold)
+```
+
+It is a **UnityEngine.UI (UGUI) package script**. Unity supplies UGUI from the editor in
+2018.2 (`com.unity.ugui` is not in `Packages/manifest.json`), and package script GUIDs differ
+between editor versions, so a 2018.4 GUID cannot exist in a 2018.2 project. This is a
+known-shaped problem with a known fix (re-point the component, or add the matching UGUI
+package). It affects `MainScene`, **not** `MainMenu`, so it does not block the title-screen
+POC.
+
+### 1.6 Shaders **[verified]**
+
+| Shader | Exported as | Notes |
+|---|---|---|
+| `16bitMonsters/BlendVertexColor` | `Assets/Shader/16bitMonsters_BlendVertexColor.shader` | custom, 17 materials |
+| `16bitMonsters/AdditiveVertexColor` | `Assets/Shader/16bitMonsters_AdditiveVertexColor.shader` | custom, 2 materials |
+| `tk2d/BlendVertexColor` | `Assets/Resources/blendvertexcolor.shader` | tk2d |
+| `Legacy Shaders/Particles/*` (3) | `Assets/Shader/…` | engine shaders, exported |
+| `Sprites/Default` | not exported | engine builtin |
+| `Particles/Standard Unlit` | not exported | engine builtin |
+
+All dummy bodies are ~400 bytes of YAML stub. They must be replaced (see §3).
+
+---
+
+## 2. Unity 2018.2 import behaviour
+
+* Unity runs its **API Updater** (`AssemblyUpdater.exe` under `MonoBleedingEdge/bin/mono.exe`)
+  on every plugin DLL at first import. Under Wine each large assembly takes minutes of CPU.
+  This is startup cost only, and it is why the first open of the project is slow — not a hang.
+* `-accept-apiupdate` is required in batchmode so any required update is applied instead of
+  the editor waiting.
+* Unity writes `Library/CrashedAssetImports.txt` for assets its importer cannot load; check it
+  after every import.
+
+---
+
+## 3. Open questions
+
+1. **UGUI package version for 2018.2** — pin the built-in UGUI and re-point the `EventSystem`
+   in `MainScene.unity`, or stub the component.
+2. **Custom shaders** — `16bitMonsters/*` need real bodies for SGX543; the tk2d one likely
+   maps onto `Sprites/Default`.
+3. **Texture budget** — 206 MB uncompressed RGBA32 before compression; measure the title
+   scene's resident set before deciding atlas policy.
+4. **MainMenu script coverage** — 196 MonoBehaviour components, all resolving to
+   `Assembly-CSharp.dll`, spanning tk2d sprite/text/UI plus game UI types.

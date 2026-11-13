@@ -1,0 +1,301 @@
+"""Shared paths, pinned versions and host mechanics for the Monster Sanctuary port.
+
+Everything that is a *fact about the inputs* lives here so the doctor and the stage
+code agree. When a pin changes, change it once, here.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable, Sequence
+
+
+# --------------------------------------------------------------------------------------
+# Pinned facts about the source game (Monster Sanctuary 2.2.2.1, retail)
+# --------------------------------------------------------------------------------------
+
+GAME_VERSION = "2.2.2.1"
+GAME_STEAM_APPID = "814370"
+GAME_STEAM_BUILDID = "24389781"
+GAME_UNITY_VERSION = "2018.4.30f1"
+
+GAME_DLL_SHA256 = {
+    "Assembly-CSharp.dll": "1b20cca3cbacbd397077c89f1d718025c8f0529e6439db8a87ba6e55491da9e1",
+    "Assembly-CSharp-firstpass.dll": "bce600aaa70f5469a65b08942a3c12807737e164c3189d012cfcde921302ee52",
+    "Rewired_Core.dll": "f47496f03db5f319fde9f0d5cbb3f763ba2353ea2276e7066d1efb2057390030",
+}
+
+EXPECTED_SCENES = 524
+EXPECTED_FIRST_SCENE = "Assets/Scenes/MainMenu.unity"
+
+# Counted across globalgamemanagers.assets, sharedassets*.assets and resources.assets.
+# Textures are 107 asset objects; 103 become PNGs, 3 become Sprite assets, and the 3
+# zero-sized font textures plus the built-in Default-Particle are not exported as images.
+EXPECTED_INVENTORY = {
+    "Texture2D": 107,
+    "Material": 98,
+    "Shader": 8,
+    "AudioClip": 206,
+    "RenderTexture": 2,
+    "Font": 3,
+    "SpriteAtlas": 0,
+}
+
+CUSTOM_SHADERS = (
+    "16bitMonsters/BlendVertexColor",
+    "16bitMonsters/AdditiveVertexColor",
+    "tk2d/BlendVertexColor",
+)
+BUILTIN_SHADERS = (
+    "Sprites/Default",
+    "Legacy Shaders/Particles/Additive",
+    "Legacy Shaders/Particles/Alpha Blended",
+    "Legacy Shaders/Particles/Alpha Blended Premultiply",
+    "Particles/Standard Unlit",
+)
+
+
+# --------------------------------------------------------------------------------------
+# Pinned toolchain
+# --------------------------------------------------------------------------------------
+
+TARGET_UNITY_VERSION = "2018.2.19f1"
+ASSETRIPPER_VERSION = "2.0.0"
+SDK_VERSION = "3.570.071"
+MONO_CECIL_VERSION = "0.10.0-beta6"  # recorded for the `code` stage design
+
+# Windows-side install locations, relative to the Wine prefix drive_c.
+UNITY_WIN_PATH = r"C:\Unity\2018.2.19f1\Editor\Unity.exe"
+UNITY_INSTALL_REL = r"Unity/2018.2.19f1"
+PSP2_MODULE_REL = r"Unity/2018.2.19f1/Editor/Data/PlaybackEngines/PSP2Player"
+SDK_WIN_PATH = r"C:\vitasdk\PSVITA\sdk"
+SDK_INSTALL_REL = r"vitasdk/PSVITA/sdk"          # where the SDK root lands inside drive_c
+SCE_ROOT_WIN_PATH = r"C:\Program Files (x86)\SCE"
+PSP2_TOOLS_REL = r"Program Files (x86)/SCE/PSP2/Tools"
+TM_SERVER_REL = PSP2_TOOLS_REL + r"/Target Manager Server"
+# The editor invokes psp2ctrl from the Target Manager Server's bin directory.
+PSP2CTRL_REL = TM_SERVER_REL + r"/bin/psp2ctrl.exe"
+
+
+# --------------------------------------------------------------------------------------
+# Host mechanics
+# --------------------------------------------------------------------------------------
+
+def in_sandbox() -> bool:
+    """True when running inside the OpenCode Flatpak, which cannot see wine/dotnet."""
+    return Path("/.flatpak-info").exists()
+
+
+def is_windows() -> bool:
+    return sys.platform.startswith("win")
+
+
+def host_env() -> dict[str, str]:
+    """Environment for Unity/SDK invocations on the build host."""
+    prefix = str(wine_prefix())
+    env = {
+        "WINEPREFIX": prefix,
+        "WINEDLLOVERRIDES": "wldap32=n",
+        "SCE_PSP2_SDK_DIR": SDK_WIN_PATH,
+        "SCE_ROOT_DIR": SCE_ROOT_WIN_PATH,
+        "WINEDEBUG": os.environ.get("MS_WINEDEBUG", "-all"),
+    }
+    return env
+
+
+def run_host(args: Sequence[str], *, cwd: str | Path | None = None, env: dict | None = None,
+             check: bool = True, capture: bool = True, timeout: int | None = None) -> subprocess.CompletedProcess:
+    """Run a command on the real host, transparently crossing the Flatpak boundary.
+
+    The sandbox has no wine/dotnet, so commands are relayed with `flatpak-spawn --host`.
+    Paths are shared, so cwd still works. ``env`` entries are *merged* into the inherited
+    environment — wiping it breaks Wine (it needs HOME, PATH, DISPLAY, DBUS, …).
+    """
+    merged = dict(os.environ)
+    if env:
+        merged.update({k: str(v) for k, v in env.items()})
+    if in_sandbox() and not is_windows():
+        parts = []
+        for k, v in (env or {}).items():
+            parts.append(f"export {k}={shlex_quote(str(v))}")
+        quoted = " ".join(shlex_quote(a) for a in args)
+        if cwd is not None:
+            parts.append("cd " + shlex_quote(str(cwd)))
+        parts.append(quoted)
+        cmd = ["flatpak-spawn", "--host", "bash", "-lc", " && ".join(parts)]
+        real_cwd = None
+    else:
+        cmd = list(args)
+        real_cwd = str(cwd) if cwd is not None else None
+    return subprocess.run(
+        cmd,
+        cwd=real_cwd,
+        env=merged,
+        check=check,
+        capture_output=capture,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def shlex_quote(s: str) -> str:
+    import shlex
+    return shlex.quote(s)
+
+
+def wine(prefix: Path | None = None):
+    """Locate the `wine` binary, or raise with a clear message."""
+    exe = shutil.which("wine")
+    if exe:
+        return Path(exe)
+    raise RuntimeError(
+        "wine was not found on this host. The pipeline expects Wine-first (see docs/status.md)."
+    )
+
+
+def winepath(win_path: str) -> str:
+    """Convert a Wine Windows path to the host (Z:) path used by the host filesystem."""
+    # Wine maps Z: to / by default, which is how the workspace is exposed.
+    p = win_path.replace("\\", "/")
+    if p.startswith("Z:"):
+        return p[2:]
+    if len(p) > 1 and p[1] == ":":
+        drive = p[0].lower()
+        rest = p[2:]
+        if drive == "z":
+            return rest
+        return f"{wine_prefix()}/drive_{drive}{rest}"
+    return p
+
+
+# --------------------------------------------------------------------------------------
+# Workspace layout
+# --------------------------------------------------------------------------------------
+
+def repo_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def workspace_root() -> Path:
+    """The staging directory that holds the game, the SDK and the installers."""
+    env = os.environ.get("MS_WORKSPACE")
+    if env:
+        return Path(env).expanduser().resolve()
+    return Path(os.environ.get("MS_REPO_PARENT", repo_root().parent)).resolve()
+
+
+def game_dir() -> Path:
+    return Path(os.environ.get("MS_GAME", workspace_root() / "Monster Sanctuary")).expanduser()
+
+
+def game_data_dir() -> Path:
+    return game_dir() / "Monster Sanctuary_Data"
+
+
+def sdk_dir() -> Path:
+    env = os.environ.get("MS_SDK")
+    if env:
+        return Path(env).expanduser()
+    return workspace_root() / "psvita-sdk-3.570-devnet-full"
+
+
+def assetripper_bin() -> Path:
+    env = os.environ.get("MS_ASSETRIPPER")
+    if env:
+        return Path(env).expanduser()
+    return workspace_root() / "AssetRipper_linux_x64" / "AssetRipper.GUI.Free"
+
+
+def wine_prefix() -> Path:
+    env = os.environ.get("MS_WINE_PREFIX")
+    if env:
+        return Path(env).expanduser()
+    return Path.home() / ".wine-unity2018"
+
+
+def work_dir() -> Path:
+    """Generated projects live beside the repo, in the staging area, not in git."""
+    return Path(os.environ.get("MS_WORK", workspace_root() / "work")).resolve()
+
+
+def builds_dir() -> Path:
+    return Path(os.environ.get("MS_BUILDS", workspace_root() / "builds")).resolve()
+
+
+def artifacts_dir() -> Path:
+    return Path(os.environ.get("MS_ARTIFACTS", workspace_root() / "artifacts")).resolve()
+
+
+def target_version() -> str:
+    return os.environ.get("MS_TARGET", TARGET_UNITY_VERSION)
+
+
+def rip_dir() -> Path:
+    return work_dir() / f"rip-{target_version()}"
+
+
+def rip_project_dir() -> Path:
+    return rip_dir() / "ExportedProject"
+
+
+def assemblies_dir() -> Path:
+    return work_dir() / f"assemblies-{target_version()}"
+
+
+def project_dir() -> Path:
+    return work_dir() / f"ms-{target_version()}-vita"
+
+
+def player_dir() -> Path:
+    return builds_dir() / f"ms-{target_version()}-vita"
+
+
+def vpk_path() -> Path:
+    return builds_dir() / f"ms-{target_version()}-vita.vpk"
+
+
+# --------------------------------------------------------------------------------------
+# Small utilities
+# --------------------------------------------------------------------------------------
+
+def sha256(path: Path, chunk: int = 1 << 20) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            b = fh.read(chunk)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def ensure_dirs(*paths: Path) -> None:
+    for p in paths:
+        Path(p).mkdir(parents=True, exist_ok=True)
+
+
+@dataclass
+class Check:
+    name: str
+    ok: bool
+    detail: str = ""
+
+    def line(self) -> str:
+        mark = "PASS" if self.ok else "FAIL"
+        return f"[{mark}] {self.name}" + (f" — {self.detail}" if self.detail else "")
+
+
+def report(checks: Iterable[Check]) -> bool:
+    checks = list(checks)
+    for c in checks:
+        print(c.line())
+    bad = [c for c in checks if not c.ok]
+    print()
+    print(f"{len(checks) - len(bad)}/{len(checks)} checks passed")
+    return not bad
