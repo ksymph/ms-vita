@@ -24,42 +24,44 @@ namespace Rewired
         // turns that measurement into a two-minute step.
         private const int Joy = 1;
 
+        // Measured on hardware 2026-11-14 (device press-order run). Vita pad on joystick 0,
+        // "PS Vita":
+        //   Cross 0   Circle 1   Square 2   Triangle 3
+        //   L 4       R 5        Select 6   Start 7
+        //   D-pad: Up 8, Right 9, Down 10, Left 11   (also a hat on Axis6/Axis7)
+        //   Left stick:  X = Axis1 (right +), Y = Axis2 (down +)
+        //   Right stick: X = Axis4 (right +), Y = Axis5 (down +)
+        //   Front/rear touch: no events through UnityEngine.Input in this build.
+        // The full table, and how to re-measure it, is in docs/vita-input-mapping.md.
         private static readonly KeyCode[][] JoystickButtons =
         {
-            // Confirm — Cross. Measured on device 2026-11-14: pressing Cross logs
-            // "joystick button 0 down" and the title menu accepts it, so this is pinned to 0
-            // instead of "any face button" (which would make Circle both confirm and cancel once
-            // Cancel is mapped).
-            new[] { B(0) },
-            // Cancel — Circle (button 1) plus Escape on a keyboard. If the Vita face-button order
-            // turns out to be different, this is the one line to change.
-            new[] { B(1), KeyCode.Escape, KeyCode.Backspace },
-            // Jump
-            new[] { B(2), KeyCode.Space },
-            // Interact
-            new[] { B(3), KeyCode.E },
-            // Menu
-            new[] { B(11), B(9), KeyCode.Escape },
-            // RightMonster
-            new[] { B(5), KeyCode.E },
-            // LeftMonster
-            new[] { B(4), KeyCode.Q },
-            // BuffInfo
-            new[] { B(10), B(8), KeyCode.Tab },
-            // Map
-            new[] { B(6), KeyCode.M },
-            // ToggleDirectKeyboardInput
-            new[] { B(7), KeyCode.F1 }
+            new[] { B(0) },                 // Confirm  — Cross
+            new[] { B(1) },                 // Cancel   — Circle
+            new[] { B(0) },                 // Jump     — Cross (the game's "A" action)
+            new[] { B(2) },                 // Interact — Square
+            new[] { B(7) },                 // Menu     — Start
+            new[] { B(5) },                 // RightMonster — R
+            new[] { B(4) },                 // LeftMonster  — L
+            new[] { B(3) },                 // BuffInfo — Triangle
+            new[] { B(6) },                 // Map      — Select
+            new KeyCode[0]                  // ToggleDirectKeyboardInput is a PC-only action
         };
 
         private static readonly KeyCode[][] KeyboardButtons =
         {
             new[] { KeyCode.Return, KeyCode.KeypadEnter, KeyCode.Space }, // Confirm
-            new KeyCode[0],                                               // Cancel (in the pad table)
+            new[] { KeyCode.Escape, KeyCode.Backspace },                  // Cancel
             new KeyCode[0], new KeyCode[0], new KeyCode[0],
             new KeyCode[0], new KeyCode[0], new KeyCode[0],
             new KeyCode[0], new KeyCode[0]
         };
+
+        // D-pad directions, so the discrete buttons and the hat axis can feed the same stick
+        // actions the game reads as axes.
+        private static readonly KeyCode DpadUp = B(8);
+        private static readonly KeyCode DpadRight = B(9);
+        private static readonly KeyCode DpadDown = B(10);
+        private static readonly KeyCode DpadLeft = B(11);
 
         private static readonly string[] ActionNames =
         {
@@ -179,8 +181,10 @@ namespace Rewired
 
         private static float Sample(string action)
         {
-            if (action == "Vertical") return Stick(action, VerticalAxes, KeyCode.W, KeyCode.S, KeyCode.UpArrow, KeyCode.DownArrow, invertAxis: true);
-            if (action == "Horizontal") return Stick(action, HorizontalAxes, KeyCode.D, KeyCode.A, KeyCode.RightArrow, KeyCode.LeftArrow, invertAxis: false);
+            if (action == "Vertical")
+                return Stick(action, VerticalAxes, DpadUp, DpadDown, KeyCode.W, KeyCode.S, invertAxis: true);
+            if (action == "Horizontal")
+                return Stick(action, HorizontalAxes, DpadRight, DpadLeft, KeyCode.D, KeyCode.A, invertAxis: false);
             if (action == "MouseHorizontal") return MouseAxis("MouseAxis1");
             if (action == "MouseVertical") return MouseAxis("MouseAxis2");
             if (action == "MouseLeftButton") return SafeMouseButton(0) ? 1f : 0f;
@@ -223,8 +227,27 @@ namespace Rewired
                 }
             }
             if (invertAxis) value = -value;
-            if (SafeKey(positive) || SafeKey(altPositive)) value = 1f;
-            else if (SafeKey(negative) || SafeKey(altNegative)) value = -1f;
+
+            // The Vita also reports the D-pad as a hat (Axis6 horizontal, Axis7 vertical) *and* as
+            // discrete buttons 8..11; either one should steer the menu.
+            string hatAxis = action == "Horizontal" ? "Joy1Axis6" : "Joy1Axis7";
+            float hat = Axis(hatAxis);
+            if (Math.Abs(hat) > Math.Abs(value))
+            {
+                value = hat;
+                source = hatAxis + "=" + hat.ToString("0.00");
+            }
+
+            if (SafeKey(positive) || SafeKey(altPositive))
+            {
+                value = 1f;
+                source = "key";
+            }
+            else if (SafeKey(negative) || SafeKey(altNegative))
+            {
+                value = -1f;
+                source = "key";
+            }
 
             if (Math.Abs(value) < 0.2f) value = 0f;
 
