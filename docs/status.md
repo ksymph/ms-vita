@@ -58,9 +58,19 @@ resolve. Details: [`analysis.md`](analysis.md) §2.
 
 ### Backend status: one assembly each
 
-**IL2CPP** — after **7.3 hours** `il2cpp.exe` failed with
-`Error while creating VTable for <obfuscated type>` inside Rewired's obfuscated
-`Rewired_Core.dll` (a base method and a property getter collide).
+**IL2CPP** — `il2cpp.exe` fails in **~75 s** (the 7.3 h was the whole build), so each
+experiment is 4–5 minutes. The `code` stage runs four Cecil repair passes on
+`Rewired_Core.dll`, each of which removed exactly one obfuscator artefact:
+
+| pass | error removed |
+|---|---|
+| `normalize-overrides` | `Error while creating VTable … jlQWW…` |
+| `seal-abstract` | `Invalid method 'null' … TiltControl` |
+| `iface-fix` | `IControllerTemplateElement::get_exists` not implemented |
+| `retarget-facade` | `ISerializationCallbackReceiver` not implemented on `ControllerSetSelector` |
+
+Current failure: `Invalid method 'null' found in vtable for
+Rewired.Controller/Axis/…/LUREtyDBubYiJUMyTsYzDiMztmsw`.
 
 **Mono AOT** — three assemblies that cannot be AOT-compiled at all (2018.4 profiling/analytics
 modules, `Rewired_Windows`) are now dropped or stubbed, but `mono-xcompiler.exe` then **crashes
@@ -104,10 +114,11 @@ data pins the whole contract (one `_MainTex`, one pass, Transparent queue, `Cull
 
 ## Not yet done
 
-- **First game player** — blocked in one assembly per backend (see above).
-- `shader_rules`: hand-author `16bitMonsters/*` + `tk2d/BlendVertexColor`, delete the three
-  legacy particle stubs, fix the 5 materials with no shader. Decision and extracted facts:
-  [`../shaders/README.md`](../shaders/README.md).
+- **First game player** — IL2CPP gets further every pass; see the table above.
+- **Shaders — DONE.** `shader_rules` installs the three hand-authored shaders, deletes the three
+  legacy particle stubs and re-points 57 materials; a real build emits zero `Shader error` lines.
+  The "5 materials with no shader" never existed — they reference built-in `Sprites/Default`
+  and `Particles/Standard Unlit`.
 - UGUI `EventSystem` GUID repair for `MainScene`.
 - Steamworks / `Team17.Online` stubs and the `Compat.Pad` input shim.
 - VPK of the game on hardware; `ux0:data/…/log.txt`.

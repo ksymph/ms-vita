@@ -22,6 +22,18 @@ from . import common as C
 REWRITER_PROJECT = "tools/rewriter/Rewriter.csproj"
 
 
+def _managed_search_paths() -> list[str]:
+    """Host-side folders holding the Unity/PSP2 assemblies the rewriter must resolve.
+
+    Without them Cecil cannot resolve `UnityEngine.ISerializationCallbackReceiver`, and an
+    explicit interface implementation whose declaring type does not resolve is silently
+    skipped - which is how a "not implemented on non-abstract class" error slips through.
+    """
+    tools = C.wine_prefix() / "drive_c" / C.PSP2_MODULE_REL.replace("/", "/") / "Tools"
+    mono = tools / "MonoPSP2"
+    return [str(p) for p in (tools, mono) if p.is_dir()]
+
+
 def _rewriter_dll() -> Path:
     return C.work_dir() / "rewriter" / "msrewriter.dll"
 
@@ -89,6 +101,62 @@ def run(*, force: bool = False) -> bool:
     if cp.returncode != 0:
         print((cp.stderr or "").strip())
         return False
+
+    # Rewired's obfuscated vtable breaks IL2CPP: a property getter and a plain override both
+    # normalise to the same base method name. Renaming the (forwarding) accessors is
+    # behaviour-preserving, and the Mono backend does not care either way.
+    rewired = out / "Rewired_Core.dll"
+    if rewired.is_file():
+        patched = out / "Rewired_Core.norm.dll"
+        paths = _managed_search_paths()
+        path_args: list[str] = []
+        for p in paths:
+            path_args += ["--path", p]
+        cp = C.run_host(["dotnet", str(_rewriter_dll()), "normalize-overrides", str(rewired), str(patched)]
+                        + path_args, check=False, timeout=600)
+        lines = (cp.stdout or "").strip().splitlines()
+        for line in lines[-2:]:
+            print(f"[code] {line}")
+        if cp.returncode != 0 or not patched.is_file():
+            print((cp.stderr or "").strip())
+            return False
+
+        # Second obfuscation artefact: an abstract property getter whose implementation the
+        # obfuscator renamed (`get_Foo` -> `Foo`), leaving concrete subclasses with an
+        # unfillable vtable slot ("Invalid method 'null' found in vtable for X").
+        sealed_path = out / "Rewired_Core.sealed.dll"
+        cp = C.run_host(["dotnet", str(_rewriter_dll()), "seal-abstract", str(patched), str(sealed_path)],
+                        check=False, timeout=600)
+        lines = (cp.stdout or "").strip().splitlines()
+        for line in lines[-2:]:
+            print(f"[code] {line}")
+        if cp.returncode != 0 or not sealed_path.is_file():
+            print((cp.stderr or "").strip())
+            return False
+        # Third artefact: interface members implemented only through a renamed twin interface,
+        # which IL2CPP rejects as "not implemented on non-abstract class".
+        iface_path = out / "Rewired_Core.iface.dll"
+        cp = C.run_host(["dotnet", str(_rewriter_dll()), "iface-fix", str(sealed_path), str(iface_path)]
+                        + path_args, check=False, timeout=600)
+        lines = (cp.stdout or "").strip().splitlines()
+        for line in lines[-2:]:
+            print(f"[code] {line}")
+        if cp.returncode != 0 or not iface_path.is_file():
+            print((cp.stderr or "").strip())
+            return False
+        # Fourth artefact: every type reference points at the `UnityEngine` facade; the linker
+        # rewrites interface lists but not always the MethodImpl declarations, and IL2CPP then
+        # reports the interface as unimplemented. Re-scope to the real module up front.
+        facade_path = out / "Rewired_Core.facade.dll"
+        cp = C.run_host(["dotnet", str(_rewriter_dll()), "retarget-facade", str(iface_path), str(facade_path)]
+                        + path_args, check=False, timeout=600)
+        lines = (cp.stdout or "").strip().splitlines()
+        for line in lines[-2:]:
+            print(f"[code] {line}")
+        if cp.returncode != 0 or not facade_path.is_file():
+            print((cp.stderr or "").strip())
+            return False
+        facade_path.replace(rewired)
 
     # Record what the stage did, so later stages and the docs can point at evidence.
     from .common import sha256

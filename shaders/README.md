@@ -5,6 +5,10 @@ to decompile them. AssetRipper Free exports dummy bodies and decompilation is a 
 feature, but there is nothing here worth decompiling: the game data pins the entire contract,
 and each shader is one texture, one pass, vertex-coloured.
 
+**Status (2026-11-13): implemented and verified.** The sources in this directory are installed
+by `tools/ms/shader_rules.py` from the `project` stage, and a real PSP2 build now reports
+**zero** `Shader error` lines.
+
 ## Facts extracted from the shipped build (UnityPy)
 
 | Shader | Properties | Subshaders / passes | Tags |
@@ -27,27 +31,44 @@ The only difference between the two `16bitMonsters` variants is the blend:
 | `AdditiveVertexColor` | `SrcAlpha One` |
 
 `tk2d/BlendVertexColor` is tk2d's stock sprite shader and has the same shape (alpha blended,
-vertex colour multiplied).
+vertex colour multiplied). The only runtime `Shader.Find` in the game's managed code is
+`tk2d/BlendVertexColor` (verified by scanning the assemblies for shader-name strings).
 
-The property *description* `"Base (RGB) Trans (A)"` is Unity's own wording for
-`Legacy Shaders/Transparent/Diffuse`, which confirms the intended semantics: unlit, tinted,
-alpha-blended sprite drawing.
+## The sources
 
-## What to write
+| File | Installed over |
+|---|---|
+| `16bitMonsters_BlendVertexColor.shader` | `Assets/Shader/16bitMonsters_BlendVertexColor.shader` |
+| `16bitMonsters_AdditiveVertexColor.shader` | `Assets/Shader/16bitMonsters_AdditiveVertexColor.shader` |
+| `tk2d_BlendVertexColor.shader` | `Assets/Resources/blendvertexcolor.shader` |
 
-One file per shader in this directory, SGX543-safe:
+Each is ~70 lines: one `_MainTex`, one `CGPROGRAM` pass, `fixed` arithmetic,
+`UnityObjectToClipPos` + `TRANSFORM_TEX`, output `tex2D(_MainTex, uv) * vertexColour`,
+`Fallback Off`. SGX543-safe: no lighting, no fog, no `multi_compile`, no keywords.
 
-- no lighting, no fog, no `#pragma multi_compile`, no `#pragma target` beyond `2.0`
-- `fixed4`/`fixed` arithmetic, one `sampler2D`, one `appdata`/`v2f` pair
-- multiply vertex colour and `_MainTex` (tk2d encodes tint in vertex colours)
-- alpha blend / additive as above, `ZWrite Off`, `Cull Off`, `Lighting Off`
+## Engine shaders: the stubs are deleted, not rewritten
 
-## Engine shaders: delete the stubs, do not rewrite them
+`Legacy Shaders/Particles/{Additive,Alpha Blended,Alpha Blended Premultiply}`, `Sprites/Default`
+and `Particles/Standard Unlit` are Unity built-ins. AssetRipper shadowed the three legacy ones
+with dummy `.shader` files, and in 2018.2 the engine names them `Particles/*` (no
+`Legacy Shaders/` prefix). `shader_rules` therefore:
 
-`Legacy Shaders/Particles/{Additive,Alpha Blended,Alpha Blended Premultiply}`,
-`Sprites/Default` and `Particles/Standard Unlit` are Unity built-ins. AssetRipper replaced the
-three legacy ones with dummy `.shader` stubs; the fix is to **delete those stub files** (or
-re-point the few materials that use them), so the engine's real shaders apply. Only the three
-custom shaders are ours to write.
+- deletes the three stub `.shader` + `.meta` files, and
+- re-points the 57 materials that referenced them at the built-in fileIDs from
+  `Editor/Data/Resources/unity_builtin_extra`:
+  `Particles/Alpha Blended` = 203 (55 materials), `Particles/Additive` = 200 (1),
+  `Particles/Alpha Blended Premultiply` = 207 (1).
 
-Also outstanding: 5 materials in `MainMenu` have no shader at all after the rip.
+The stage fails rather than proceeding if any `DummyShaderTextExporter` body or dangling shader
+reference survives.
+
+## Verification
+
+There is no API for shader compile errors in Unity 2018.2 (`ShaderUtil.ShaderHasError` and
+`ShaderMessage` are 2019+). Validate with a real build and grep:
+
+```bash
+MS_SCRIPTING_BACKEND=Mono2x MS_LOG_FILE=$PWD/artifacts/shader-check.log \
+  bash ms-vita/tools/run-build.sh
+grep -c "Shader error" artifacts/shader-check.log     # must be 0
+```

@@ -14,7 +14,7 @@ from . import code as code_mod
 from . import common as C
 from . import doctor as doctor_mod
 from . import package as package_mod
-from . import platform_setup, rip as rip_mod
+from . import platform_setup, rip as rip_mod, shader_rules
 
 STAGES = ("rip", "code", "link", "project", "build", "package")
 
@@ -146,6 +146,15 @@ def stage_project(**_) -> bool:
         shutil.copy2(stub, plugins / f"{C.REWIRED_WINDOWS}.dll")
         _log("project", f"installed {C.REWIRED_WINDOWS}.dll stub (GUID preserved)")
 
+    # Rewired_Core itself is rewritten by the `code` stage (vtable-fix for IL2CPP); the rip's
+    # copy in Assets/Plugins is the original, so install the patched one and keep the .meta.
+    rewired = assemblies / "Rewired_Core.dll"
+    if rewired.is_file():
+        shutil.copy2(rewired, plugins / "Rewired_Core.dll")
+        if not (plugins / "Rewired_Core.dll.meta").is_file():
+            _log("project", "warning: no exported .meta for Rewired_Core.dll; references may break")
+        _log("project", "installed patched Rewired_Core.dll (vtable-fix applied by `code`)")
+
     # Editor-side build script (C# 4 compatible).
     src = C.repo_root() / "tools" / "unity" / "BuildPSP2.cs"
     dst = out / "Assets" / "Editor" / "BuildPSP2.cs"
@@ -153,8 +162,14 @@ def stage_project(**_) -> bool:
     shutil.copy2(src, dst)
     _log("project", f"installed {dst.relative_to(out)}")
 
+    # Shader rules: hand-authored sources replace AssetRipper's dummy bodies, and the
+    # built-in particle stubs are deleted (materials are re-pointed at the engine shaders).
+    if not shader_rules.apply(out):
+        _log("project", "shader rules failed; refusing to hand over a project with error shaders")
+        return False
+
     _trim_build_scenes(out)
-    _log("project", "asset/shader rules are not applied yet (data-driven rules come after the first player)")
+    _log("project", "texture/audio rules are not applied yet (they need on-device memory numbers)")
     return True
 
 

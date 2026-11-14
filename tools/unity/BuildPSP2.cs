@@ -104,7 +104,11 @@ public static class MSBuild
             opts.locationPathName = output;
             opts.target = BuildTarget.PSP2;
             opts.targetGroup = BuildTargetGroup.PSP2;
-            opts.options = BuildOptions.None;
+            // MS_DEV_BUILD=1 asks IL2CPP for a development build, which turns its opaque
+            // "Invalid method 'null' found in vtable" errors into ones that name the member.
+            opts.options = Environment.GetEnvironmentVariable("MS_DEV_BUILD") == "1"
+                ? BuildOptions.Development
+                : BuildOptions.None;
 
             // Return type differs between editor versions; call without binding it.
             BuildPipeline.BuildPlayer(opts);

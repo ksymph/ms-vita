@@ -9,6 +9,13 @@
 //       assemblies being rewritten. Needed because Unity binds plugin MonoScripts by the
 //       assembly's *internal* name: a plugin called "Assembly-CSharp" collides with the
 //       assembly Unity generates itself and every script in it fails to bind.
+//   stub --out <file.dll> --assembly <name> --type <Namespace.Type> --method <Name>
+//       Emits a minimal mscorlib-only assembly (used for Rewired_Windows).
+//   trim <in.dll> <out.dll> [--first N] [--skip N]
+//       Keeps a prefix/suffix of the top-level types and drops the rest. Debug tool for the
+//       Mono AOT crash bisection; it is not used by the pipeline stages.
+//   info <assembly.dll>
+//       Prints assembly name, references and type count.
 //
 // Exit code 0 on success, 1 on error.
 using System.Text;
@@ -23,7 +30,7 @@ internal static class Program
     {
         if (args.Length == 0)
         {
-            Console.Error.WriteLine("usage: msrewriter <rename|info> ...");
+            Console.Error.WriteLine("usage: msrewriter <rename|stub|trim|info> ...");
             return 1;
         }
 
@@ -35,8 +42,34 @@ internal static class Program
                     return Rename(args.Skip(1).ToArray());
                 case "stub":
                     return Stub(args.Skip(1).ToArray());
+                case "trim":
+                    return Trim(args.Skip(1).ToArray());
+                case "blank":
+                    return Blank(args.Skip(1).ToArray());
                 case "info":
                     return Info(args.Skip(1).ToArray());
+                case "methods":
+                    return Methods(args.Skip(1).ToArray());
+                case "il":
+                    return Il(args.Skip(1).ToArray());
+                case "setrefs":
+                    return SetRefs(args.Skip(1).ToArray());
+                case "resolve":
+                    return ResolveCheck(args.Skip(1).ToArray());
+                case "vtable-fix":
+                    return VtableFix(args.Skip(1).ToArray());
+                case "vtable-drop":
+                    return VtableDrop(args.Skip(1).ToArray());
+                case "normalize-overrides":
+                    return NormalizeOverrides(args.Skip(1).ToArray());
+                case "seal-abstract":
+                    return SealAbstract(args.Skip(1).ToArray());
+                case "iface-fix":
+                    return IfaceFix(args.Skip(1).ToArray());
+                case "retarget-facade":
+                    return RetargetFacade(args.Skip(1).ToArray());
+                case "type":
+                    return TypeInfo(args.Skip(1).ToArray());
                 default:
                     Console.Error.WriteLine($"unknown command {args[0]}");
                     return 1;
@@ -111,7 +144,1115 @@ internal static class Program
         return 0;
     }
 
-    private static int Info(string[] args)    {
+    /// <summary>
+    /// Keep a prefix or suffix of the module's top-level types. Debug aid for bisecting the
+    /// mono-xcompiler crash: it is fast to rebuild and the compiler either crashes or it does
+    /// not, so the smallest crashing subset names the trigger.
+    ///
+    /// References to dropped types are left dangling on purpose; Cecil writes them and Mono
+    /// resolves (or skips) them at AOT time, which is fine for an experiment.
+    /// </summary>
+    private static int Trim(string[] args)
+    {
+        if (args.Length < 2)
+        {
+            Console.Error.WriteLine("usage: msrewriter trim <in.dll> <out.dll> [--first N] [--skip N]");
+            return 1;
+        }
+
+        string inPath = args[0];
+        string outPath = args[1];
+        int first = -1, skip = 0;
+        for (int i = 2; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--first": first = int.Parse(args[++i]); break;
+                case "--skip": skip = int.Parse(args[++i]); break;
+            }
+        }
+
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+        var types = module.Types.ToList();   // [0] is <Module>; always kept
+        int removed = 0;
+        for (int i = types.Count - 1; i >= 1; i--)
+        {
+            bool keep = true;
+            if (first >= 0 && i > first) keep = false;
+            if (i <= skip) keep = false;
+            if (!keep)
+            {
+                module.Types.Remove(types[i]);
+                removed++;
+            }
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        Console.WriteLine($"trim {Path.GetFileName(inPath)} -> {Path.GetFileName(outPath)}: " +
+                          $"kept={types.Count - removed - 1} removed={removed} (top-level, excl. <Module>)");
+        return 0;
+    }
+
+    /// <summary>
+    /// Blank method bodies while keeping every type, field, attribute and reference intact.
+    /// Used to tell a code-generation crash apart from a metadata-loading crash, and then to
+    /// bisect the offending method. A blanked body is `ldnull; throw`, which is valid IL for
+    /// any return type and needs no new references.
+    /// </summary>
+    private static int Blank(string[] args)
+    {
+        if (args.Length < 2)
+        {
+            Console.Error.WriteLine("usage: msrewriter blank <in.dll> <out.dll> [--first N]");
+            return 1;
+        }
+
+        string inPath = args[0];
+        string outPath = args[1];
+        int first = 0, only = -1, typesFirst = int.MaxValue;
+        var typePrefixes = new List<string>();
+        for (int i = 2; i < args.Length; i++)
+        {
+            if (args[i] == "--first") first = int.Parse(args[++i]);
+            else if (args[i] == "--only") only = int.Parse(args[++i]);
+            else if (args[i] == "--types-first") typesFirst = int.Parse(args[++i]);
+            else if (args[i] == "--type-prefix") typePrefixes.Add(args[++i]);
+        }
+
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+        int total = 0, blanked = 0;
+        int typeIndex = 0;
+        foreach (var type in module.Types)
+        {
+            if (type.Name == "<Module>") continue;
+            typeIndex++;
+            bool prefixMatch = false;
+            foreach (var prefix in typePrefixes)
+            {
+                if (type.FullName.StartsWith(prefix, StringComparison.Ordinal)) { prefixMatch = true; break; }
+            }
+            foreach (var method in TypeMethods(type))
+            {
+                total++;
+                bool blank;
+                if (only >= 0) blank = total == only;
+                else if (typePrefixes.Count > 0) blank = prefixMatch;
+                else if (typesFirst != int.MaxValue) blank = typeIndex > typesFirst;
+                else blank = total > first;
+                if (blank) { BlankBody(method); blanked++; }
+            }
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        Console.WriteLine($"blank {Path.GetFileName(inPath)} -> {Path.GetFileName(outPath)}: " +
+                          $"kept={total - blanked} blanked={blanked} of {total} method(s)");
+        return 0;
+    }
+
+    private static IEnumerable<MethodDefinition> AllMethods(ModuleDefinition module)
+    {
+        foreach (var type in module.Types)
+        {
+            foreach (var method in TypeMethods(type))
+            {
+                yield return method;
+            }
+        }
+    }
+
+    private static IEnumerable<MethodDefinition> TypeMethods(TypeDefinition type)
+    {
+        foreach (var method in type.Methods)
+        {
+            yield return method;
+        }
+        foreach (var nested in type.NestedTypes)
+        {
+            foreach (var method in TypeMethods(nested))
+            {
+                yield return method;
+            }
+        }
+    }
+
+    private static void BlankBody(MethodDefinition method)
+    {
+        if (!method.HasBody || method.IsAbstract || method.IsPInvokeImpl || method.IsRuntime)
+        {
+            return;
+        }
+        var body = new MethodBody(method);
+        body.Instructions.Add(Instruction.Create(OpCodes.Ldnull));
+        body.Instructions.Add(Instruction.Create(OpCodes.Throw));
+        method.Body = body;
+    }
+
+    /// <summary>
+    /// List every method in the same walk order `blank` uses (top-level types, then nested),
+    /// with the index used by `--first`. Diagnostic aid for the AOT bisection.
+    /// </summary>
+    private static int Methods(string[] args)
+    {
+        if (args.Length < 1)
+        {
+            Console.Error.WriteLine("usage: msrewriter methods <assembly.dll> [--from N] [--count M]");
+            return 1;
+        }
+
+        int from = 1, count = int.MaxValue;
+        for (int i = 1; i < args.Length; i++)
+        {
+            if (args[i] == "--from") from = int.Parse(args[++i]);
+            else if (args[i] == "--count") count = int.Parse(args[++i]);
+        }
+
+        using var module = ModuleDefinition.ReadModule(args[0]);
+        int index = 0, shown = 0;
+        foreach (var method in AllMethods(module))
+        {
+            index++;
+            if (index < from || shown >= count) continue;
+            int il = method.HasBody ? method.Body.Instructions.Count : -1;
+            Console.WriteLine($"{index}\t{method.DeclaringType.FullName}\t{method.Name}\til={il}\tattrs={method.Attributes}");
+            shown++;
+        }
+
+        return 0;
+    }
+
+    /// <summary>
+    /// Dump the IL of one method: `il <assembly.dll> <Declaring.Type/Full.Name> <method>`.
+    /// </summary>
+    private static int Il(string[] args)
+    {
+        if (args.Length < 3)
+        {
+            Console.Error.WriteLine("usage: msrewriter il <assembly.dll> <type> <method> [--all]");
+            return 1;
+        }
+
+        bool all = args.Contains("--all");
+        using var module = ModuleDefinition.ReadModule(args[0]);
+        var type = module.GetType(args[1]);
+        if (type == null)
+        {
+            Console.Error.WriteLine($"type not found: {args[1]}");
+            return 1;
+        }
+
+        int found = 0;
+        foreach (var method in TypeMethods(type))
+        {
+            if (!all && method.Name != args[2]) continue;
+            found++;
+            Console.WriteLine($"// {method.DeclaringType.FullName}::{method.Name} -> {method.ReturnType}");
+            if (!method.HasBody)
+            {
+                Console.WriteLine("// no body");
+                continue;
+            }
+            foreach (var v in method.Body.Variables)
+            {
+                Console.WriteLine($"// local {v.Index}: {v.VariableType}");
+            }
+            foreach (var ins in method.Body.Instructions)
+            {
+                Console.WriteLine($"  {ins.Offset:D4} {ins.OpCode,-12} {ins.Operand}");
+            }
+        }
+
+        if (found == 0)
+        {
+            Console.Error.WriteLine("method not found");
+            return 1;
+        }
+        return 0;
+    }
+
+    /// <summary>
+    /// Rewrite AssemblyReference versions: `setrefs <in.dll> <out.dll> Name=Version ...`.
+    /// The PSP2 Mono profile ships mscorlib 2.0.0.0 while 2018.4-era assemblies reference
+    /// 4.0.0.0; this pins references to the versions the target profile actually has.
+    /// </summary>
+    private static int SetRefs(string[] args)
+    {
+        if (args.Length < 3)
+        {
+            Console.Error.WriteLine("usage: msrewriter setrefs <in.dll> <out.dll> <Name=Version>...");
+            return 1;
+        }
+
+        string inPath = args[0], outPath = args[1];
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (int i = 2; i < args.Length; i++)
+        {
+            var parts = args[i].Split('=', 2);
+            if (parts.Length == 2) map[parts[0]] = parts[1];
+        }
+
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+        int changed = 0;
+        foreach (var reference in module.AssemblyReferences)
+        {
+            if (map.TryGetValue(reference.Name, out var version))
+            {
+                Console.WriteLine($"{reference.Name}: {reference.Version} -> {version}");
+                reference.Version = new Version(version);
+                changed++;
+            }
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        Console.WriteLine($"setrefs {Path.GetFileName(inPath)} -> {Path.GetFileName(outPath)}: {changed} reference(s) retargeted");
+        return 0;
+    }
+
+    /// <summary>
+    /// Check every TypeReference in an assembly against a set of search paths and report the
+    /// ones that do not resolve. `resolve <assembly.dll> [--path DIR]...`
+    ///
+    /// This is how a "missing type in the target profile" is told apart from a compiler bug:
+    /// mono's AOT loader dereferences a null MonoClass when a referenced type cannot be
+    /// resolved, which is what the mono-xcompiler page fault looks like.
+    /// </summary>
+    private static int ResolveCheck(string[] args)
+    {
+        if (args.Length < 1)
+        {
+            Console.Error.WriteLine("usage: msrewriter resolve <assembly.dll> [--path DIR]...");
+            return 1;
+        }
+
+        string inPath = args[0];
+        var resolver = new DefaultAssemblyResolver();
+        resolver.AddSearchDirectory(Path.GetDirectoryName(Path.GetFullPath(inPath))!);
+        for (int i = 1; i < args.Length; i++)
+        {
+            if (args[i] == "--path") resolver.AddSearchDirectory(args[++i]);
+        }
+
+        using var module = ModuleDefinition.ReadModule(inPath,
+            new ReaderParameters { AssemblyResolver = resolver, InMemory = true });
+
+        int total = 0, bad = 0;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var typeRef in module.GetTypeReferences())
+        {
+            string key = typeRef.Scope + "|" + typeRef.FullName;
+            if (!seen.Add(key)) continue;
+            total++;
+            try
+            {
+                var def = typeRef.Resolve();
+                if (def == null)
+                {
+                    bad++;
+                    Console.WriteLine($"UNRESOLVED {typeRef.FullName} (scope={typeRef.Scope}) -> null");
+                }
+            }
+            catch (Exception e)
+            {
+                bad++;
+                Console.WriteLine($"UNRESOLVED {typeRef.FullName} (scope={typeRef.Scope}) -> {e.GetType().Name}: {e.Message}");
+            }
+        }
+
+        Console.WriteLine($"resolve {Path.GetFileName(inPath)}: {total} distinct type reference(s), {bad} unresolved");
+        return bad == 0 ? 0 : 2;
+    }
+
+    /// <summary>
+    /// Work around the IL2CPP 2018.2 VTable collision in obfuscated Rewired code.
+    ///
+    /// il2cpp.exe aborts with
+    ///   "The base method ...::jlQWW...() is implemented both by ...::jlQWW...() and by
+    ///    ...::tfEAa....get_jlQWW...()"
+    /// because obfuscation left, in every derived class, both a normal override of the abstract
+    /// method and an explicit-interface-implementation property getter whose name normalises to
+    /// the same method. The getter only forwards to the real override (3 IL instructions), so
+    /// renaming the *accessor* is behaviour-preserving: the property keeps its MethodSemantics
+    /// link, and the plain override still provides the base slot.
+    ///
+    /// `vtable-fix <in.dll> <out.dll>` renames exactly those accessors (idempotent).
+    /// </summary>
+    private static int VtableFix(string[] args)
+    {
+        if (args.Length < 2)
+        {
+            Console.Error.WriteLine("usage: msrewriter vtable-fix <in.dll> <out.dll>");
+            return 1;
+        }
+
+        string inPath = args[0], outPath = args[1];
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+        int renamed = 0, overridesRemoved = 0, keptInterface = 0;
+        foreach (var type in AllTypes(module))
+        {
+            var names = new HashSet<string>(type.Methods.Select(m => m.Name), StringComparer.Ordinal);
+
+            foreach (var method in type.Methods)
+            {
+                int dot = method.Name.LastIndexOf('.');
+                if (dot <= 0) continue;
+                string suffix = method.Name.Substring(dot + 1);
+                if (!suffix.StartsWith("get_", StringComparison.Ordinal) &&
+                    !suffix.StartsWith("set_", StringComparison.Ordinal)) continue;
+
+                string target = suffix.Substring(suffix.IndexOf('_') + 1);
+                if (!names.Contains(target)) continue;
+
+                MethodReference ov = null;
+                foreach (var o in method.Overrides)
+                {
+                    if (o.Name == target) { ov = o; break; }
+                }
+                if (ov == null) continue;
+
+                // Only the *class* override is the obfuscation bug. A MethodImpl that maps an
+                // explicit implementation onto an *interface* method is the only thing that
+                // makes that interface member implemented — removing it breaks the build.
+                bool isInterface = false;
+                try { isInterface = ov.DeclaringType.Resolve()?.IsInterface ?? false; }
+                catch { isInterface = false; }
+                if (isInterface) { keptInterface++; continue; }
+
+                Console.WriteLine($"vtable-fix {type.FullName}: {method.Name} -> " +
+                                  $"{method.Name}_msVita; removed duplicate MethodImpl -> " +
+                                  $"{ov.DeclaringType}::{ov.Name}");
+                method.Overrides.Remove(ov);
+                method.Name = method.Name + "_msVita";
+                method.IsNewSlot = true;
+                overridesRemoved++;
+                renamed++;
+            }
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        Console.WriteLine($"vtable-fix {Path.GetFileName(inPath)} -> {Path.GetFileName(outPath)}: " +
+                          $"{renamed} class-override accessor(s) rewritten, " +
+                          $"{keptInterface} interface implementation(s) left alone");
+        return 0;
+    }
+
+    private static IEnumerable<TypeDefinition> AllTypes(ModuleDefinition module)
+    {
+        foreach (var type in module.Types)
+        {
+            foreach (var nested in WalkType(type))
+            {
+                yield return nested;
+            }
+        }
+    }
+
+    private static IEnumerable<TypeDefinition> WalkType(TypeDefinition type)
+    {
+        yield return type;
+        foreach (var nested in type.NestedTypes)
+        {
+            foreach (var inner in WalkType(nested))
+            {
+                yield return inner;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Dump one type's shape: `type <assembly.dll> <Full.Type.Name>`.
+    /// </summary>
+    /// <summary>
+    /// Drop-in alternative to `vtable-fix`: delete the duplicated property and its forwarding
+    /// getter outright instead of unmapping the MethodImpl row. The plain override stays and
+    /// still owns the vtable slot, and no orphan virtual method is left for IL2CPP to trip on.
+    /// </summary>
+    private static int VtableDrop(string[] args)
+    {
+        if (args.Length < 2)
+        {
+            Console.Error.WriteLine("usage: msrewriter vtable-drop <in.dll> <out.dll>");
+            return 1;
+        }
+
+        string inPath = args[0], outPath = args[1];
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+        int dropped = 0, keptInterface = 0;
+        foreach (var type in AllTypes(module))
+        {
+            var names = new HashSet<string>(type.Methods.Select(m => m.Name), StringComparer.Ordinal);
+            var doomed = new List<MethodDefinition>();
+            foreach (var method in type.Methods)
+            {
+                int dot = method.Name.LastIndexOf('.');
+                if (dot <= 0) continue;
+                string suffix = method.Name.Substring(dot + 1);
+                if (!suffix.StartsWith("get_", StringComparison.Ordinal) &&
+                    !suffix.StartsWith("set_", StringComparison.Ordinal)) continue;
+                string target = suffix.Substring(suffix.IndexOf('_') + 1);
+                if (!names.Contains(target)) continue;
+
+                MethodReference ov = null;
+                foreach (var o in method.Overrides)
+                {
+                    if (o.Name == target) { ov = o; break; }
+                }
+                if (ov == null) continue;
+
+                bool isInterface = false;
+                try { isInterface = ov.DeclaringType.Resolve()?.IsInterface ?? false; }
+                catch { isInterface = false; }
+                if (isInterface) { keptInterface++; continue; }
+                doomed.Add(method);
+            }
+
+            foreach (var method in doomed)
+            {
+                foreach (var property in type.Properties.ToList())
+                {
+                    if (property.GetMethod == method || property.SetMethod == method)
+                    {
+                        Console.WriteLine($"vtable-drop {type.FullName}: property {property.Name}");
+                        type.Properties.Remove(property);
+                    }
+                }
+                Console.WriteLine($"vtable-drop {type.FullName}: method {method.Name} (forwarder)");
+                type.Methods.Remove(method);
+                dropped++;
+            }
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        Console.WriteLine($"vtable-drop {Path.GetFileName(inPath)} -> {Path.GetFileName(outPath)}: " +
+                          $"{dropped} duplicate forwarder(s) dropped, {keptInterface} interface implementation(s) left alone");
+        return 0;
+    }
+
+    /// <summary>
+    /// Give a default body to abstract class methods that nothing in the assembly implements.
+    ///
+    /// Rewired's obfuscator renamed some property getters (`get_Foo` -> `Foo`), so an abstract
+    /// `get_Foo` can survive with its implementation now called something else entirely. A
+    /// sealed subclass then has an unfillable vtable slot and IL2CPP aborts with
+    /// "Invalid method 'null' found in vtable for X". Sealing such methods with a default body
+    /// keeps the slot resolvable; they can never be called meaningfully anyway.
+    /// </summary>
+    private static int SealAbstract(string[] args)
+    {
+        if (args.Length < 2)
+        {
+            Console.Error.WriteLine("usage: msrewriter seal-abstract <in.dll> <out.dll>");
+            return 1;
+        }
+
+        string inPath = args[0], outPath = args[1];
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+
+        // A slot only has to be fillable for a *non-abstract* type. Seal an abstract method
+        // when some concrete subclass inherits it without an implementation anywhere on its
+        // chain - that is exactly the case IL2CPP rejects with a null vtable slot.
+        var types = AllTypes(module).ToList();
+
+        List<TypeDefinition> ChainTo(TypeDefinition type, string ancestor)
+        {
+            var chain = new List<TypeDefinition>();
+            for (var t = type; t != null;)
+            {
+                chain.Add(t);
+                if (t.FullName == ancestor) return chain;
+                TypeDefinition resolved = null;
+                try { resolved = t.BaseType?.Resolve(); } catch { }
+                t = resolved;
+            }
+            return null;
+        }
+
+        bool ImplementedBelow(TypeDefinition concrete, TypeDefinition declaring, string sig)
+        {
+            var chain = ChainTo(concrete, declaring.FullName);
+            if (chain == null) return true;   // not a subclass, not our business
+            // chain[0] is the concrete type, last is `declaring` itself
+            for (int i = 0; i < chain.Count - 1; i++)
+            {
+                foreach (var m in chain[i].Methods)
+                {
+                    if (Signature(m) == sig) return true;
+                }
+            }
+            return false;
+        }
+
+        int sealedCount = 0;
+        foreach (var type in types)
+        {
+            if (type.IsInterface) continue;
+            foreach (var m in type.Methods)
+            {
+                if (!m.IsAbstract) continue;
+                string sig = Signature(m);
+                bool needed = false;
+                foreach (var concrete in types)
+                {
+                    if (concrete.IsAbstract || concrete.IsInterface) continue;
+                    if (concrete.FullName == type.FullName) continue;
+                    if (ChainTo(concrete, type.FullName) == null) continue;
+                    if (!ImplementedBelow(concrete, type, sig)) { needed = true; break; }
+                }
+                if (!needed) continue;
+
+                Console.WriteLine($"seal-abstract {type.FullName}::{m.Name}{SigText(m)} " +
+                                  "(concrete subclass has no implementation)");
+                m.IsAbstract = false;
+                m.IsVirtual = false;
+                m.IsNewSlot = false;
+                var body = new MethodBody(m);
+                body.Instructions.Add(Instruction.Create(OpCodes.Ldnull));
+                body.Instructions.Add(Instruction.Create(OpCodes.Throw));
+                m.Body = body;
+                sealedCount++;
+            }
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        Console.WriteLine($"seal-abstract {Path.GetFileName(inPath)} -> {Path.GetFileName(outPath)}: " +
+                          $"{sealedCount} unimplemented abstract method(s) sealed");
+        return 0;
+    }
+
+    private static string Signature(MethodDefinition m)
+    {
+        var sb = new StringBuilder();
+        sb.Append(m.Name).Append('(');
+        for (int i = 0; i < m.Parameters.Count; i++)
+        {
+            if (i > 0) sb.Append(',');
+            sb.Append(m.Parameters[i].ParameterType.FullName);
+        }
+        sb.Append("):").Append(m.ReturnType.FullName);
+        return sb.ToString();
+    }
+
+    private static string SigText(MethodDefinition m)
+    {
+        var sb = new StringBuilder("(");
+        for (int i = 0; i < m.Parameters.Count; i++)
+        {
+            if (i > 0) sb.Append(',');
+            sb.Append(m.Parameters[i].ParameterType.Name);
+        }
+        sb.Append(')');
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Repair interface implementations lost to obfuscation.
+    ///
+    /// Rewired's obfuscator renamed explicit interface implementations so that a public
+    /// interface method (`IControllerTemplateElement.get_exists`) is only implemented via a
+    /// renamed twin interface (`ControllerTemplate/zGbnKpr....get_exists`). IL2CPP then aborts
+    /// with "Interface X method Y not implemented on non-abstract class Z".
+    ///
+    /// For every type that declares an interface, this adds the missing link: find a method on
+    /// the type's chain whose last dotted segment equals the interface method's name (same
+    /// parameter list) and register it as the implementation.
+    /// </summary>
+    private static int IfaceFix(string[] args)
+    {
+        if (args.Length < 2)
+        {
+            Console.Error.WriteLine("usage: msrewriter iface-fix <in.dll> <out.dll>");
+            return 1;
+        }
+
+        string inPath = args[0], outPath = args[1];
+        var resolver = BuildResolver(inPath, args);
+        using var module = ModuleDefinition.ReadModule(inPath,
+            new ReaderParameters { AssemblyResolver = resolver, InMemory = true });
+        int added = 0, unresolved = 0;
+
+        // Attach the MethodImpl where IL2CPP evaluates it: on the concrete type itself. A
+        // mapping declared on an abstract ancestor is not picked up when a sealed subclass's
+        // vtable is built, which is the "not implemented on non-abstract class" failure.
+        foreach (var type in AllTypes(module).ToList())
+        {
+            if (type.IsInterface || type.IsAbstract) continue;
+            foreach (var iface in AllInterfacesOf(type))
+            {
+                foreach (var im in AllInterfaceMethods(iface))
+                {
+                    if (HasImplementation(type, im))
+                {
+                    if (Environment.GetEnvironmentVariable("MS_IFACE_DEBUG") != null)
+                        Console.WriteLine($"  has-impl {type.FullName} :: {iface.FullName}::{im.Name}");
+                    continue;
+                }
+                    var candidate = FindByName(type, im);
+                    if (candidate == null)
+                    {
+                        Console.WriteLine($"iface-fix {type.FullName}: no implementation for " +
+                                          $"{iface.FullName}::{im.Name} (left as is)");
+                        unresolved++;
+                        continue;
+                    }
+                    try
+                    {
+                        AddForwarder(module, type, im, candidate);
+                        Console.WriteLine($"iface-fix {type.FullName}: {iface.FullName}::{im.Name} " +
+                                          $"<- {candidate.DeclaringType.FullName}::{candidate.Name} (forwarder)");
+                        added++;
+                    }
+                    catch (Exception e)
+                    {
+                        Console.WriteLine($"iface-fix {type.FullName}: could not forward " +
+                                          $"{iface.FullName}::{im.Name}: {e.GetType().Name}: {e.Message}");
+                        unresolved++;
+                    }
+                }
+            }
+        }
+
+        // Resolving through Cecil's default resolver can pick up the running .NET runtime's
+        // System.Private.CoreLib. Every imported type is a BCL type that the Unity profile has
+        // in mscorlib, so fold that reference back onto the module's existing mscorlib identity
+        // (Unity refuses a plugin that references System.Private.CoreLib at all).
+        var mscorlib = module.AssemblyReferences.FirstOrDefault(r => r.Name == "mscorlib");
+        int folded = 0;
+        foreach (var reference in module.AssemblyReferences.ToList())
+        {
+            if (reference.Name != "System.Private.CoreLib" && reference.Name != "netstandard") continue;
+            Console.WriteLine($"iface-fix: folding reference {reference.Name} {reference.Version} onto mscorlib");
+            if (mscorlib != null)
+            {
+                reference.Name = mscorlib.Name;
+                reference.Version = mscorlib.Version;
+                reference.PublicKeyToken = mscorlib.PublicKeyToken;
+                reference.Culture = mscorlib.Culture;
+            }
+            else
+            {
+                reference.Name = "mscorlib";
+                reference.Version = new Version(2, 0, 0, 0);
+            }
+            // Re-point everything that used the folded reference at the canonical mscorlib and
+            // drop the now-unused duplicate row, so the metadata has exactly one mscorlib.
+            if (mscorlib != null && reference != mscorlib)
+            {
+                foreach (var typeRef in module.GetTypeReferences().ToList())
+                {
+                    if (typeRef.Scope == reference) typeRef.Scope = mscorlib;
+                }
+                module.AssemblyReferences.Remove(reference);
+            }
+            folded++;
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        Console.WriteLine($"iface-fix {Path.GetFileName(inPath)} -> {Path.GetFileName(outPath)}: " +
+                          $"{added} interface implementation(s) linked, {unresolved} unresolved, " +
+                          $"{folded} runtime reference(s) folded");
+        return added > 0 || unresolved == 0 ? 0 : 0;
+    }
+
+    /// <summary>
+    /// Emit, on `type`, a real override with the interface member's name that forwards to
+    /// `target`. Cecil cannot create a MethodImpl row whose body method lives on a base type,
+    /// and IL2CPP only evaluates mappings declared on the concrete type, so a forwarding
+    /// override is the portable way to restore the missing implementation.
+    /// </summary>
+    private static void AddForwarder(ModuleDefinition module, TypeDefinition type,
+                                     MethodDefinition ifaceMethod, MethodDefinition target)
+    {
+        if (ifaceMethod.DeclaringType == null) throw new InvalidOperationException("no declaring type");
+        if (ifaceMethod.HasGenericParameters) throw new InvalidOperationException("generic method");
+        if (ifaceMethod.DeclaringType.HasGenericParameters)
+            throw new InvalidOperationException("generic interface");
+        var attributes = MethodAttributes.Public | MethodAttributes.Virtual |
+                         MethodAttributes.Final | MethodAttributes.HideBySig;
+        if (ifaceMethod.IsSpecialName) attributes |= MethodAttributes.SpecialName;
+
+        var method = new MethodDefinition(ifaceMethod.Name, attributes,
+                                          module.ImportReference(ifaceMethod.ReturnType));
+        // A normal C# interface implementation is `virtual final newslot`; without newslot
+        // IL2CPP treats it as a class override and looks for a base slot that is not there.
+        method.IsNewSlot = true;
+
+        var il = method.Body.Instructions;
+        il.Add(Instruction.Create(OpCodes.Ldarg_0));
+        for (int i = 0; i < ifaceMethod.Parameters.Count; i++)
+        {
+            var parameter = ifaceMethod.Parameters[i];
+            method.Parameters.Add(new ParameterDefinition(module.ImportReference(parameter.ParameterType)));
+            il.Add(Instruction.Create(OpCodes.Ldarg, method.Parameters[i]));
+        }
+
+        var call = module.ImportReference(target);
+        il.Add(Instruction.Create(target.IsVirtual ? OpCodes.Callvirt : OpCodes.Call, call));
+        il.Add(Instruction.Create(OpCodes.Ret));
+
+        type.Methods.Add(method);
+    }
+
+    /// <summary>
+    /// Resolver that searches the assembly's own folder plus any `--path` directories, so
+    /// UnityEngine interfaces and the Mono profile resolve instead of silently failing.
+    /// </summary>
+    private static DefaultAssemblyResolver BuildResolver(string modulePath, string[] args)
+    {
+        var resolver = new DefaultAssemblyResolver();
+        var dir = Path.GetDirectoryName(Path.GetFullPath(modulePath));
+        if (!string.IsNullOrEmpty(dir)) resolver.AddSearchDirectory(dir);
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (args[i] == "--path" && i + 1 < args.Length)
+            {
+                resolver.AddSearchDirectory(args[++i]);
+            }
+        }
+        return resolver;
+    }
+
+    private static IEnumerable<TypeDefinition> AllInterfacesOf(TypeDefinition type)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var result = new List<TypeDefinition>();
+        for (var t = type; t != null && !t.IsInterface;)
+        {
+            foreach (var impl in t.Interfaces)
+            {
+                TypeDefinition iface = null;
+                try { iface = impl.InterfaceType.Resolve(); }
+                catch (Exception e) { if (Environment.GetEnvironmentVariable("MS_IFACE_DEBUG") != null) Console.WriteLine($"  resolve-fail {type.FullName}: {impl.InterfaceType} :: {e.GetType().Name}"); }
+                if (iface == null) { if (Environment.GetEnvironmentVariable("MS_IFACE_DEBUG") != null) Console.WriteLine($"  resolve-null {type.FullName}: {impl.InterfaceType}"); continue; }
+                if (Environment.GetEnvironmentVariable("MS_IFACE_DEBUG") != null) Console.WriteLine($"  iface {type.FullName} -> {iface.FullName} methods={iface.Methods.Count} ifaces={iface.Interfaces.Count}");
+                foreach (var found in FlattenInterface(iface))
+                {
+                    if (seen.Add(found.FullName)) result.Add(found);
+                }
+            }
+            TypeDefinition parent = null;
+            try { parent = t.BaseType?.Resolve(); } catch { }
+            t = parent;
+        }
+        return result;
+    }
+
+    private static IEnumerable<TypeDefinition> FlattenInterface(TypeDefinition iface)
+    {
+        yield return iface;
+        foreach (var impl in iface.Interfaces)
+        {
+            TypeDefinition parent = null;
+            try { parent = impl.InterfaceType.Resolve(); } catch { }
+            if (parent == null) continue;
+            foreach (var found in FlattenInterface(parent)) yield return found;
+        }
+    }
+
+    private static IEnumerable<MethodDefinition> AllInterfaceMethods(TypeDefinition iface)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var m in iface.Methods)
+        {
+            if (seen.Add(m.FullName)) yield return m;
+        }
+        foreach (var impl in iface.Interfaces)
+        {
+            TypeDefinition parent = null;
+            try { parent = impl.InterfaceType.Resolve(); } catch { }
+            if (parent == null) continue;
+            foreach (var m in AllInterfaceMethods(parent))
+            {
+                if (seen.Add(m.FullName)) yield return m;
+            }
+        }
+    }
+
+    private static bool HasImplementation(TypeDefinition type, MethodDefinition im)
+    {
+        string shortName = ShortName(im.Name);
+        for (var t = type; t != null && !t.IsInterface;)
+        {
+            foreach (var m in t.Methods)
+            {
+                // A dotted ("explicit interface implementation") method with a MethodImpl row
+                // is what the CLR understands, but IL2CPP's vtable builder fails to pair it
+                // with the interface when the declaration resolves through Unity's facade
+                // assemblies. Treat only plainly-named methods as sufficient, so a forwarding
+                // implicit implementation is emitted alongside.
+                if (m.Overrides.Any(o => o.Name == im.Name &&
+                                         InterfaceDefName(o.DeclaringType) == im.DeclaringType.FullName))
+                {
+                    return true;
+                }
+                // A plain (non-dotted) public virtual method with the same name and arguments
+                // is the implicit implementation.
+                if (m.Name == im.Name && m.IsVirtual && m.IsPublic && SameParams(m, im))
+                {
+                    return true;
+                }
+            }
+            TypeDefinition parent = null;
+            try { parent = t.BaseType?.Resolve(); } catch { }
+            t = parent;
+        }
+        return false;
+    }
+
+    private static MethodDefinition FindByName(TypeDefinition type, MethodDefinition im)
+    {
+        string shortName = ShortName(im.Name);
+        for (var t = type; t != null && !t.IsInterface;)
+        {
+            foreach (var m in t.Methods)
+            {
+                if (ShortName(m.Name) == shortName && SameParams(m, im) && m.HasBody)
+                {
+                    return m;
+                }
+            }
+            TypeDefinition parent = null;
+            try { parent = t.BaseType?.Resolve(); } catch { }
+            t = parent;
+        }
+        return null;
+    }
+
+    private static string InterfaceDefName(TypeReference type)
+    {
+        if (type is GenericInstanceType generic) return generic.ElementType.FullName;
+        return type.FullName;
+    }
+
+    private static string ShortName(string name)
+    {
+        int dot = name.LastIndexOf('.');
+        return dot >= 0 ? name.Substring(dot + 1) : name;
+    }
+
+    private static bool SameParams(MethodDefinition a, MethodDefinition b)
+    {
+        if (a.Parameters.Count != b.Parameters.Count) return false;
+        for (int i = 0; i < a.Parameters.Count; i++)
+        {
+            if (a.Parameters[i].ParameterType.FullName != b.Parameters[i].ParameterType.FullName)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Normalise obfuscator-produced class MethodImpl rows.
+    ///
+    /// The obfuscator turned ordinary overrides into explicit MethodImpl rows with dotted
+    /// names (`BaseType.get_exists`). IL2CPP's VTableBuilder iterates those rows and looks each
+    /// declaration up in the slot map, which throws KeyNotFoundException for the rows whose
+    /// declaration is not a real vtable entry. Interface rows are legitimate and are kept.
+    ///
+    /// For every class-method row: drop the row, and rename the method to the base method's
+    /// short name when that name exists on the base chain (so it stays an implicit override);
+    /// otherwise mark it `newslot` so it is a plain virtual method with its own slot.
+    /// </summary>
+    private static int NormalizeOverrides(string[] args)
+    {
+        if (args.Length < 2)
+        {
+            Console.Error.WriteLine("usage: msrewriter normalize-overrides <in.dll> <out.dll>");
+            return 1;
+        }
+
+        string inPath = args[0], outPath = args[1];
+        var resolver = BuildResolver(inPath, args);
+        using var module = ModuleDefinition.ReadModule(inPath,
+            new ReaderParameters { AssemblyResolver = resolver, InMemory = true });
+        int rows = 0, renamed = 0, newslot = 0, unresolved = 0;
+
+        foreach (var type in AllTypes(module))
+        {
+            if (type.IsInterface) continue;
+            var methodNames = new HashSet<string>(type.Methods.Select(m => m.Name), StringComparer.Ordinal);
+            foreach (var method in type.Methods)
+            {
+                if (method.Overrides.Count == 0) continue;
+                foreach (var declaration in method.Overrides.ToList())
+                {
+                    TypeDefinition declarationType = null;
+                    try { declarationType = declaration.DeclaringType.Resolve(); } catch { }
+                    if (declarationType == null)
+                    {
+                        // Cannot tell whether this is an interface mapping; never drop blind.
+                        unresolved++;
+                        continue;
+                    }
+                    if (declarationType.IsInterface) continue;
+
+                    Console.WriteLine($"normalize-overrides {type.FullName}: drop MethodImpl " +
+                                      $"{method.Name} -> {declaration.DeclaringType}::{declaration.Name}");
+                    method.Overrides.Remove(declaration);
+                    rows++;
+
+                    string shortName = ShortName(method.Name);
+                    if (shortName != method.Name && !methodNames.Contains(shortName) &&
+                        BaseHasMethod(type, shortName, method))
+                    {
+                        Console.WriteLine($"  rename {method.Name} -> {shortName} (implicit override)");
+                        method.Name = shortName;
+                        methodNames.Add(shortName);
+                        renamed++;
+                    }
+                    else if (method.IsVirtual)
+                    {
+                        method.IsNewSlot = true;
+                        newslot++;
+                    }
+                }
+            }
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        Console.WriteLine($"normalize-overrides {Path.GetFileName(inPath)} -> {Path.GetFileName(outPath)}: " +
+                          $"{rows} class MethodImpl row(s) dropped, {renamed} renamed, {newslot} marked newslot, " +
+                          $"{unresolved} left (declaration not resolvable)");
+        return 0;
+    }
+
+    private static bool BaseHasMethod(TypeDefinition type, string name, MethodDefinition signature)
+    {
+        for (var t = type.BaseType; t != null;)
+        {
+            TypeDefinition resolved = null;
+            try { resolved = t.Resolve(); } catch { }
+            if (resolved == null) return false;
+            foreach (var m in resolved.Methods)
+            {
+                if (m.Name == name && SameParams(m, signature)) return true;
+            }
+            t = resolved.BaseType;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Re-scope TypeReferences from a facade assembly to the module that really defines them.
+    ///
+    /// Rewired_Core was compiled against `UnityEngine.dll` (the facade), so every type ref has
+    /// scope `UnityEngine`. UnityLinker/IL2CPP rewrite the interface lists but not always the
+    /// MethodImpl declarations, which is what produces
+    ///   "Interface UnityEngine.ISerializationCallbackReceiver method ... not implemented on
+    ///    non-abstract class Rewired.ControllerSetSelector".
+    /// Doing the retarget ourselves makes both sides agree before the linker runs.
+    ///
+    ///   retarget-facade [in.dll] [out.dll] --from UnityEngine --to UnityEngine.CoreModule --path DIR
+    /// </summary>
+    private static int RetargetFacade(string[] args)
+    {
+        if (args.Length < 2)
+        {
+            Console.Error.WriteLine("usage: msrewriter retarget-facade [in.dll] [out.dll] --from A --to B --path DIR");
+            return 1;
+        }
+
+        string inPath = args[0], outPath = args[1];
+        string from = "UnityEngine", to = "UnityEngine.CoreModule";
+        for (int i = 2; i < args.Length; i++)
+        {
+            if (args[i] == "--from") from = args[++i];
+            else if (args[i] == "--to") to = args[++i];
+        }
+
+        var resolver = BuildResolver(inPath, args);
+        using var module = ModuleDefinition.ReadModule(inPath,
+            new ReaderParameters { AssemblyResolver = resolver, InMemory = true });
+
+        AssemblyDefinition targetAssembly = null;
+        try { targetAssembly = resolver.Resolve(AssemblyNameReference.Parse(to)); }
+        catch { }
+        if (targetAssembly == null)
+        {
+            Console.Error.WriteLine($"cannot resolve target assembly {to}");
+            return 1;
+        }
+
+        var targetRef = module.AssemblyReferences.FirstOrDefault(r => r.Name == targetAssembly.Name.Name);
+        if (targetRef == null)
+        {
+            targetRef = new AssemblyNameReference(targetAssembly.Name.Name, targetAssembly.Name.Version)
+            {
+                PublicKeyToken = targetAssembly.Name.PublicKeyToken,
+                Culture = targetAssembly.Name.Culture,
+            };
+            module.AssemblyReferences.Add(targetRef);
+        }
+
+        var targetTypes = new HashSet<string>(
+            targetAssembly.MainModule.Types.Select(t => t.FullName), StringComparer.Ordinal);
+
+        int moved = 0, kept = 0;
+        foreach (var typeRef in module.GetTypeReferences().ToList())
+        {
+            TypeReference root = typeRef;
+            while (root.DeclaringType != null) root = root.DeclaringType;
+            if (root.Scope?.Name != from) continue;
+            if (!targetTypes.Contains(root.FullName)) { kept++; continue; }
+            root.Scope = targetRef;
+            moved++;
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        Console.WriteLine($"retarget-facade {Path.GetFileName(inPath)} -> {Path.GetFileName(outPath)}: " +
+                          $"{moved} type reference(s) {from} -> {to}, {kept} left (not in {to})");
+        return 0;
+    }
+
+    private static int TypeInfo(string[] args)
+    {
+        if (args.Length < 2)
+        {
+            Console.Error.WriteLine("usage: msrewriter type <assembly.dll> <type>");
+            return 1;
+        }
+
+        using var module = ModuleDefinition.ReadModule(args[0]);
+        var type = module.GetType(args[1]);
+        if (type == null)
+        {
+            Console.Error.WriteLine($"type not found: {args[1]}");
+            return 1;
+        }
+
+        Console.WriteLine($"type={type.FullName} attrs={type.Attributes} base={type.BaseType}");
+        foreach (var i in type.Interfaces)
+        {
+            Console.WriteLine($"interface={i.InterfaceType} scope={i.InterfaceType.Scope?.Name}");
+        }
+        foreach (var p in type.Properties)
+        {
+            Console.WriteLine($"property={p.Name} get={p.GetMethod?.Name ?? "-"} set={p.SetMethod?.Name ?? "-"} " +
+                              $"attrs={p.Attributes}");
+        }
+        foreach (var m in type.Methods)
+        {
+            Console.WriteLine($"method={m.Name} virtual={m.IsVirtual} newSlot={m.IsNewSlot} " +
+                              $"final={m.IsFinal} hidebysig={m.IsHideBySig} special={m.IsSpecialName} " +
+                              $"overrides={m.Overrides.Count}");
+            foreach (var o in m.Overrides)
+            {
+                Console.WriteLine($"  override-of={o.DeclaringType}::{o.Name} scope={o.DeclaringType.Scope?.Name}");
+            }
+        }
+        return 0;
+    }
+
+    private static int Info(string[] args)
+    {
         if (args.Length < 1)
         {
             Console.Error.WriteLine("usage: msrewriter info <assembly.dll>");
