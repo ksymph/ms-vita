@@ -101,6 +101,11 @@ from `SaveGameManager.LoadOptions`, which constructs
 `OptionsManager` applies defaults and continues. Rebuilt: `TempBuild.self` 40,367,426 B,
 VPK 100,542,008 B (`XmlSerializer` is linked out), `package` 10/10.
 
+The same device log measured the pad: joystick 0 (`'PS Vita'`), left stick on `Joy1Axis4` (X) /
+`Joy1Axis5` (Y) — **not** axes 1/2 as assumed — and Cross as `joystick button 0`. `InputBackend`
+now maps that, negates `Vertical`, and logs each interpreted `Vertical`/`Horizontal` crossing.
+Rebuilt with that mapping: VPK 100,542,099 B.
+
 ---
 
 ## Build findings (Phase 2)
