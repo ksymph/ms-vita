@@ -7,6 +7,8 @@ cheap and reversible:
 1. ``wldap32.dll`` app-local stub next to ``Unity.exe``
 2. ``psp2ctrl.exe`` no-op stub, with the original preserved as ``psp2ctrl.exe.orig``
 3. Publishing Tools presence (installed with the ``NETFRAMEWORK35_SP_LEVEL=1`` property)
+4. The PSP2 module's HEVAG encoder (``vagconv2.dll``) in ``FSBTool/x64``; without it the
+   Vita-native HEVAG audio import fails and Unity silently drops every AudioClip
 
 Anything that would require reinstalling Unity or the SDK is reported, never attempted.
 """
@@ -18,7 +20,6 @@ from pathlib import Path
 
 from . import common as C
 from . import pe_stubs
-
 
 def _log(msg: str) -> None:
     print(f"[setup] {msg}")
@@ -61,6 +62,22 @@ def ensure_psp2ctrl() -> bool:
     return True
 
 
+def ensure_hevag() -> bool:
+    """Verify the PSP2 module's HEVAG encoder is present.
+
+    HEVAG is the native Vita compressed format. FSBTool uses ``vagconv2.dll`` for it; the DLL
+    ships with the PSP2 build module, so this is a check rather than a copy.
+    """
+    dll = (
+        C.wine_prefix() / "drive_c" / C.UNITY_INSTALL_REL / "Editor"
+        / "Data" / "PlaybackEngines" / "PSP2Player" / "Tools" / "FSBTool" / "x64" / "vagconv2.dll"
+    )
+    if dll.is_file():
+        _log(f"ok HEVAG encoder: {dll}")
+        return True
+    _log(f"HEVAG encoder missing: {dll} — reinstall the PSP2 build module")
+    return False
+
 def check_publishing_tools() -> bool:
     pub = C.wine_prefix() / "drive_c" / C.PSP2_TOOLS_REL / "Publishing Tools" / "bin" / "psp2pubcmd.exe"
     if pub.is_file():
@@ -92,6 +109,7 @@ def run() -> bool:
         ensure_prefix(),
         ensure_wldap32(),
         ensure_psp2ctrl(),
+        ensure_hevag(),
         check_publishing_tools(),
     ]
     print("\nRequired environment:")

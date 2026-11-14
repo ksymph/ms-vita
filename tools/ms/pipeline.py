@@ -14,7 +14,7 @@ from . import code as code_mod
 from . import common as C
 from . import doctor as doctor_mod
 from . import package as package_mod
-from . import platform_setup, rip as rip_mod, shader_rules, texture_rules, yaml_rules
+from . import audio_rules, platform_setup, rip as rip_mod, shader_rules, texture_rules, yaml_rules
 
 STAGES = ("rip", "code", "link", "project", "build", "package")
 
@@ -198,9 +198,15 @@ def stage_project(**_) -> bool:
         _log("project", "shader rules failed; refusing to hand over a project with error shaders")
         return False
 
+    # Audio rules: the PSP2 FMOD backend has no Vorbis decoder. Force HEVAG (the Vita-native
+    # compressed format) via the PSP2 AudioImporter override; projects built before this rule
+    # were silent. ATRAC9 imports but the Vita backend rejects it at runtime.
+    if not audio_rules.apply(out):
+        _log("project", "audio format rules failed; the player would ship undecodable Vorbis")
+        return False
+
     if not _trim_build_scenes(out):
         return False
-    _log("project", "audio format rules are not applied yet (they need on-device memory numbers)")
     return True
 
 

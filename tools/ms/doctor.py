@@ -86,6 +86,14 @@ def check_wine_prefix() -> list[C.Check]:
     checks.append(C.Check("wldap32 stub", stub.is_file(),
                           str(stub) if stub.is_file() else "missing — run `build.py setup`"))
 
+    # HEVAG encoder: the Vita-native audio format. Without it the PSP2 audio importer drops
+    # every AudioClip and the player ships silent (the build still succeeds, so fail loudly).
+    hevag = prefix / "drive_c" / C.UNITY_INSTALL_REL / "Editor" / "Data" / "PlaybackEngines" / \
+        "PSP2Player" / "Tools" / "FSBTool" / "x64" / "vagconv2.dll"
+    checks.append(C.Check("HEVAG encoder", hevag.is_file(),
+                          str(hevag) if hevag.is_file()
+                          else "missing — reinstall the PSP2 build module"))
+
     # Workaround 3: psp2ctrl stubbed, original preserved.
     ctrl = prefix / "drive_c" / C.PSP2CTRL_REL
     orig = ctrl.with_suffix(".exe.orig")
