@@ -91,13 +91,24 @@ def patch_self(self_path: Path, out_path: Path, *, keep_watermark: bool = False)
 
 
 def make_vpk(player: Path, vpk: Path) -> tuple[int, str]:
+    """Zip the runtime player, excluding build/debug-only artifacts.
+
+    Unity writes ``SymbolFiles/`` next to the player (a second SELF + a second IL2CPP
+    ``.suprx`` + ``pthread.suprx``). The Vita never opens it, and it is ~72 MB of dead weight
+    in the VPK. ``Media/SymbolMap`` is the matching debug map. Keep both on disk for crash
+    triage, but do not ship them.
+    """
     vpk.parent.mkdir(parents=True, exist_ok=True)
     if vpk.exists():
         vpk.unlink()
     with zipfile.ZipFile(vpk, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         for path in sorted(player.rglob("*")):
-            if path.is_file():
-                zf.write(path, path.relative_to(player).as_posix())
+            if not path.is_file():
+                continue
+            rel = path.relative_to(player).as_posix()
+            if rel.startswith("SymbolFiles/") or rel == "Media/SymbolMap":
+                continue
+            zf.write(path, rel)
     digest = hashlib.sha256(vpk.read_bytes()).hexdigest()
     return vpk.stat().st_size, digest
 
