@@ -44,7 +44,10 @@ def _csc() -> Path | None:
             continue
         version, root = match.group(1), match.group(2)
         candidate = Path(root) / version / "Roslyn" / "bincore" / "csc.dll"
-        if candidate.is_file():
+        # The SDK lives on the host: inside the Flatpak /usr/lib64/dotnet is not mounted, so a
+        # sandbox-side is_file() check would reject a perfectly good compiler. Ask the host.
+        probe = C.run_host(["test", "-f", str(candidate)], check=False, timeout=60)
+        if probe.returncode == 0:
             best = candidate
     return best
 
