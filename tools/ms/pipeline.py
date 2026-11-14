@@ -14,7 +14,7 @@ from . import code as code_mod
 from . import common as C
 from . import doctor as doctor_mod
 from . import package as package_mod
-from . import platform_setup, rip as rip_mod, shader_rules
+from . import platform_setup, rip as rip_mod, shader_rules, yaml_rules
 
 STAGES = ("rip", "code", "link", "project", "build", "package")
 
@@ -178,6 +178,12 @@ def stage_project(**_) -> bool:
     link_dst = out / "Assets" / "link.xml"
     shutil.copy2(link_src, link_dst)
     _log("project", f"installed {link_dst.relative_to(out)} (preserves MS.Vita.Boot, Rewired_Core)")
+
+    # Unity YAML: quoting fixes AssetRipper's unquoted ' #' scalars, which Unity's reader would
+    # truncate at the comment marker (duplicate loca key -> GameController.Awake throws).
+    if not yaml_rules.fix_plain_scalars_with_hash(out):
+        _log("project", "asset text still contains scalars Unity would truncate")
+        return False
 
     # Shader rules: hand-authored sources replace AssetRipper's dummy bodies, and the
     # built-in particle stubs are deleted (materials are re-pointed at the engine shaders).

@@ -80,6 +80,8 @@ internal static class Program
                     return FieldType(args.Skip(1).ToArray());
                 case "method-calls":
                     return MethodCalls(args.Skip(1).ToArray());
+                case "guard":
+                    return Guard(args.Skip(1).ToArray());
                 default:
                     Console.Error.WriteLine($"unknown command {args[0]}");
                     return 1;
@@ -336,6 +338,18 @@ internal static class Program
             foreach (var method in TypeMethods(nested))
             {
                 yield return method;
+            }
+        }
+    }
+
+    private static IEnumerable<TypeDefinition> AllTypes(IEnumerable<TypeDefinition> types)
+    {
+        foreach (var type in types)
+        {
+            yield return type;
+            foreach (var nested in AllTypes(type.NestedTypes))
+            {
+                yield return nested;
             }
         }
     }
@@ -1769,5 +1783,155 @@ internal static class Program
 
         Console.WriteLine($"done assemblies={files.Length} renamed={renamed} refsUpdated={refs}");
         return 0;
+    }
+
+    /// <summary>
+    /// Wrap whole method bodies in `try { … } catch (Exception e) { Debug.LogError(e); }`.
+    ///
+    /// Unity skips a MonoBehaviour's Start() when its Awake() throws, so a single init-time
+    /// exception can stall the boot with no scene change and an empty stack trace (IL2CPP
+    /// release builds). A guarded method records the failure and lets its caller carry on,
+    /// which turns "stuck with a black screen" into a named method plus a message in log.txt.
+    /// </summary>
+    private static int Guard(string[] args)
+    {
+        if (args.Length < 3)
+        {
+            Console.Error.WriteLine("usage: msrewriter guard <in.dll> <out.dll> --method Type::Name [--method …]");
+            return 1;
+        }
+
+        string inPath = args[0], outPath = args[1];
+        var specs = new List<string>();
+        bool monobehaviours = false;
+        for (int i = 2; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--method": specs.Add(args[++i]); break;
+                case "--monobehaviours": monobehaviours = true; break;
+                default:
+                    Console.Error.WriteLine($"guard: unknown option {args[i]}");
+                    return 1;
+            }
+        }
+        if (specs.Count == 0 && !monobehaviours)
+        {
+            Console.Error.WriteLine("guard: need --method Type::Name or --monobehaviours");
+            return 1;
+        }
+
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+
+        // Reuse the module's own UnityEngine.Debug reference: importing one from the rewriter's
+        // own runtime would scope it to the wrong assembly.
+        var log = module.GetMemberReferences().OfType<MethodReference>().FirstOrDefault(
+            m => m.DeclaringType != null && m.DeclaringType.FullName == "UnityEngine.Debug" &&
+                 (m.Name == "LogError" || m.Name == "Log") && m.Parameters.Count == 1);
+        if (log == null)
+        {
+            Console.Error.WriteLine("guard: the module has no UnityEngine.Debug.LogError(object|string) reference");
+            return 1;
+        }
+
+        var exception = module.GetTypeReferences().FirstOrDefault(t => t.FullName == "System.Exception")
+                        ?? new TypeReference("System", "Exception", module, module.TypeSystem.CoreLibrary);
+
+        int wrapped = 0;
+        foreach (string spec in specs)
+        {
+            int split = spec.LastIndexOf("::", StringComparison.Ordinal);
+            if (split < 0)
+            {
+                Console.Error.WriteLine($"guard: --method must be Type::Name, got '{spec}'");
+                return 1;
+            }
+            var type = module.GetType(spec[..split]);
+            var method = type?.Methods.FirstOrDefault(m => m.Name == spec[(split + 2)..] &&
+                                                          m.Parameters.Count == 0 &&
+                                                          m.ReturnType.MetadataType == MetadataType.Void);
+            if (method == null || !method.HasBody)
+            {
+                Console.Error.WriteLine($"guard: void, parameterless method not found: {spec}");
+                return 1;
+            }
+            // Existing handlers (a `foreach` over List<T> emits try/finally) stay nested inside
+            // the new region: the new try starts before every original instruction, so both the
+            // old try and its handler blocks remain fully enclosed.
+            WrapInGuard(module, method, log, exception, spec);
+            Console.WriteLine($"guard {spec}: body wrapped in try/catch");
+            wrapped++;
+        }
+
+        if (monobehaviours)
+        {
+            // Every type in the module is scanned, not only MonoBehaviour subclasses: deciding
+            // inheritance needs a resolver (UnityEngine.CoreModule is a reference, not a file
+            // next to the assembly), while `Awake`/`OnEnable`/`Start` with no parameters are a
+            // strong enough signal on their own.
+            int scanned = 0;
+            foreach (var type in AllTypes(module.Types))
+            {
+                scanned++;
+                foreach (var method in TypeMethods(type))
+                {
+                    if (method.Name != "Awake" && method.Name != "OnEnable" && method.Name != "Start") continue;
+                    if (!method.HasBody || method.Parameters.Count != 0 ||
+                        method.ReturnType.MetadataType != MetadataType.Void) continue;
+                    WrapInGuard(module, method, log, exception, type.FullName + "::" + method.Name);
+                    wrapped++;
+                }
+            }
+            Console.WriteLine($"guard: {scanned} type(s) scanned");
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        Console.WriteLine($"guard {Path.GetFileName(inPath)} -> {Path.GetFileName(outPath)}: {wrapped} method(s)");
+        return 0;
+    }
+
+    private static void WrapInGuard(ModuleDefinition module, MethodDefinition method, MethodReference log,
+                                    TypeReference exception, string label)
+    {
+        var body = method.Body;
+        var il = body.Instructions;
+
+        var local = new VariableDefinition(module.ImportReference(exception));
+        body.Variables.Add(local);
+        body.InitLocals = true;
+        if (body.MaxStackSize < 8) body.MaxStackSize = 8;
+
+        var tryStart = Instruction.Create(OpCodes.Nop);
+        var handlerStart = Instruction.Create(OpCodes.Stloc, local);
+        var end = Instruction.Create(OpCodes.Nop);
+
+        il.Insert(0, tryStart);
+        // `ret` inside the new try block must leave it, or the handler never gets a chance to
+        // differentiate a normal return from a throw.
+        foreach (var instruction in il)
+        {
+            if (instruction.OpCode != OpCodes.Ret) continue;
+            instruction.OpCode = OpCodes.Leave;
+            instruction.Operand = end;
+        }
+
+        il.Add(handlerStart);
+        il.Add(Instruction.Create(OpCodes.Ldstr, "[vita] guard " + label + " threw:"));
+        il.Add(Instruction.Create(OpCodes.Call, log));
+        il.Add(Instruction.Create(OpCodes.Ldloc, local));
+        il.Add(Instruction.Create(OpCodes.Call, log));
+        il.Add(Instruction.Create(OpCodes.Leave, end));
+        il.Add(end);
+        il.Add(Instruction.Create(OpCodes.Ret));
+
+        body.ExceptionHandlers.Add(new ExceptionHandler(ExceptionHandlerType.Catch)
+        {
+            CatchType = module.ImportReference(exception),
+            TryStart = tryStart,
+            TryEnd = handlerStart,
+            HandlerStart = handlerStart,
+            HandlerEnd = end,
+        });
     }
 }

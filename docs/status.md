@@ -3,9 +3,9 @@
 **Last updated:** 2026-11-14
 
 **Current phase:** Phase 0 (Wine host) PASS · Phase 1 (rip + script binding) **PASS** ·
-Phase 2 pipeline **PASS** (`doctor` 22/22) · **player BUILT and BOOTING on hardware** (IL2CPP,
-40.4 MB `TempBuild.self`; first device run wrote `log.txt` and loaded `MainMenu`) · title screen
-**pending the MainMenu+MainScene build** (see `AGENTS.md` §4.27).
+Phase 2 pipeline **PASS** (`doctor` 22/22) · **player BUILT and running `MainScene` on
+hardware** (IL2CPP, 40.4 MB `TempBuild.self`, 60 fps, heap 54 MB) · title screen **pending the
+device run of the loca-fixed build** (see `AGENTS.md` §4.27, §4.28).
 
 **Read next:** `../../docs/handoff.md` (session start), then `analysis.md` (why things are the
 way they are).
@@ -63,8 +63,30 @@ evidence: `AGENTS.md` §4.27 and `../../docs/status.md` (Session 2026-11-14).
 
 `_POC_SCENES` now keeps `MainMenu` **and** `MainScene` (`MS_SCENE_LIMIT` default 2), the
 heartbeat logs `frame`/`real`/`dt` as well as time, and every scene load is logged. Rebuilt
-player: `Media/` 150 MB, VPK 102,974,136 B, `package` 10/10. Waiting on the next device run for
-the title screen and the input mapping.
+player: `Media/` 150 MB, VPK 102,974,136 B, `package` 10/10.
+
+### 5. Device run 2026-11-14: black screen in MainScene, caused by a YAML `#`
+
+`MainScene` loads and runs at 60 fps, but `GameController.Awake` threw
+`ArgumentException: An item with the same key has already been added. Key: Monster Journal`, so
+Unity skipped its `Start()` — the method that reloads `MainMenu` additively.
+
+The duplicate is a rip artefact: AssetRipper exported the loca entry
+`Key: Monster Journal #` **unquoted**, and YAML's ` #` comment marker truncated it to the
+existing key `Monster Journal` inside `Dictionary<string, LocaDataEntry>`.
+
+* `ms-vita/tools/ms/yaml_rules.py` (`project`) now quotes every unquoted scalar containing ` #`
+  and fails the stage if any survive: 5 scalars, 1 file, 16,411 scanned.
+* Editor audit (`ms-vita/tools/unity/WorldDataAudit.cs`, `artifacts/run-worlddata-audit.sh`):
+  duplicate loca keys 1 → **0**; duplicate referenceable IDs 0 both times.
+* Debug tooling: `msrewriter guard` (+ `MS_GUARD_INIT` / `MS_GUARD_COMPONENTS`), and
+  `MS_DEV_BUILD=1` now reaches the build through `build-host.sh`. Normal builds carry neither.
+* Rebuilt: `TempBuild.self` 40,367,426 B, `Media/` 150 MB, VPK 102,958,509 B, `package` 10/10;
+  the packed `sharedassets0.assets` contains `Monster Journal #`.
+
+Known and non-blocking: the 206 Vorbis clips do not decode on Vita (38 `Cannot create
+FMOD::Sound` errors when `MainScene` loads). Audio is out of POC scope; the title music will be
+silent until the clips are re-imported as AT9 or muted.
 
 ---
 
