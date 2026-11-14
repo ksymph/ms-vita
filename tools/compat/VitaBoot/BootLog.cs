@@ -89,30 +89,72 @@ namespace MS.Vita
             Write("[boot] " + message + Environment.NewLine);
         }
 
+        private static string _pending;
+        private static int _pendingCount;
+
         private static void OnLog(string condition, string stackTrace, LogType type)
         {
             string line = "[" + type + "] " + condition + Environment.NewLine;
-            if (type == LogType.Error || type == LogType.Exception || type == LogType.Assert)
+            bool hasStack = type == LogType.Error || type == LogType.Exception || type == LogType.Assert;
+            if (hasStack && !string.IsNullOrEmpty(stackTrace)) line += stackTrace + Environment.NewLine;
+
+            // A broken audio decoder or a missing script can emit the same line hundreds of times,
+            // which buries everything that matters. Collapse runs of identical lines into one entry
+            // with a count; exceptions always go through untouched.
+            if (type == LogType.Exception || !hasStack)
             {
-                if (!string.IsNullOrEmpty(stackTrace)) line += stackTrace + Environment.NewLine;
+                lock (Gate)
+                {
+                    if (_pending == line) { _pendingCount++; return; }
+                    FlushPendingLocked();
+                    _pending = line;
+                    _pendingCount = 1;
+                }
+                return;
             }
-            Write(line);
+
+            lock (Gate)
+            {
+                FlushPendingLocked();
+                WriteLocked(line);
+            }
+        }
+
+        /// <summary>Emit buffered repeats; the heartbeat calls this so the tail is never lost.</summary>
+        public static void FlushPending()
+        {
+            lock (Gate) FlushPendingLocked();
+        }
+
+        private static void FlushPendingLocked()
+        {
+            if (_pending == null) return;
+            string text = _pending;
+            if (_pendingCount > 1)
+            {
+                text = text.TrimEnd('\r', '\n') + "   (x" + _pendingCount + ")" + Environment.NewLine;
+            }
+            WriteLocked(text);
+            _pending = null;
+            _pendingCount = 0;
         }
 
         private static void Write(string text)
         {
-            lock (Gate)
+            lock (Gate) WriteLocked(text);
+        }
+
+        private static void WriteLocked(string text)
+        {
+            if (_writer == null) return;
+            try
             {
-                if (_writer == null) return;
-                try
-                {
-                    _writer.Write(text);
-                    _writer.Flush();
-                }
-                catch (Exception)
-                {
-                    // A full or removed memory card must not break the game.
-                }
+                _writer.Write(text);
+                _writer.Flush();
+            }
+            catch (Exception)
+            {
+                // A full or removed memory card must not break the game.
             }
         }
 
@@ -157,6 +199,7 @@ namespace MS.Vita
 
         private float _next;
         private int _frames;
+        private bool _probeStarted;
 
         private void Start()
         {
@@ -178,17 +221,152 @@ namespace MS.Vita
         private void Update()
         {
             _frames++;
+            if (!_probeStarted)
+            {
+                _probeStarted = true;
+                StartCoroutine(Probe());
+            }
             // Frame-based as well as time-based: on the first device run Time.unscaledTime
             // appeared to stop advancing, so a time-only check could silence the heartbeat.
             bool due = Time.unscaledTime >= _next || _frames % IntervalFrames == 0;
             if (!due) return;
             _next = Time.unscaledTime + (float)IntervalSeconds;
+            BootLog.FlushPending();
             BootLog.Log("alive frame=" + Time.frameCount + " updates=" + _frames +
                         " t=" + Time.unscaledTime.ToString("0.0") + "s" +
                         " real=" + Time.realtimeSinceStartup.ToString("0.0") + "s" +
                         " dt=" + Time.deltaTime.ToString("0.000") +
                         " scene='" + UnityEngine.SceneManagement.SceneManager.GetActiveScene().name + "'" +
                         " heap=" + (GC.GetTotalMemory(false) / (1024 * 1024)) + "MB");
+        }
+
+        /// <summary>
+        /// Once the title screen should be up, record what the GPU is actually showing.
+        ///
+        /// "Black screen" is otherwise unfalsifiable from the outside: the scene graph can be
+        /// complete, the frame rate healthy, and the display still black because no camera sees
+        /// anything, a full-screen overlay is opaque, or the picture is off-screen. Reading the
+        /// back buffer turns that into a text map in log.txt.
+        /// </summary>
+        private System.Collections.IEnumerator Probe()
+        {
+            for (int i = 0; i < 360; i++) yield return null;   // ~6 s at 60 fps, ignores timeScale
+            yield return new WaitForEndOfFrame();
+            DumpCameras();
+            CaptureFrame();
+        }
+
+        private static void DumpCameras()
+        {
+            try
+            {
+                Camera[] cameras = Camera.allCameras;
+                BootLog.Log("cameras=" + cameras.Length +
+                            " screen=" + Screen.width + "x" + Screen.height +
+                            " activeScene='" + UnityEngine.SceneManagement.SceneManager.GetActiveScene().name + "'" +
+                            " loadedScenes=" + UnityEngine.SceneManagement.SceneManager.sceneCount);
+                for (int i = 0; i < cameras.Length; i++)
+                {
+                    Camera camera = cameras[i];
+                    BootLog.Log("  cam " + i + " '" + camera.name + "'" +
+                                " depth=" + camera.depth +
+                                " clear=" + camera.clearFlags +
+                                " mask=" + camera.cullingMask +
+                                " ortho=" + camera.orthographic +
+                                (camera.orthographic ? " size=" + camera.orthographicSize.ToString("0.0")
+                                                     : " fov=" + camera.fieldOfView.ToString("0.0")) +
+                                " rect=" + camera.rect.x.ToString("0.00") + "," + camera.rect.y.ToString("0.00") +
+                                "," + camera.rect.width.ToString("0.00") + "," + camera.rect.height.ToString("0.00") +
+                                " target=" + (camera.targetTexture == null ? "screen" : camera.targetTexture.name));
+                }
+
+                Renderer[] renderers = UnityEngine.Object.FindObjectsOfType<Renderer>();
+                int visible = 0;
+                for (int i = 0; i < renderers.Length; i++) if (renderers[i].isVisible) visible++;
+                BootLog.Log("renderers=" + renderers.Length + " visible=" + visible);
+                int shown = 0;
+                for (int i = 0; i < renderers.Length && shown < 6; i++)
+                {
+                    if (!renderers[i].isVisible) continue;
+                    BootLog.Log("  visible '" + renderers[i].name + "' z=" + renderers[i].transform.position.z.ToString("0.0"));
+                    shown++;
+                }
+            }
+            catch (Exception e)
+            {
+                BootLog.Log("camera probe failed: " + e.GetType().Name + ": " + e.Message);
+            }
+        }
+
+        private static void CaptureFrame()
+        {
+            try
+            {
+                int width = Screen.width;
+                int height = Screen.height;
+                Texture2D texture = new Texture2D(width, height, TextureFormat.RGB24, false);
+                texture.ReadPixels(new Rect(0, 0, width, height), 0, 0, false);
+                texture.Apply();
+                Color32[] pixels = texture.GetPixels32();
+                UnityEngine.Object.Destroy(texture);
+                if (pixels == null || pixels.Length == 0)
+                {
+                    BootLog.Log("frame grab: no pixels");
+                    return;
+                }
+
+                long sum = 0;
+                int lit = 0;
+                for (int i = 0; i < pixels.Length; i++)
+                {
+                    int luminance = Luminance(pixels[i]);
+                    sum += luminance;
+                    if (luminance > 8) lit++;
+                }
+                BootLog.Log("frame grab: " + width + "x" + height +
+                            " lit=" + lit + "/" + pixels.Length +
+                            " mean=" + ((double)sum / pixels.Length).ToString("0.00"));
+
+                const int cols = 32;
+                const int rows = 16;
+                const string ramp = " .:-=+*#%@";
+                BootLog.Log("frame map (top row first):");
+                for (int row = rows - 1; row >= 0; row--)
+                {
+                    StringBuilder sb = new StringBuilder(cols + 4);
+                    sb.Append("  |");
+                    int y0 = row * height / rows;
+                    int y1 = (row + 1) * height / rows;
+                    for (int col = 0; col < cols; col++)
+                    {
+                        int x0 = col * width / cols;
+                        int x1 = (col + 1) * width / cols;
+                        long block = 0;
+                        int count = 0;
+                        for (int y = y0; y < y1; y += 3)
+                        {
+                            for (int x = x0; x < x1; x += 3)
+                            {
+                                block += Luminance(pixels[y * width + x]);
+                                count++;
+                            }
+                        }
+                        int average = count == 0 ? 0 : (int)(block / count);
+                        sb.Append(ramp[average * (ramp.Length - 1) / 255]);
+                    }
+                    sb.Append('|');
+                    BootLog.Log(sb.ToString());
+                }
+            }
+            catch (Exception e)
+            {
+                BootLog.Log("frame grab failed: " + e.GetType().Name + ": " + e.Message);
+            }
+        }
+
+        private static int Luminance(Color32 color)
+        {
+            return (color.r * 30 + color.g * 59 + color.b * 11) / 100;
         }
     }
 }

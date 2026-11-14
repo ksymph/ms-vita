@@ -1,13 +1,16 @@
 // Input backend for the Rewired shim: maps the game's Rewired action names onto UnityEngine.Input.
 //
-// Measured on hardware (2026-11-14): the Vita pad is joystick 0 ('PS Vita') and its left stick
-// reports on **Joy1Axis4 (X) and Joy1Axis5 (Y)** — axes 1/2 stay at zero, so the earlier guess
-// would have left the menu unable to move vertically. Cross is joystick button 0 (logged as
-// "joystick button 0 down"). The D-pad indices are still unmeasured: the diagnostics log every
-// joystick button 0..19 and every axis crossing 0.5, so one press pins them.
+// Measured on hardware (2026-11-14, two runs): the pad is joystick 0 ('PS Vita'), its left stick
+// reports on **Joy1Axis1 (X) and Joy1Axis2 (Y)**, and Cross is joystick button 0 (logged as
+// "joystick button 0 down"). One run also saw Joy1Axis4/5 move while the console was handled —
+// those readings did not repeat when the stick alone was moved, so they are not the stick.
+// The D-pad indices are still unmeasured: the diagnostics log every joystick button 0..19 and
+// every axis crossing 0.5, so one press pins them.
 //
 // Unity's raw joystick Y is positive *down*, so Vertical is negated to match the game's
-// expectation that "up" is positive (InputController compares against +0.3 / -0.3).
+// expectation that "up" is positive (InputController compares against +0.3 / -0.3). Every
+// threshold crossing logs the interpreted direction and the raw axis value, so a wrong sign is
+// visible in the log instead of leaving a dead menu.
 
 using System;
 using System.Collections.Generic;
@@ -62,10 +65,11 @@ namespace Rewired
             "RightMonster", "LeftMonster", "BuffInfo", "Map", "ToggleDirectKeyboardInput"
         };
 
-        // Measured: left stick = axis 4 (X) / axis 5 (Y). The D-pad is still unknown; when it is
-        // measured, add its axes here (the diagnostics report any axis that crosses 0.5).
-        private static readonly string[] HorizontalAxes = { "Joy1Axis4" };
-        private static readonly string[] VerticalAxes = { "Joy1Axis5" };
+        // Measured twice on hardware: the left stick reports on Joy1Axis1 (X) / Joy1Axis2 (Y).
+        // An earlier run also showed Joy1Axis4/5 moving while the pad was handled — those are not
+        // the stick (motion/touch-like), which is why the mapping is back on 1/2 here.
+        private static readonly string[] HorizontalAxes = { "Joy1Axis1" };
+        private static readonly string[] VerticalAxes = { "Joy1Axis2" };
 
         private static readonly Dictionary<string, bool> AxisUsable = new Dictionary<string, bool>(StringComparer.Ordinal);
         private static Dictionary<string, float> Current = new Dictionary<string, float>(StringComparer.Ordinal);

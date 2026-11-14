@@ -3,9 +3,10 @@
 **Last updated:** 2026-11-14
 
 **Current phase:** Phase 0 (Wine host) PASS · Phase 1 (rip + script binding) **PASS** ·
-Phase 2 pipeline **PASS** (`doctor` 22/22) · **player BUILT and running `MainScene` on
-hardware** (IL2CPP, 40.4 MB `TempBuild.self`, 60 fps, heap 54 MB) · title screen **pending the
-device run of the loca-fixed build** (see `AGENTS.md` §4.27, §4.28).
+Phase 2 pipeline **PASS** (`doctor` 22/22) · **player boots, builds `GameController`, loads
+`MainMenu` additively and receives pad input on hardware** (IL2CPP, 60 fps, heap 56 MB) ·
+the display is still black, which is now a rendering problem; the current build dumps cameras,
+visible renderers and an ASCII frame map into `log.txt` (see `AGENTS.md` §4.27–§4.32).
 
 **Read next:** `../../docs/handoff.md` (session start), then `analysis.md` (why things are the
 way they are).
@@ -105,6 +106,20 @@ The same device log measured the pad: joystick 0 (`'PS Vita'`), left stick on `J
 `Joy1Axis5` (Y) — **not** axes 1/2 as assumed — and Cross as `joystick button 0`. `InputBackend`
 now maps that, negates `Vertical`, and logs each interpreted `Vertical`/`Horizontal` crossing.
 Rebuilt with that mapping: VPK 100,542,099 B.
+
+### 7. Device run 2026-11-14 (night): boot completes, screen black
+
+Run 4 shows the full chain on hardware: `Graphics Device: Gxm`, `Game Version: 2.2.2.1`,
+`scene loaded 'MainMenu' (Additive)`, tk2d sprite collections initialising, Cross and stick
+events arriving, 60 fps, heap 56 MB, no exceptions — and a black display.
+
+`MainMenu.unity` has no camera of its own: `MainScene`'s cameras (including `PixelCamera2D`,
+which renders into a RenderTexture shown on a full-screen quad) draw the picture. So the probe
+added to `MS.Vita.Boot` now dumps, ~6 s after boot, every camera (name/depth/clear/mask/rect/
+target), the renderer count with `isVisible`, and a 32x16 ASCII luminance map of the back buffer
+(`lit=`, `mean=`). The sink also collapses repeated identical lines into `(xN)`.
+
+Rebuilt: `MS.Vita.Boot.dll` 14,336 B, VPK 100,565,889 B, `package` 10/10.
 
 ---
 
