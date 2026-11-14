@@ -705,9 +705,14 @@ internal static class Program
 
                 Console.WriteLine($"seal-abstract {type.FullName}::{m.Name}{SigText(m)} " +
                                   "(concrete subclass has no implementation)");
+                // Keep the slot: an abstract method made non-virtual disappears from the
+                // vtable, which turns an "unimplemented abstract" into a *null* vtable slot
+                // ("Invalid method 'null' found in vtable"). Give it a default body but leave
+                // it virtual and newslot so callers dispatch to something valid.
                 m.IsAbstract = false;
-                m.IsVirtual = false;
-                m.IsNewSlot = false;
+                m.IsVirtual = true;
+                m.IsNewSlot = true;
+                m.IsFinal = false;
                 var body = new MethodBody(m);
                 body.Instructions.Add(Instruction.Create(OpCodes.Ldnull));
                 body.Instructions.Add(Instruction.Create(OpCodes.Throw));
