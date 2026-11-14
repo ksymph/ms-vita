@@ -274,128 +274,112 @@ namespace MS.Vita
             Camera screenCamera = DumpCameras(renderers);
             Frame("baseline", 16, 8);
 
-            // The frame is pure black even though the menu renderers exist. Device evidence says
-            // the render-texture rig is to blame: the only camera targeting the display
-            // ('FinalCam') is parked at (99999,-99999) in the scene and draws a single quad that
-            // samples 'MaxResolution', which the parked 'SecondCam' never fills. Meanwhile the
-            // live camera ('Camera') renders the menu into 'MinResolution'.
-            //
-            // Workaround under test: point the live camera straight at the display, drop the
-            // composite quads that would otherwise cover it, and retire the parked display camera
-            // (it clears black over everything). Green clear proves it is *this* camera drawing.
+            // What the game itself renders, before any workaround: the live camera draws the menu
+            // into MinResolution. Reading that render texture says whether the problem is the
+            // menu drawing at all, or only the chain that carries it to the display.
             Camera live = FindCameraByName("Camera");
-            Camera display = screenCamera;
+            if (live != null && live.targetTexture != null)
+            {
+                Frame("MinResolution", 24, 12, live.targetTexture);
+            }
+            Camera parked = FindCameraByName("SecondCam");
+            if (parked != null && parked.targetTexture != null)
+            {
+                Frame("MaxResolution", 24, 12, parked.targetTexture);
+            }
+
+            DumpMenuRenderers(renderers, live);
+
+            // Workaround: drop the composite quads, retire the parked display camera, and point
+            // the camera that actually renders the menu at the screen.
             int quads = 0;
             for (int i = 0; i < renderers.Length; i++)
             {
-                Renderer renderer = renderers[i];
-                Material material = renderer.sharedMaterial;
+                Material material = renderers[i].sharedMaterial;
                 if (material == null || !(material.mainTexture is RenderTexture)) continue;
-                renderer.enabled = false;
+                renderers[i].enabled = false;
                 quads++;
             }
             BootLog.Log("composite quads disabled=" + quads);
-
-            if (display != null && display != live)
+            if (screenCamera != null && screenCamera != live)
             {
-                display.enabled = false;
-                BootLog.Log("display camera '" + display.name + "' disabled (it was parked and only cleared black)");
+                screenCamera.enabled = false;
+                BootLog.Log("display camera '" + screenCamera.name + "' disabled");
             }
-
             if (live != null)
             {
-                CameraClearFlags flags = live.clearFlags;
-                Color background = live.backgroundColor;
-                RenderTexture target = live.targetTexture;
                 live.targetTexture = null;
-                live.clearFlags = CameraClearFlags.SolidColor;
-                live.backgroundColor = Color.green;
                 for (int i = 0; i < 20; i++) yield return null;
                 yield return new WaitForEndOfFrame();
-                Frame("live camera green", 32, 16);
-                live.backgroundColor = background == Color.green ? Color.black : background;
-                live.clearFlags = flags;
-                for (int i = 0; i < 20; i++) yield return null;
-                BootLog.Log("live camera '" + live.name + "' now renders to the screen " +
-                            "(was " + (target == null ? "screen" : target.name) + "); left applied");
-            }
-            else
-            {
-                BootLog.Log("no camera named 'Camera' found; workaround not applied");
+                Frame("live camera", 32, 16);
             }
 
-            // Fallback that answers the remaining question either way: frame every UI renderer
-            // with a camera of our own. If the menu appears, the sprites draw fine and the game's
-            // camera rig was the problem (and this camera is a usable workaround). If the frame
-            // stays empty, the sprites themselves are not rendering.
-            DumpMeshColours(renderers, 8);
-
-            TryOwnCamera(renderers);
-            for (int i = 0; i < 30; i++) yield return null;
+            // Second view: the menu in its own pixel space. The editor audit puts the MainMenu
+            // sprites around (395, 305) with a 684x435 union, so a camera at 544 units tall
+            // reproduces the layout 1:1 and shows the menu the way it is meant to look.
+            Camera native = MakeCamera("MS.Vita.Camera.Native", new Vector3(395f, 305f, -50f), 272f);
+            for (int i = 0; i < 20; i++) yield return null;
             yield return new WaitForEndOfFrame();
-            Frame("own camera", 24, 12);
-
-            // If the UI is still empty, the authored shaders are the prime suspect: they replace
-            // AssetRipper dummy bodies, and nothing else in the frame explains a transparent menu.
-            SwapAuthoredShaders(renderers);
-            for (int i = 0; i < 30; i++) yield return null;
-            yield return new WaitForEndOfFrame();
-            Frame("sprites default", 24, 12);
+            Frame("native menu", 32, 16);
 
             for (int i = 0; i < 120; i++) yield return null;
             yield return new WaitForEndOfFrame();
-            Frame("after 2s", 24, 12);
+            Frame("after 2s", 32, 16);
         }
 
-        private static void TryOwnCamera(Renderer[] renderers)
+        private static Camera MakeCamera(string name, Vector3 position, float orthographicSize)
         {
-            try
-            {
-                bool any = false;
-                Bounds bounds = new Bounds(Vector3.zero, Vector3.zero);
-                int counted = 0;
-                for (int i = 0; i < renderers.Length; i++)
-                {
-                    Renderer renderer = renderers[i];
-                    if (!renderer.enabled) continue;
-                    Material material = renderer.sharedMaterial;
-                    if (material == null) continue;
-                    if (material.mainTexture is RenderTexture) continue;
-                    Bounds b = renderer.bounds;
-                    if (!any) { bounds = b; any = true; }
-                    else bounds.Encapsulate(b);
-                    counted++;
-                }
-                BootLog.Log("ui bounds: renderers=" + counted +
-                            " center=" + bounds.center.x.ToString("0.0") + "," + bounds.center.y.ToString("0.0") +
-                            "," + bounds.center.z.ToString("0.0") +
-                            " size=" + bounds.size.x.ToString("0.0") + "," + bounds.size.y.ToString("0.0") +
-                            "," + bounds.size.z.ToString("0.0"));
-                if (!any) return;
+            GameObject host = new GameObject(name);
+            UnityEngine.Object.DontDestroyOnLoad(host);
+            Camera camera = host.AddComponent<Camera>();
+            camera.orthographic = true;
+            camera.clearFlags = CameraClearFlags.SolidColor;
+            camera.backgroundColor = Color.black;
+            camera.cullingMask = -1;
+            camera.depth = 100f;
+            camera.nearClipPlane = 0.1f;
+            camera.farClipPlane = 5000f;
+            camera.orthographicSize = orthographicSize;
+            camera.transform.position = position;
+            camera.transform.rotation = Quaternion.identity;
+            BootLog.Log("camera '" + name + "' at " + position.x.ToString("0.0") + "," +
+                        position.y.ToString("0.0") + "," + position.z.ToString("0.0") +
+                        " size=" + orthographicSize.ToString("0.0"));
+            return camera;
+        }
 
-                GameObject host = new GameObject("MS.Vita.Camera");
-                UnityEngine.Object.DontDestroyOnLoad(host);
-                Camera camera = host.AddComponent<Camera>();
-                camera.orthographic = true;
-                camera.clearFlags = CameraClearFlags.SolidColor;
-                camera.backgroundColor = Color.black;
-                camera.cullingMask = -1;
-                camera.depth = 100f;
-                camera.nearClipPlane = 0.1f;
-                camera.farClipPlane = 5000f;
-                float aspect = (float)Screen.width / Mathf.Max(1, Screen.height);
-                float halfHeight = Mathf.Max(bounds.extents.y, bounds.extents.x / Mathf.Max(0.001f, aspect));
-                camera.orthographicSize = Mathf.Max(1f, halfHeight) * 1.05f;
-                camera.transform.position = new Vector3(bounds.center.x, bounds.center.y, bounds.min.z - 50f);
-                camera.transform.rotation = Quaternion.identity;
-                BootLog.Log("own camera: pos=" + camera.transform.position.x.ToString("0.0") + "," +
-                            camera.transform.position.y.ToString("0.0") + "," +
-                            camera.transform.position.z.ToString("0.0") +
-                            " size=" + camera.orthographicSize.ToString("0.0"));
-            }
-            catch (Exception e)
+        /// <summary>
+        /// Compare the menu sprites the editor measured (title 384x56 at ~(406,324), icons ~13x9,
+        /// monsters ~20x29) with what the player has at runtime, and where they land on screen.
+        /// A collapsed bounds size means the geometry is wrong; a sane size that still does not
+        /// paint means the draw is being discarded.
+        /// </summary>
+        private static void DumpMenuRenderers(Renderer[] renderers, Camera camera)
+        {
+            int shown = 0;
+            for (int i = 0; i < renderers.Length && shown < 10; i++)
             {
-                BootLog.Log("own camera failed: " + e.GetType().Name + ": " + e.Message);
+                Renderer renderer = renderers[i];
+                string name = renderer.name;
+                if (name.IndexOf("TitleInstance", StringComparison.Ordinal) < 0 &&
+                    name != "Icon" && name != "Text" && name != "Monk" && name != "MechGolem" &&
+                    name.IndexOf("VersionInfo", StringComparison.Ordinal) < 0) continue;
+
+                Bounds bounds = renderer.bounds;
+                string screenPoint = "?";
+                if (camera != null)
+                {
+                    Vector3 p = camera.WorldToScreenPoint(bounds.center);
+                    screenPoint = p.x.ToString("0") + "," + p.y.ToString("0") + "," + p.z.ToString("0");
+                }
+                BootLog.Log("  menu '" + name + "' enabled=" + renderer.enabled +
+                            " active=" + renderer.gameObject.activeInHierarchy +
+                            " bounds=" + bounds.size.x.ToString("0.00") + "x" +
+                            bounds.size.y.ToString("0.00") + "x" + bounds.size.z.ToString("0.00") +
+                            " center=" + bounds.center.x.ToString("0.0") + "," +
+                            bounds.center.y.ToString("0.0") + "," + bounds.center.z.ToString("0.0") +
+                            " screen=" + screenPoint);
+                shown++;
             }
         }
 
@@ -494,12 +478,27 @@ namespace MS.Vita
 
         private static void Frame(string label, int cols, int rows)
         {
+            Frame(label, cols, rows, null);
+        }
+
+        private static void Frame(string label, int cols, int rows, RenderTexture source)
+        {
             try
             {
-                int width = Screen.width;
-                int height = Screen.height;
+                int width = source != null ? source.width : Screen.width;
+                int height = source != null ? source.height : Screen.height;
                 Texture2D texture = new Texture2D(width, height, TextureFormat.RGB24, false);
-                texture.ReadPixels(new Rect(0, 0, width, height), 0, 0, false);
+                if (source != null)
+                {
+                    RenderTexture previous = RenderTexture.active;
+                    RenderTexture.active = source;
+                    texture.ReadPixels(new Rect(0, 0, width, height), 0, 0, false);
+                    RenderTexture.active = previous;
+                }
+                else
+                {
+                    texture.ReadPixels(new Rect(0, 0, width, height), 0, 0, false);
+                }
                 texture.Apply();
                 Color32[] pixels = texture.GetPixels32();
                 SavePng(texture, label);
