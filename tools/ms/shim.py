@@ -69,7 +69,8 @@ def sources(rel: str = SHIM_SRC_REL) -> list[Path]:
     return sorted(root.glob("*.cs"))
 
 
-def build_assembly(name: str, src_rel: str, out_dir: Path | None = None) -> Path | None:
+def build_assembly(name: str, src_rel: str, out_dir: Path | None = None,
+                   extra_refs: list[Path] | None = None) -> Path | None:
     """Compile one compat assembly and return the produced DLL, or None with the log printed."""
     out_dir = out_dir or C.work_dir() / "compat"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -84,6 +85,7 @@ def build_assembly(name: str, src_rel: str, out_dir: Path | None = None) -> Path
     if len(refs) < 4:
         print("[code] PSP2 managed profile is incomplete; expected mscorlib/System/UnityEngine")
         return None
+    refs += [f"-r:{path}" for path in (extra_refs or [])]
 
     src = sources(src_rel)
     if not src:
@@ -108,7 +110,11 @@ def build_assembly(name: str, src_rel: str, out_dir: Path | None = None) -> Path
 
 
 def build(out_dir: Path | None = None) -> Path | None:
-    return build_assembly(SHIM_ASSEMBLY, SHIM_SRC_REL, out_dir)
+    """Build the Rewired shim, referencing the boot logger so the linker keeps it."""
+    boot = build_boot(out_dir)
+    if boot is None:
+        return None
+    return build_assembly(SHIM_ASSEMBLY, SHIM_SRC_REL, out_dir, extra_refs=[boot])
 
 
 def build_boot(out_dir: Path | None = None) -> Path | None:
@@ -117,8 +123,12 @@ def build_boot(out_dir: Path | None = None) -> Path | None:
 
 
 def install(assemblies: Path) -> bool:
-    """Build the shim and the boot logger into ``<assemblies>/``."""
-    for name, builder in ((SHIM_ASSEMBLY, build), (BOOT_ASSEMBLY, build_boot)):
+    """Build the boot logger and the shim into ``<assemblies>/``.
+
+    Order matters: the shim carries an AssemblyRef to ``MS.Vita.Boot`` (see ``ReInput``'s static
+    constructor), so the boot assembly is compiled first and passed as a reference.
+    """
+    for name, builder in ((BOOT_ASSEMBLY, build_boot), (SHIM_ASSEMBLY, build)):
         built = builder()
         if built is None:
             return False

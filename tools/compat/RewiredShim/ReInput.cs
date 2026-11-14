@@ -14,6 +14,14 @@ namespace Rewired
         private static ControllerHelper _controllers;
         private static MappingHelper _mapping;
 
+        static ReInput()
+        {
+            // The game touches ReInput before it draws anything, which makes this the reliable
+            // hook for the POC log sink: MS.Vita.Boot is referenced only from here, so the
+            // linker keeps it (an assembly referenced by nothing is dropped, attribute or not).
+            MS.Vita.BootLog.Install();
+        }
+
         public static PlayerHelper players
         {
             get

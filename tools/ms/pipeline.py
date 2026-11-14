@@ -172,6 +172,13 @@ def stage_project(**_) -> bool:
     shutil.copy2(src, dst)
     _log("project", f"installed {dst.relative_to(out)}")
 
+    # Linker preservation: MS.Vita.Boot is only reachable through RuntimeInitializeOnLoadMethod,
+    # so without this the linker drops it and the build has no log.txt.
+    link_src = C.repo_root() / "tools" / "unity" / "link.xml"
+    link_dst = out / "Assets" / "link.xml"
+    shutil.copy2(link_src, link_dst)
+    _log("project", f"installed {link_dst.relative_to(out)} (preserves MS.Vita.Boot, Rewired_Core)")
+
     # Shader rules: hand-authored sources replace AssetRipper's dummy bodies, and the
     # built-in particle stubs are deleted (materials are re-pointed at the engine shaders).
     if not shader_rules.apply(out):

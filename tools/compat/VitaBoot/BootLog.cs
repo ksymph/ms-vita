@@ -15,8 +15,7 @@ using UnityEngine;
 namespace MS.Vita
 {
     public static class BootLog
-    {
-        private static readonly object Gate = new object();
+    {        private static readonly object Gate = new object();
         private static StreamWriter _writer;
         private static string _path;
 
@@ -25,8 +24,27 @@ namespace MS.Vita
             get { return _path; }
         }
 
+        private static bool _installed;
+
+        /// <summary>
+        /// Install the log sink. Called from GameLogs' RuntimeInitializeOnLoadMethod *and* from the
+        /// Rewired shim's static constructor: the attribute alone is not enough, because the
+        /// linker drops an assembly that nothing references (see tools/unity/link.xml).
+        /// </summary>
+        public static void Install()
+        {
+            if (_installed) return;
+            _installed = true;
+            InstallCore();
+        }
+
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
-        private static void Install()
+        private static void OnLoad()
+        {
+            Install();
+        }
+
+        private static void InstallCore()
         {
             try
             {

@@ -126,6 +126,21 @@ def verify_player(player: Path) -> list[C.Check]:
 
     checks.append(C.Check("sce_module", (player / "sce_module").is_dir()))
     checks.append(C.Check("Media", (player / "Media").is_dir() or (player / "Media").is_file()))
+
+    # The POC's own evidence requirement: the boot log sink must survive the linker. It is
+    # preserved only because Rewired_Core references it, so a metadata check catches a silent
+    # regression that would otherwise be invisible until someone goes looking for log.txt.
+    metadata = player / "Media" / "Metadata" / "global-metadata.dat"
+    if metadata.is_file():
+        blob = metadata.read_bytes()
+        checks.append(C.Check("log sink compiled in", b"boot sink ready" in blob,
+                              "found 'boot sink ready'" if b"boot sink ready" in blob
+                              else "MISSING - UnityLinker dropped MS.Vita.Boot"))
+        checks.append(C.Check("Rewired shim compiled in", b"shim initialised" in blob,
+                              "found 'shim initialised'" if b"shim initialised" in blob
+                              else "MISSING - Rewired_Core shim not in the player"))
+    else:
+        checks.append(C.Check("global-metadata.dat", False, f"missing {metadata}"))
     return checks
 
 
@@ -139,6 +154,13 @@ def run(player: Path | None = None, vpk: Path | None = None, *, keep_watermark: 
 
     self_path = _find_self(player)
     if self_path is None:
+        # Already packaged once: eboot.bin is the patched SELF. Repackaging is a no-op on the
+        # binary, so only the VPK is rebuilt (handy when only packaging rules change).
+        if (player / "eboot.bin").is_file():
+            print(f"[package] no .self left; reusing {player / 'eboot.bin'}")
+            size, digest = make_vpk(player, vpk)
+            print(f"[package] {vpk} ({size:,} B) sha256={digest[:16]}…")
+            return C.report(verify_player(player))
         print(f"[package] no .self found in {player}")
         return False
 

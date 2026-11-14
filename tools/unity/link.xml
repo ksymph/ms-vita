@@ -1,0 +1,13 @@
+<!-- Linker preservation for the POC's compat assemblies.
+
+     MS.Vita.Boot is entered only through [RuntimeInitializeOnLoadMethod]: no scene, prefab or
+     script references a type in it, so UnityLinker drops the whole assembly and the build ends
+     up with no log.txt at all (verified: the IL2CPP global-metadata.dat contained no `BootLog`
+     string until this file existed).
+
+     Rewired_Core is referenced by game code, but a method that only the stripped UI paths call
+     could still lose members; the assembly is 28 KB, so preserving it costs nothing. -->
+<linker>
+  <assembly fullname="MS.Vita.Boot" preserve="all" />
+  <assembly fullname="Rewired_Core" preserve="all" />
+</linker>

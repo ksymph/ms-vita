@@ -79,7 +79,7 @@ would not converge. Mono AOT was not an alternative: `mono-xcompiler.exe` crashe
 | Shim | `Rewired_Core, 1.0.0.0`, 28,672 B, Roslyn-compiled against `MonoPSP2/mscorlib` 2.0.0.0 |
 | Boot log sink | `MS.Vita.Boot` (8,704 B) writes `ux0:data/MonsterSanctuary/log.txt` + a 5 s heartbeat |
 | IL2CPP | `il2cpp.exe … exited after 60792 ms`, `psp2ld` links |
-| Player / VPK | `TempBuild.self` 40,367,426 B / VPK 86,523,114 B (sha256 `e9f52a74…`), `package` 8/8 |
+| Player / VPK | `TempBuild.self` 40,367,426 B / VPK 86,567,089 B (sha256 `e78ee31e…`), `package` 10/10 |
 
 Input mapping is deliberately provisional: `Confirm` accepts face buttons 0–7 and the shim logs
 every joystick button press plus every `Joy1Axis1..8` crossing 0.5, so the first device run pins
