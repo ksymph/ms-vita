@@ -284,6 +284,17 @@ namespace MS.Vita
             DumpMenuRenderers(renderers, live);
             ProbeMenuState();
 
+            // A custom projection matrix would explain a camera that sees geometry but paints
+            // nothing while our own cameras paint normally: reset it and look again.
+            if (live != null && live.targetTexture != null)
+            {
+                live.ResetProjectionMatrix();
+                for (int i = 0; i < 10; i++) yield return null;
+                yield return new WaitForEndOfFrame();
+                Frame("proj reset", 24, 12, live.targetTexture);
+                BootLog.Log("live camera projection matrix reset; left applied");
+            }
+
             // The live camera's near plane is -100 (a negative near plane for an orthographic
             // camera). Geometry is inside its frustum, yet its render texture comes out empty, so
             // the projection itself is the prime suspect: give it a normal near plane and look
@@ -329,9 +340,63 @@ namespace MS.Vita
             yield return new WaitForEndOfFrame();
             Frame("native menu", 32, 16);
 
+            // A/B test with the title's own material: a plain quad with full 0..1 UVs. If the
+            // atlas shows up in that rect, material+texture are fine and the sprite meshes are the
+            // problem (degenerate UVs); if the quad is empty too, the material itself draws nothing.
+            TryQuadWithTitleMaterial(renderers);
+            for (int i = 0; i < 20; i++) yield return null;
+            yield return new WaitForEndOfFrame();
+            Frame("quad test", 32, 16);
+
             for (int i = 0; i < 120; i++) yield return null;
             yield return new WaitForEndOfFrame();
             Frame("after 2s", 32, 16);
+        }
+
+        private static void TryQuadWithTitleMaterial(Renderer[] renderers)
+        {
+            try
+            {
+                Renderer source = null;
+                for (int i = 0; i < renderers.Length; i++)
+                {
+                    if (renderers[i].name.IndexOf("TitleInstance", StringComparison.Ordinal) != 0) continue;
+                    source = renderers[i];
+                    break;
+                }
+                if (source == null || source.sharedMaterial == null)
+                {
+                    BootLog.Log("quad test: no TitleInstance material");
+                    return;
+                }
+
+                GameObject host = new GameObject("MS.Vita.QuadTest");
+                MeshFilter filter = host.AddComponent<MeshFilter>();
+                Mesh mesh = new Mesh();
+                mesh.vertices = new[]
+                {
+                    new Vector3(-0.5f, -0.5f, 0f), new Vector3(0.5f, -0.5f, 0f),
+                    new Vector3(0.5f, 0.5f, 0f), new Vector3(-0.5f, 0.5f, 0f)
+                };
+                mesh.uv = new[]
+                {
+                    new Vector2(0f, 0f), new Vector2(1f, 0f),
+                    new Vector2(1f, 1f), new Vector2(0f, 1f)
+                };
+                mesh.triangles = new[] { 0, 1, 2, 0, 2, 3 };
+                filter.sharedMesh = mesh;
+
+                MeshRenderer renderer = host.AddComponent<MeshRenderer>();
+                renderer.sharedMaterial = source.sharedMaterial;
+                host.transform.position = new Vector3(406f, 324f, -30f);
+                host.transform.localScale = new Vector3(384f, 56f, 1f);
+                BootLog.Log("quad test: 384x56 quad at (406,324,-30) with material '" +
+                            source.sharedMaterial.name + "'");
+            }
+            catch (Exception e)
+            {
+                BootLog.Log("quad test failed: " + e.GetType().Name + ": " + e.Message);
+            }
         }
 
         /// <summary>
@@ -407,8 +472,7 @@ namespace MS.Vita
         /// </summary>
         private static void DumpMenuRenderers(Renderer[] renderers, Camera camera)
         {
-            string[] wanted = { "TitleInstance", "Text", "VersionInfo", "TopArrow", "BottomArrow",
-                                "SelectionArrow", "Icon", "ShadeLayer" };
+            string[] wanted = { "TitleInstance", "Text", "VersionInfo", "SelectionArrow", "Icon", "ShadeLayer" };
             for (int w = 0; w < wanted.Length; w++)
             {
                 string target = wanted[w];
@@ -424,15 +488,53 @@ namespace MS.Vita
                         Vector3 p = camera.WorldToScreenPoint(bounds.center);
                         screenPoint = p.x.ToString("0") + "," + p.y.ToString("0");
                     }
-                    BootLog.Log("  menu '" + renderer.name + "' enabled=" + renderer.enabled +
-                                " active=" + renderer.gameObject.activeInHierarchy +
-                                " bounds=" + bounds.size.x.ToString("0.0") + "x" +
+                    BootLog.Log("  menu '" + renderer.name + "' bounds=" + bounds.size.x.ToString("0.0") + "x" +
                                 bounds.size.y.ToString("0.0") +
                                 " at=" + bounds.center.x.ToString("0.0") + "," +
                                 bounds.center.y.ToString("0.0") + "," + bounds.center.z.ToString("0.0") +
-                                " screen=" + screenPoint + AlphaOf(renderer));
+                                " screen=" + screenPoint + AlphaOf(renderer) + GeometryOf(renderer));
                     shown++;
                 }
+            }
+        }
+
+        /// <summary>
+        /// Material and UV facts for a renderer: if a sprite samples a single texel (degenerate
+        /// UVs) or a texture that is not the atlas the UVs were built for, it draws nothing while
+        /// looking perfectly healthy in the hierarchy.
+        /// </summary>
+        private static string GeometryOf(Renderer renderer)
+        {
+            try
+            {
+                Material material = renderer.sharedMaterial;
+                string materialName = material == null ? "<none>" : material.name;
+                string shaderName = material == null || material.shader == null ? "<none>" : material.shader.name;
+                Texture texture = material == null ? null : material.mainTexture;
+                string textureName = texture == null ? "<null>" : texture.name + " " + texture.width + "x" + texture.height;
+
+                MeshFilter filter = renderer.GetComponent<MeshFilter>();
+                Mesh mesh = filter == null ? null : filter.sharedMesh;
+                string meshInfo = " mesh=<none>";
+                if (mesh != null)
+                {
+                    Vector2[] uvs = mesh.uv;
+                    float minU = 1f, maxU = 0f, minV = 1f, maxV = 0f;
+                    for (int i = 0; i < uvs.Length; i++)
+                    {
+                        if (uvs[i].x < minU) minU = uvs[i].x;
+                        if (uvs[i].x > maxU) maxU = uvs[i].x;
+                        if (uvs[i].y < minV) minV = uvs[i].y;
+                        if (uvs[i].y > maxV) maxV = uvs[i].y;
+                    }
+                    meshInfo = " verts=" + mesh.vertexCount + " uv=" + minU.ToString("0.000") + ".." +
+                               maxU.ToString("0.000") + "," + minV.ToString("0.000") + ".." + maxV.ToString("0.000");
+                }
+                return " mat='" + materialName + "' shader='" + shaderName + "' tex=" + textureName + meshInfo;
+            }
+            catch (Exception e)
+            {
+                return " geometry=? " + e.GetType().Name;
             }
         }
 
@@ -498,6 +600,13 @@ namespace MS.Vita
                     {
                         screenCamera = camera;
                     }
+
+                    Matrix4x4 projection = camera.projectionMatrix;
+                    BootLog.Log("      proj row0=" + projection.m00.ToString("0.000") + "," +
+                                projection.m01.ToString("0.000") + "," + projection.m02.ToString("0.000") + "," +
+                                projection.m03.ToString("0.000") + " row3=" + projection.m30.ToString("0.000") + "," +
+                                projection.m31.ToString("0.000") + "," + projection.m32.ToString("0.000") + "," +
+                                projection.m33.ToString("0.000"));
 
                     // isVisible is per frame and across *all* cameras, so it cannot say whether a
                     // given camera sees the menu. Test each camera's frustum directly.
