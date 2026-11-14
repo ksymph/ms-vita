@@ -56,7 +56,7 @@ def build_exit_stub() -> bytes:
     optional += struct.pack("<Q", 0x140000000)
     optional += struct.pack("<II", 0x1000, SECTION_RAW)
     optional += struct.pack("<HHHHHH", 6, 0, 0, 0, 6, 0)
-    optional += struct.pack("<III", 0, IMAGE_SIZE, SECTION_RAW, 0)
+    optional += struct.pack("<IIII", 0, IMAGE_SIZE, SECTION_RAW, 0)
     optional += struct.pack("<HH", 3, 0)         # subsystem = console
     optional += struct.pack("<QQQQ", 0x100000, 0x1000, 0x100000, 0x1000)
     optional += struct.pack("<II", 0, 16)
@@ -86,7 +86,7 @@ def build_wldap32() -> bytes:
     optional += struct.pack("<Q", 0x180000000)
     optional += struct.pack("<II", 0x1000, SECTION_RAW)
     optional += struct.pack("<HHHHHH", 6, 0, 0, 0, 6, 0)
-    optional += struct.pack("<III", 0, IMAGE_SIZE, SECTION_RAW, 0)
+    optional += struct.pack("<IIII", 0, IMAGE_SIZE, SECTION_RAW, 0)
     optional += struct.pack("<HH", 3, 0)
     optional += struct.pack("<QQQQ", 0x100000, 0x1000, 0x100000, 0x1000)
     optional += struct.pack("<II", 0, 16)
