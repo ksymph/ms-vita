@@ -274,21 +274,29 @@ namespace MS.Vita
             Camera screenCamera = DumpCameras(renderers);
             Frame("baseline", 16, 8);
 
-            // What the game itself renders, before any workaround: the live camera draws the menu
-            // into MinResolution. Reading that render texture says whether the problem is the
-            // menu drawing at all, or only the chain that carries it to the display.
             Camera live = FindCameraByName("Camera");
-            if (live != null && live.targetTexture != null)
-            {
-                Frame("MinResolution", 24, 12, live.targetTexture);
-            }
             Camera parked = FindCameraByName("SecondCam");
-            if (parked != null && parked.targetTexture != null)
-            {
-                Frame("MaxResolution", 24, 12, parked.targetTexture);
-            }
+
+            // What the game itself produces, before any workaround.
+            if (live != null && live.targetTexture != null) Frame("MinResolution", 24, 12, live.targetTexture);
+            if (parked != null && parked.targetTexture != null) Frame("MaxResolution", 24, 12, parked.targetTexture);
 
             DumpMenuRenderers(renderers, live);
+            ProbeMenuState();
+
+            // The live camera's near plane is -100 (a negative near plane for an orthographic
+            // camera). Geometry is inside its frustum, yet its render texture comes out empty, so
+            // the projection itself is the prime suspect: give it a normal near plane and look
+            // again at the same render texture.
+            if (live != null && live.targetTexture != null)
+            {
+                float oldNear = live.nearClipPlane;
+                live.nearClipPlane = 0.3f;
+                for (int i = 0; i < 10; i++) yield return null;
+                yield return new WaitForEndOfFrame();
+                Frame("near fixed", 24, 12, live.targetTexture);
+                BootLog.Log("live camera near plane " + oldNear.ToString("0.0") + " -> 0.3; left applied");
+            }
 
             // Workaround: drop the composite quads, retire the parked display camera, and point
             // the camera that actually renders the menu at the screen.
@@ -314,10 +322,9 @@ namespace MS.Vita
                 Frame("live camera", 32, 16);
             }
 
-            // Second view: the menu in its own pixel space. The editor audit puts the MainMenu
-            // sprites around (395, 305) with a 684x435 union, so a camera at 544 units tall
-            // reproduces the layout 1:1 and shows the menu the way it is meant to look.
-            Camera native = MakeCamera("MS.Vita.Camera.Native", new Vector3(395f, 305f, -50f), 272f);
+            // Reference view: the menu in its own pixel space (editor audit puts it around
+            // (395,305) with a 684x435 union), so a 544-unit-tall camera reproduces it 1:1.
+            MakeCamera("MS.Vita.Camera.Native", new Vector3(395f, 305f, -50f), 272f);
             for (int i = 0; i < 20; i++) yield return null;
             yield return new WaitForEndOfFrame();
             Frame("native menu", 32, 16);
@@ -325,6 +332,50 @@ namespace MS.Vita
             for (int i = 0; i < 120; i++) yield return null;
             yield return new WaitForEndOfFrame();
             Frame("after 2s", 32, 16);
+        }
+
+        /// <summary>
+        /// Read the game's own state machine field, so "the menu never opened" can be told apart
+        /// from "the menu is open but nothing paints". Reflection is the only handle MS.Vita.Boot
+        /// has on the game assembly.
+        /// </summary>
+        private static void ProbeMenuState()
+        {
+            try
+            {
+                Type menuType = null;
+                foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    menuType = assembly.GetType("MainMenu", false);
+                    if (menuType != null) break;
+                }
+                if (menuType == null)
+                {
+                    BootLog.Log("MainMenu type not found");
+                    return;
+                }
+
+                UnityEngine.Object menu = UnityEngine.Object.FindObjectOfType(menuType);
+                if (menu == null)
+                {
+                    BootLog.Log("MainMenu instance not found");
+                    return;
+                }
+
+                const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance |
+                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public;
+                var stateField = menuType.GetField("state", flags);
+                string state = stateField == null ? "<no field>" : (stateField.GetValue(menu) ?? "null").ToString();
+                var listField = menuType.GetField("MenuList", flags);
+                var list = listField == null ? null : listField.GetValue(menu) as Component;
+                string listState = list == null ? "<none>" : ("active=" + list.gameObject.activeInHierarchy +
+                    " enabled=" + list.gameObject.activeSelf);
+                BootLog.Log("MainMenu state=" + state + " MenuList " + listState);
+            }
+            catch (Exception e)
+            {
+                BootLog.Log("menu state probe failed: " + e.GetType().Name + ": " + e.Message);
+            }
         }
 
         private static Camera MakeCamera(string name, Vector3 position, float orthographicSize)
@@ -356,30 +407,48 @@ namespace MS.Vita
         /// </summary>
         private static void DumpMenuRenderers(Renderer[] renderers, Camera camera)
         {
-            int shown = 0;
-            for (int i = 0; i < renderers.Length && shown < 10; i++)
+            string[] wanted = { "TitleInstance", "Text", "VersionInfo", "TopArrow", "BottomArrow",
+                                "SelectionArrow", "Icon", "ShadeLayer" };
+            for (int w = 0; w < wanted.Length; w++)
             {
-                Renderer renderer = renderers[i];
-                string name = renderer.name;
-                if (name.IndexOf("TitleInstance", StringComparison.Ordinal) < 0 &&
-                    name != "Icon" && name != "Text" && name != "Monk" && name != "MechGolem" &&
-                    name.IndexOf("VersionInfo", StringComparison.Ordinal) < 0) continue;
-
-                Bounds bounds = renderer.bounds;
-                string screenPoint = "?";
-                if (camera != null)
+                string target = wanted[w];
+                int shown = 0;
+                for (int i = 0; i < renderers.Length && shown < 2; i++)
                 {
-                    Vector3 p = camera.WorldToScreenPoint(bounds.center);
-                    screenPoint = p.x.ToString("0") + "," + p.y.ToString("0") + "," + p.z.ToString("0");
+                    Renderer renderer = renderers[i];
+                    if (renderer.name.IndexOf(target, StringComparison.Ordinal) != 0) continue;
+                    Bounds bounds = renderer.bounds;
+                    string screenPoint = "?";
+                    if (camera != null)
+                    {
+                        Vector3 p = camera.WorldToScreenPoint(bounds.center);
+                        screenPoint = p.x.ToString("0") + "," + p.y.ToString("0");
+                    }
+                    BootLog.Log("  menu '" + renderer.name + "' enabled=" + renderer.enabled +
+                                " active=" + renderer.gameObject.activeInHierarchy +
+                                " bounds=" + bounds.size.x.ToString("0.0") + "x" +
+                                bounds.size.y.ToString("0.0") +
+                                " at=" + bounds.center.x.ToString("0.0") + "," +
+                                bounds.center.y.ToString("0.0") + "," + bounds.center.z.ToString("0.0") +
+                                " screen=" + screenPoint + AlphaOf(renderer));
+                    shown++;
                 }
-                BootLog.Log("  menu '" + name + "' enabled=" + renderer.enabled +
-                            " active=" + renderer.gameObject.activeInHierarchy +
-                            " bounds=" + bounds.size.x.ToString("0.00") + "x" +
-                            bounds.size.y.ToString("0.00") + "x" + bounds.size.z.ToString("0.00") +
-                            " center=" + bounds.center.x.ToString("0.0") + "," +
-                            bounds.center.y.ToString("0.0") + "," + bounds.center.z.ToString("0.0") +
-                            " screen=" + screenPoint);
-                shown++;
+            }
+        }
+
+        private static string AlphaOf(Renderer renderer)
+        {
+            try
+            {
+                MeshFilter filter = renderer.GetComponent<MeshFilter>();
+                if (filter == null || filter.sharedMesh == null) return " alpha=?";
+                Color32[] colours = filter.sharedMesh.colors32;
+                if (colours == null || colours.Length == 0) return " alpha=<none>";
+                return " alpha=" + colours[0].a;
+            }
+            catch (Exception)
+            {
+                return " alpha=?";
             }
         }
 
