@@ -209,10 +209,21 @@ namespace MS.Vita
     /// scene load. Both are needed to tell "still booting" from "stuck": the first device run
     /// showed one heartbeat and no scene transition, which left the boot hop ambiguous.
     /// </summary>
+    /// <summary>
+    /// Read-only diagnostics: heartbeat, scene transitions, and one look at the finished frame.
+    ///
+    /// Everything here must be non-invasive. Earlier versions disabled composite quads, re-pointed
+    /// cameras and drew test geometry to find out why the screen was black; with the texture-format
+    /// bug fixed (project stage, RGBA32) the game renders on its own, and any of those edits would
+    /// wreck the picture.
+    /// </summary>
     public sealed class BootHeartbeat : MonoBehaviour
     {
         private const double IntervalSeconds = 5.0;
         private const int IntervalFrames = 60;
+        private const int ProbeFrames = 420;    // ~7 s at 60 fps, after the title screen settles
+        private const int ProbeCols = 32;
+        private const int ProbeRows = 16;
 
         private float _next;
         private int _frames;
@@ -243,8 +254,6 @@ namespace MS.Vita
                 _probeStarted = true;
                 StartCoroutine(Probe());
             }
-            // Frame-based as well as time-based: on the first device run Time.unscaledTime
-            // appeared to stop advancing, so a time-only check could silence the heartbeat.
             bool due = Time.unscaledTime >= _next || _frames % IntervalFrames == 0;
             if (!due) return;
             _next = Time.unscaledTime + (float)IntervalSeconds;
@@ -257,129 +266,53 @@ namespace MS.Vita
                         " heap=" + (GC.GetTotalMemory(false) / (1024 * 1024)) + "MB");
         }
 
-        /// <summary>
-        /// Once the title screen should be up, record what the GPU is actually showing.
-        ///
-        /// "Black screen" is otherwise unfalsifiable from the outside: the scene graph can be
-        /// complete, the frame rate healthy, and the display still black because no camera sees
-        /// anything, a full-screen overlay is opaque, or the picture is off-screen. Reading the
-        /// back buffer turns that into a text map in log.txt.
-        /// </summary>
         private System.Collections.IEnumerator Probe()
         {
-            for (int i = 0; i < 300; i++) yield return null;   // ~5 s at 60 fps, ignores timeScale
+            for (int i = 0; i < ProbeFrames; i++) yield return null;   // frame-based, ignores timeScale
             yield return new WaitForEndOfFrame();
 
             Renderer[] renderers = UnityEngine.Object.FindObjectsOfType<Renderer>();
-            Camera screenCamera = DumpCameras(renderers);
-            Frame("baseline", 16, 8);
-
-            Camera live = FindCameraByName("Camera");
-            Camera parked = FindCameraByName("SecondCam");
-
-            // What the game itself produces, before any workaround.
-            if (live != null && live.targetTexture != null) Frame("MinResolution", 24, 12, live.targetTexture);
-            if (parked != null && parked.targetTexture != null) Frame("MaxResolution", 24, 12, parked.targetTexture);
-
-            DumpRenderersNear(renderers, new Vector3(740f, 500f, 0f), 90f);
-            DumpMenuRenderers(renderers, live);
+            DumpCameras(renderers);
             ProbeMenuState();
-
-            // A custom projection matrix would explain a camera that sees geometry but paints
-            // nothing while our own cameras paint normally: reset it and look again.
-            if (live != null && live.targetTexture != null)
-            {
-                live.ResetProjectionMatrix();
-                for (int i = 0; i < 10; i++) yield return null;
-                yield return new WaitForEndOfFrame();
-                Frame("proj reset", 24, 12, live.targetTexture);
-                BootLog.Log("live camera projection matrix reset; left applied");
-            }
-
-            // The live camera's near plane is -100 (a negative near plane for an orthographic
-            // camera). Geometry is inside its frustum, yet its render texture comes out empty, so
-            // the projection itself is the prime suspect: give it a normal near plane and look
-            // again at the same render texture.
-            if (live != null && live.targetTexture != null)
-            {
-                float oldNear = live.nearClipPlane;
-                live.nearClipPlane = 0.3f;
-                for (int i = 0; i < 10; i++) yield return null;
-                yield return new WaitForEndOfFrame();
-                Frame("near fixed", 24, 12, live.targetTexture);
-                BootLog.Log("live camera near plane " + oldNear.ToString("0.0") + " -> 0.3; left applied");
-            }
-
-            // Workaround: drop the composite quads, retire the parked display camera, and point
-            // the camera that actually renders the menu at the screen.
-            int quads = 0;
-            for (int i = 0; i < renderers.Length; i++)
-            {
-                Material material = renderers[i].sharedMaterial;
-                if (material == null || !(material.mainTexture is RenderTexture)) continue;
-                renderers[i].enabled = false;
-                quads++;
-            }
-            BootLog.Log("composite quads disabled=" + quads);
-            if (screenCamera != null && screenCamera != live)
-            {
-                screenCamera.enabled = false;
-                BootLog.Log("display camera '" + screenCamera.name + "' disabled");
-            }
-            if (live != null)
-            {
-                live.targetTexture = null;
-                for (int i = 0; i < 20; i++) yield return null;
-                yield return new WaitForEndOfFrame();
-                Frame("live camera", 32, 16);
-            }
-
-            // Reference view: the menu in its own pixel space (editor audit puts it around
-            // (395,305) with a 684x435 union), so a 544-unit-tall camera reproduces it 1:1.
-            MakeCamera("MS.Vita.Camera.Native", new Vector3(395f, 305f, -50f), 272f);
-            for (int i = 0; i < 20; i++) yield return null;
-            yield return new WaitForEndOfFrame();
-            Frame("native menu", 32, 16);
-
-            // A/B test with the title's own material: a plain quad with full 0..1 UVs. If the
-            // atlas shows up in that rect, material+texture are fine and the sprite meshes are the
-            // problem (degenerate UVs); if the quad is empty too, the material itself draws nothing.
-            TryQuadWithTitleMaterial(renderers);
-            for (int i = 0; i < 20; i++) yield return null;
-            yield return new WaitForEndOfFrame();
-            Frame("quad test", 32, 16);
-
-            for (int i = 0; i < 120; i++) yield return null;
-            yield return new WaitForEndOfFrame();
-            Frame("after 2s", 32, 16);
+            Frame("title", ProbeCols, ProbeRows);
         }
 
-        private static Camera MakeCamera(string name, Vector3 position, float orthographicSize)
+        /// <summary>Camera and scene facts. Read-only — nothing here changes what is rendered.</summary>
+        private static void DumpCameras(Renderer[] renderers)
         {
-            GameObject host = new GameObject(name);
-            UnityEngine.Object.DontDestroyOnLoad(host);
-            Camera camera = host.AddComponent<Camera>();
-            camera.orthographic = true;
-            camera.clearFlags = CameraClearFlags.SolidColor;
-            camera.backgroundColor = Color.black;
-            camera.cullingMask = -1;
-            camera.depth = 100f;
-            camera.nearClipPlane = 0.1f;
-            camera.farClipPlane = 5000f;
-            camera.orthographicSize = orthographicSize;
-            camera.transform.position = position;
-            camera.transform.rotation = Quaternion.identity;
-            BootLog.Log("camera '" + name + "' at " + position.x.ToString("0.0") + "," +
-                        position.y.ToString("0.0") + "," + position.z.ToString("0.0") +
-                        " size=" + orthographicSize.ToString("0.0"));
-            return camera;
+            try
+            {
+                Camera[] cameras = Camera.allCameras;
+                BootLog.Log("cameras=" + cameras.Length + " screen=" + Screen.width + "x" + Screen.height +
+                            " activeScene='" + UnityEngine.SceneManagement.SceneManager.GetActiveScene().name + "'" +
+                            " loadedScenes=" + UnityEngine.SceneManagement.SceneManager.sceneCount);
+                for (int i = 0; i < cameras.Length; i++)
+                {
+                    Camera camera = cameras[i];
+                    Vector3 position = camera.transform.position;
+                    RenderTexture target = camera.targetTexture;
+                    BootLog.Log("  cam " + i + " '" + camera.name + "' depth=" + camera.depth +
+                                " clear=" + camera.clearFlags + " mask=" + camera.cullingMask +
+                                " ortho=" + camera.orthographic +
+                                (camera.orthographic ? " size=" + camera.orthographicSize.ToString("0.0")
+                                                     : " fov=" + camera.fieldOfView.ToString("0.0")) +
+                                " pos=" + position.x.ToString("0.0") + "," + position.y.ToString("0.0") +
+                                "," + position.z.ToString("0.0") +
+                                " target=" + (target == null ? "screen"
+                                    : target.name + " " + target.width + "x" + target.height));
+                }
+
+                int visible = 0;
+                for (int i = 0; i < renderers.Length; i++) if (renderers[i].isVisible) visible++;
+                BootLog.Log("renderers=" + renderers.Length + " visible=" + visible);
+            }
+            catch (Exception e)
+            {
+                BootLog.Log("camera probe failed: " + e.GetType().Name + ": " + e.Message);
+            }
         }
 
-        /// <summary>
-        /// Read the game's own state machine field, so "the menu never opened" can be told apart
-        /// from "the menu is open but nothing paints". Reflection is the only handle MS.Vita.Boot
-        /// has on the game assembly.
-        /// </summary>
+        /// <summary>Menu selection state and the alpha of the elements that matter.</summary>
         private static void ProbeMenuState()
         {
             try
@@ -395,22 +328,20 @@ namespace MS.Vita
                     BootLog.Log("MainMenu type not found");
                     return;
                 }
-
                 UnityEngine.Object menu = UnityEngine.Object.FindObjectOfType(menuType);
                 if (menu == null)
                 {
                     BootLog.Log("MainMenu instance not found");
                     return;
                 }
-
                 const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance |
                     System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public;
                 var stateField = menuType.GetField("state", flags);
                 string state = stateField == null ? "<no field>" : (stateField.GetValue(menu) ?? "null").ToString();
                 var listField = menuType.GetField("MenuList", flags);
                 var list = listField == null ? null : listField.GetValue(menu) as Component;
-                string listState = list == null ? "<none>" : ("active=" + list.gameObject.activeInHierarchy);
-                BootLog.Log("MainMenu state=" + state + " MenuList " + listState);
+                BootLog.Log("MainMenu state=" + state + " MenuList active=" +
+                            (list == null ? "<none>" : list.gameObject.activeInHierarchy.ToString()));
             }
             catch (Exception e)
             {
@@ -418,314 +349,18 @@ namespace MS.Vita
             }
         }
 
-        private static void TryQuadWithTitleMaterial(Renderer[] renderers)
-        {
-            // Q1: quad + a material we build ourselves from Sprites/Default and a generated white
-            // texture. Proves the quad path itself works.
-            // Q2: same, but sampling the game's own atlas texture.
-            // Q3: the title's own material. If Q1/Q2 draw and Q3 does not, the material is at
-            //     fault; if Q3 draws too, the sprite meshes are.
-            Material titleMaterial = null;
-            for (int i = 0; i < renderers.Length; i++)
-            {
-                if (renderers[i].name.IndexOf("TitleInstance", StringComparison.Ordinal) != 0) continue;
-                titleMaterial = renderers[i].sharedMaterial;
-                break;
-            }
-
-            Shader sprites = Shader.Find("Sprites/Default");
-            if (sprites == null)
-            {
-                BootLog.Log("quad test: 'Sprites/Default' not found");
-                return;
-            }
-
-            Texture2D white = new Texture2D(8, 8, TextureFormat.RGBA32, false);
-            Color32[] pixels = new Color32[64];
-            for (int i = 0; i < pixels.Length; i++) pixels[i] = new Color32(255, 255, 255, 255);
-            white.SetPixels32(pixels);
-            white.Apply();
-
-            Material whiteMaterial = new Material(sprites);
-            whiteMaterial.mainTexture = white;
-            MakeQuad("Q1 white", whiteMaterial, 120f, 420f, 160f, 100f);
-
-            if (titleMaterial != null && titleMaterial.mainTexture != null)
-            {
-                Material atlasMaterial = new Material(sprites);
-                atlasMaterial.mainTexture = titleMaterial.mainTexture;
-                MakeQuad("Q2 atlas", atlasMaterial, 340f, 420f, 160f, 100f);
-                BootLog.Log("quad test: atlas texture '" + titleMaterial.mainTexture.name + "' " +
-                            titleMaterial.mainTexture.width + "x" + titleMaterial.mainTexture.height);
-            }
-
-            if (titleMaterial != null)
-            {
-                MakeQuad("Q3 title mat", titleMaterial, 560f, 420f, 160f, 100f);
-            }
-        }
-
-        private static void MakeQuad(string label, Material material, float x, float y, float width, float height)
-        {
-            try
-            {
-                GameObject host = new GameObject("MS.Vita.Quad " + label);
-                MeshFilter filter = host.AddComponent<MeshFilter>();
-                Mesh mesh = new Mesh();
-                mesh.vertices = new[]
-                {
-                    new Vector3(-0.5f, -0.5f, 0f), new Vector3(0.5f, -0.5f, 0f),
-                    new Vector3(0.5f, 0.5f, 0f), new Vector3(-0.5f, 0.5f, 0f)
-                };
-                mesh.uv = new[]
-                {
-                    new Vector2(0f, 0f), new Vector2(1f, 0f),
-                    new Vector2(1f, 1f), new Vector2(0f, 1f)
-                };
-                mesh.triangles = new[] { 0, 1, 2, 0, 2, 3 };
-                filter.sharedMesh = mesh;
-
-                MeshRenderer renderer = host.AddComponent<MeshRenderer>();
-                renderer.sharedMaterial = material;
-                host.transform.position = new Vector3(x, y, -30f);
-                host.transform.localScale = new Vector3(width, height, 1f);
-                BootLog.Log("quad '" + label + "' at " + x.ToString("0") + "," + y.ToString("0") +
-                            " material '" + material.name + "' shader '" +
-                            (material.shader == null ? "<none>" : material.shader.name) + "'");
-            }
-            catch (Exception e)
-            {
-                BootLog.Log("quad '" + label + "' failed: " + e.GetType().Name + ": " + e.Message);
-            }
-        }
-
-        /// <summary>Name whatever occupies a world-space spot, to identify a mystery blob.</summary>
-        private static void DumpRenderersNear(Renderer[] renderers, Vector3 point, float radius)
-        {
-            int shown = 0;
-            for (int i = 0; i < renderers.Length && shown < 8; i++)
-            {
-                Renderer renderer = renderers[i];
-                Bounds bounds = renderer.bounds;
-                if (Mathf.Abs(bounds.center.x - point.x) > radius) continue;
-                if (Mathf.Abs(bounds.center.y - point.y) > radius) continue;
-                Material material = renderer.sharedMaterial;
-                BootLog.Log("  near '" + renderer.name + "' bounds=" + bounds.size.x.ToString("0.0") + "x" +
-                            bounds.size.y.ToString("0.0") + " at=" + bounds.center.x.ToString("0") + "," +
-                            bounds.center.y.ToString("0") + "," + bounds.center.z.ToString("0.0") +
-                            " mat='" + (material == null ? "<none>" : material.name) + "' shader='" +
-                            (material == null || material.shader == null ? "<none>" : material.shader.name) + "'");
-                shown++;
-            }
-        }
-
-        private static void DumpMenuRenderers(Renderer[] renderers, Camera camera)
-        {
-            string[] wanted = { "TitleInstance", "Text", "VersionInfo", "SelectionArrow", "Icon", "ShadeLayer" };
-            for (int w = 0; w < wanted.Length; w++)
-            {
-                string target = wanted[w];
-                int shown = 0;
-                for (int i = 0; i < renderers.Length && shown < 2; i++)
-                {
-                    Renderer renderer = renderers[i];
-                    if (renderer.name.IndexOf(target, StringComparison.Ordinal) != 0) continue;
-                    Bounds bounds = renderer.bounds;
-                    string screenPoint = "?";
-                    if (camera != null)
-                    {
-                        Vector3 p = camera.WorldToScreenPoint(bounds.center);
-                        screenPoint = p.x.ToString("0") + "," + p.y.ToString("0");
-                    }
-                    BootLog.Log("  menu '" + renderer.name + "' bounds=" + bounds.size.x.ToString("0.0") + "x" +
-                                bounds.size.y.ToString("0.0") +
-                                " at=" + bounds.center.x.ToString("0.0") + "," +
-                                bounds.center.y.ToString("0.0") + "," + bounds.center.z.ToString("0.0") +
-                                " screen=" + screenPoint + AlphaOf(renderer) + GeometryOf(renderer));
-                    shown++;
-                }
-            }
-        }
-
         /// <summary>
-        /// Material and UV facts for a renderer: if a sprite samples a single texel (degenerate
-        /// UVs) or a texture that is not the atlas the UVs were built for, it draws nothing while
-        /// looking perfectly healthy in the hierarchy.
+        /// Capture the finished frame as a PNG next to the log, plus a coarse luminance map.
+        /// `ReadPixels` from the back buffer is the only way to see what the console really shows.
         /// </summary>
-        private static string GeometryOf(Renderer renderer)
-        {
-            try
-            {
-                Material material = renderer.sharedMaterial;
-                string materialName = material == null ? "<none>" : material.name;
-                string shaderName = material == null || material.shader == null ? "<none>" : material.shader.name;
-                Texture texture = material == null ? null : material.mainTexture;
-                string textureName = texture == null ? "<null>" : texture.name + " " + texture.width + "x" + texture.height;
-
-                MeshFilter filter = renderer.GetComponent<MeshFilter>();
-                Mesh mesh = filter == null ? null : filter.sharedMesh;
-                string meshInfo = " mesh=<none>";
-                if (mesh != null)
-                {
-                    Vector2[] uvs = mesh.uv;
-                    float minU = 1f, maxU = 0f, minV = 1f, maxV = 0f;
-                    for (int i = 0; i < uvs.Length; i++)
-                    {
-                        if (uvs[i].x < minU) minU = uvs[i].x;
-                        if (uvs[i].x > maxU) maxU = uvs[i].x;
-                        if (uvs[i].y < minV) minV = uvs[i].y;
-                        if (uvs[i].y > maxV) maxV = uvs[i].y;
-                    }
-                    meshInfo = " verts=" + mesh.vertexCount + " uv=" + minU.ToString("0.000") + ".." +
-                               maxU.ToString("0.000") + "," + minV.ToString("0.000") + ".." + maxV.ToString("0.000");
-                }
-                return " mat='" + materialName + "' shader='" + shaderName + "' tex=" + textureName + meshInfo;
-            }
-            catch (Exception e)
-            {
-                return " geometry=? " + e.GetType().Name;
-            }
-        }
-
-        private static string AlphaOf(Renderer renderer)
-        {
-            try
-            {
-                MeshFilter filter = renderer.GetComponent<MeshFilter>();
-                if (filter == null || filter.sharedMesh == null) return " alpha=?";
-                Color32[] colours = filter.sharedMesh.colors32;
-                if (colours == null || colours.Length == 0) return " alpha=<none>";
-                return " alpha=" + colours[0].a;
-            }
-            catch (Exception)
-            {
-                return " alpha=?";
-            }
-        }
-
-        private static Camera FindCameraByName(string name)
-        {
-            Camera[] cameras = Camera.allCameras;
-            for (int i = 0; i < cameras.Length; i++)
-            {
-                if (cameras[i].name == name) return cameras[i];
-            }
-            return null;
-        }
-
-        private static Camera DumpCameras(Renderer[] renderers)
-        {
-            Camera screenCamera = null;
-            try
-            {
-                Camera[] cameras = Camera.allCameras;
-                BootLog.Log("cameras=" + cameras.Length +
-                            " screen=" + Screen.width + "x" + Screen.height +
-                            " activeScene='" + UnityEngine.SceneManagement.SceneManager.GetActiveScene().name + "'" +
-                            " loadedScenes=" + UnityEngine.SceneManagement.SceneManager.sceneCount);
-                for (int i = 0; i < cameras.Length; i++)
-                {
-                    Camera camera = cameras[i];
-                    Vector3 position = camera.transform.position;
-                    RenderTexture target = camera.targetTexture;
-                    BootLog.Log("  cam " + i + " '" + camera.name + "'" +
-                                " depth=" + camera.depth +
-                                " clear=" + camera.clearFlags +
-                                " mask=" + camera.cullingMask +
-                                " ortho=" + camera.orthographic +
-                                (camera.orthographic ? " size=" + camera.orthographicSize.ToString("0.0")
-                                                     : " fov=" + camera.fieldOfView.ToString("0.0")) +
-                                " near=" + camera.nearClipPlane.ToString("0.0") +
-                                " far=" + camera.farClipPlane.ToString("0.0") +
-                                " pos=" + position.x.ToString("0.0") + "," + position.y.ToString("0.0") +
-                                "," + position.z.ToString("0.0") +
-                                " rect=" + camera.rect.x.ToString("0.00") + "," + camera.rect.y.ToString("0.00") +
-                                "," + camera.rect.width.ToString("0.00") + "," + camera.rect.height.ToString("0.00") +
-                                " target=" + (target == null ? "screen"
-                                    : target.name + " " + target.width + "x" + target.height +
-                                      " created=" + target.IsCreated()));
-                    if (target == null && camera.enabled &&
-                        (screenCamera == null || camera.depth > screenCamera.depth))
-                    {
-                        screenCamera = camera;
-                    }
-
-                    Matrix4x4 projection = camera.projectionMatrix;
-                    BootLog.Log("      proj row0=" + projection.m00.ToString("0.000") + "," +
-                                projection.m01.ToString("0.000") + "," + projection.m02.ToString("0.000") + "," +
-                                projection.m03.ToString("0.000") + " row3=" + projection.m30.ToString("0.000") + "," +
-                                projection.m31.ToString("0.000") + "," + projection.m32.ToString("0.000") + "," +
-                                projection.m33.ToString("0.000"));
-
-                    // isVisible is per frame and across *all* cameras, so it cannot say whether a
-                    // given camera sees the menu. Test each camera's frustum directly.
-                    if (camera.enabled)
-                    {
-                        Plane[] planes = GeometryUtility.CalculateFrustumPlanes(camera);
-                        int inView = 0;
-                        for (int j = 0; j < renderers.Length; j++)
-                        {
-                            if (!renderers[j].enabled) continue;
-                            if (GeometryUtility.TestPlanesAABB(planes, renderers[j].bounds)) inView++;
-                        }
-                        BootLog.Log("      sees " + inView + "/" + renderers.Length + " renderers");
-                    }
-                }
-
-                int visible = 0;
-                for (int i = 0; i < renderers.Length; i++) if (renderers[i].isVisible) visible++;
-                BootLog.Log("renderers=" + renderers.Length + " visible=" + visible +
-                            " screenCamera='" + (screenCamera == null ? "<none>" : screenCamera.name) + "'");
-
-                int shown = 0;
-                for (int i = 0; i < renderers.Length && shown < 8; i++)
-                {
-                    Renderer renderer = renderers[i];
-                    if (!renderer.isVisible || !renderer.enabled) continue;
-                    Material material = renderer.sharedMaterial;
-                    string shader = material == null ? "<none>" : (material.shader == null ? "<none>" : material.shader.name);
-                    Texture texture = material == null ? null : material.mainTexture;
-                    string textureDescription = texture == null
-                        ? "<null>"
-                        : texture.name + " " + texture.width + "x" + texture.height;
-                    Color color = material == null ? Color.clear : material.color;
-                    BootLog.Log("  vis '" + renderer.name + "' z=" + renderer.transform.position.z.ToString("0.0") +
-                                " shader='" + shader + "' tex=" + textureDescription +
-                                " color=" + color.r.ToString("0.00") + "," + color.g.ToString("0.00") + "," +
-                                color.b.ToString("0.00") + "," + color.a.ToString("0.00"));
-                    shown++;
-                }
-            }
-            catch (Exception e)
-            {
-                BootLog.Log("camera probe failed: " + e.GetType().Name + ": " + e.Message);
-            }
-            return screenCamera;
-        }
-
         private static void Frame(string label, int cols, int rows)
         {
-            Frame(label, cols, rows, null);
-        }
-
-        private static void Frame(string label, int cols, int rows, RenderTexture source)
-        {
             try
             {
-                int width = source != null ? source.width : Screen.width;
-                int height = source != null ? source.height : Screen.height;
+                int width = Screen.width;
+                int height = Screen.height;
                 Texture2D texture = new Texture2D(width, height, TextureFormat.RGB24, false);
-                if (source != null)
-                {
-                    RenderTexture previous = RenderTexture.active;
-                    RenderTexture.active = source;
-                    texture.ReadPixels(new Rect(0, 0, width, height), 0, 0, false);
-                    RenderTexture.active = previous;
-                }
-                else
-                {
-                    texture.ReadPixels(new Rect(0, 0, width, height), 0, 0, false);
-                }
+                texture.ReadPixels(new Rect(0, 0, width, height), 0, 0, false);
                 texture.Apply();
                 Color32[] pixels = texture.GetPixels32();
                 SavePng(texture, label);
@@ -738,23 +373,19 @@ namespace MS.Vita
 
                 long sum = 0;
                 int lit = 0;
-                int red = 0;
                 for (int i = 0; i < pixels.Length; i++)
                 {
                     int luminance = Luminance(pixels[i]);
                     sum += luminance;
                     if (luminance > 8) lit++;
-                    if (pixels[i].r > 64 && pixels[i].g < 64 && pixels[i].b < 64) red++;
                 }
-                BootLog.Log("frame[" + label + "]: " + width + "x" + height +
-                            " lit=" + lit + "/" + pixels.Length +
-                            " red=" + red +
-                            " mean=" + ((double)sum / pixels.Length).ToString("0.00"));
+                BootLog.Log("frame[" + label + "]: " + width + "x" + height + " lit=" + lit + "/" +
+                            pixels.Length + " mean=" + ((double)sum / pixels.Length).ToString("0.00"));
 
                 const string ramp = " .:-=+*#%@";
                 for (int row = rows - 1; row >= 0; row--)
                 {
-                    StringBuilder sb = new StringBuilder(cols + 8);
+                    StringBuilder sb = new StringBuilder(cols + 12);
                     sb.Append("  ").Append(label).Append(" |");
                     int y0 = row * height / rows;
                     int y1 = (row + 1) * height / rows;
@@ -785,10 +416,7 @@ namespace MS.Vita
             }
         }
 
-        /// <summary>
-        /// Write the captured frame next to the log so the picture can actually be looked at
-        /// instead of inferred from an ASCII map.
-        /// </summary>
+        /// <summary>Write the captured frame next to the log so the picture can be looked at.</summary>
         private static void SavePng(Texture2D texture, string label)
         {
             try
@@ -796,82 +424,14 @@ namespace MS.Vita
                 string directory = BootLog.LogDirectory;
                 if (string.IsNullOrEmpty(directory)) return;
                 byte[] png = texture.EncodeToPNG();
-                if (png == null || png.Length == 0)
-                {
-                    BootLog.Log("png[" + label + "]: EncodeToPNG returned nothing");
-                    return;
-                }
-                string file = System.IO.Path.Combine(directory, "frame-" +
-                    label.Replace(' ', '-') + ".png");
+                if (png == null || png.Length == 0) return;
+                string file = System.IO.Path.Combine(directory, "frame-" + label + ".png");
                 System.IO.File.WriteAllBytes(file, png);
                 BootLog.Log("png[" + label + "]: " + png.Length + " bytes -> " + file);
             }
             catch (Exception e)
             {
                 BootLog.Log("png[" + label + "] failed: " + e.GetType().Name + ": " + e.Message);
-            }
-        }
-
-        /// <summary>
-        /// Replace the three hand-authored shaders with Unity's built-in sprite shader on every
-        /// material that uses them. If the menu appears afterwards, the authored shaders are what
-        /// keep the UI invisible; if it stays empty, the sprites themselves are not drawing
-        /// (e.g. zero vertex alpha or degenerate meshes).
-        /// </summary>
-        private static int SwapAuthoredShaders(Renderer[] renderers)
-        {
-            Shader spritesDefault = Shader.Find("Sprites/Default");
-            if (spritesDefault == null)
-            {
-                BootLog.Log("shader swap: 'Sprites/Default' not found");
-                return 0;
-            }
-
-            int swapped = 0;
-            for (int i = 0; i < renderers.Length; i++)
-            {
-                Material material = renderers[i].sharedMaterial;
-                if (material == null || material.shader == null) continue;
-                string name = material.shader.name;
-                if (name != "16bitMonsters/BlendVertexColor" &&
-                    name != "16bitMonsters/AdditiveVertexColor" &&
-                    name != "tk2d/BlendVertexColor") continue;
-                material.shader = spritesDefault;
-                swapped++;
-            }
-            BootLog.Log("shader swap: " + swapped + " material(s) -> Sprites/Default");
-            return swapped;
-        }
-
-        /// <summary>
-        /// First vertex colour of a renderer's mesh. Our authored shaders multiply the texture by
-        /// the vertex colour, so a sprite whose vertex alpha is zero can never be seen no matter
-        /// how healthy the shader looks.
-        /// </summary>
-        private static void DumpMeshColours(Renderer[] renderers, int max)
-        {
-            int shown = 0;
-            for (int i = 0; i < renderers.Length && shown < max; i++)
-            {
-                Renderer renderer = renderers[i];
-                if (!renderer.isVisible || !renderer.enabled) continue;
-                MeshFilter filter = renderer.GetComponent<MeshFilter>();
-                if (filter == null || filter.sharedMesh == null) continue;
-                Mesh mesh = filter.sharedMesh;
-                Color32[] colours = mesh.colors32;
-                string first;
-                if (colours == null || colours.Length == 0)
-                {
-                    first = "<none>";
-                }
-                else
-                {
-                    Color32 c = colours[0];
-                    first = c.r + "," + c.g + "," + c.b + "," + c.a + " (of " + colours.Length + ")";
-                }
-                BootLog.Log("  mesh '" + renderer.name + "' verts=" + mesh.vertexCount +
-                            " colours=" + first);
-                shown++;
             }
         }
 

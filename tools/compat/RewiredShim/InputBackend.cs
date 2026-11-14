@@ -26,12 +26,14 @@ namespace Rewired
 
         private static readonly KeyCode[][] JoystickButtons =
         {
-            // Confirm — Cross on a Vita pad. Measured: the first face button logs as joystick
-            // button 0; 1..7 stay accepted so a differently-labelled pad still works.
-            new[] { B(0), B(1), B(2), B(3), B(4), B(5), B(6), B(7) },
-            // Cancel — keyboard only for now: mapping a joystick button here would make Cross
-            // confirm and cancel at once if the indices differ from the guess above.
-            new KeyCode[0],
+            // Confirm — Cross. Measured on device 2026-11-14: pressing Cross logs
+            // "joystick button 0 down" and the title menu accepts it, so this is pinned to 0
+            // instead of "any face button" (which would make Circle both confirm and cancel once
+            // Cancel is mapped).
+            new[] { B(0) },
+            // Cancel — Circle (button 1) plus Escape on a keyboard. If the Vita face-button order
+            // turns out to be different, this is the one line to change.
+            new[] { B(1), KeyCode.Escape, KeyCode.Backspace },
             // Jump
             new[] { B(2), KeyCode.Space },
             // Interact
@@ -53,7 +55,7 @@ namespace Rewired
         private static readonly KeyCode[][] KeyboardButtons =
         {
             new[] { KeyCode.Return, KeyCode.KeypadEnter, KeyCode.Space }, // Confirm
-            new[] { KeyCode.Escape, KeyCode.Backspace },                  // Cancel
+            new KeyCode[0],                                               // Cancel (in the pad table)
             new KeyCode[0], new KeyCode[0], new KeyCode[0],
             new KeyCode[0], new KeyCode[0], new KeyCode[0],
             new KeyCode[0], new KeyCode[0]
@@ -79,7 +81,9 @@ namespace Rewired
         private static bool _initialised;
         private static readonly bool[] ButtonWasDown = new bool[20];
         private static float _nextAxisLog;
-        private static readonly float[] AxisWasLogged = new float[8];
+        // The project's InputManager defines Joy1Axis1..29; the D-pad is nowhere in buttons
+        // 0..19 (measured), so watch every axis instead of just the stick pair.
+        private static readonly float[] AxisWasLogged = new float[29];
 
         internal static void Init()
         {
