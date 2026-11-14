@@ -145,18 +145,48 @@ namespace MS.Vita
         }
     }
 
-    /// <summary>Once a second, record that the app is still running and which scene is up.</summary>
+    /// <summary>
+    /// Periodically record that the app is still running and which scene is up, and log every
+    /// scene load. Both are needed to tell "still booting" from "stuck": the first device run
+    /// showed one heartbeat and no scene transition, which left the boot hop ambiguous.
+    /// </summary>
     public sealed class BootHeartbeat : MonoBehaviour
     {
+        private const double IntervalSeconds = 5.0;
+        private const int IntervalFrames = 60;
+
         private float _next;
         private int _frames;
+
+        private void Start()
+        {
+            UnityEngine.SceneManagement.SceneManager.sceneLoaded += OnSceneLoaded;
+        }
+
+        private void OnDestroy()
+        {
+            UnityEngine.SceneManagement.SceneManager.sceneLoaded -= OnSceneLoaded;
+        }
+
+        private static void OnSceneLoaded(UnityEngine.SceneManagement.Scene scene,
+                                          UnityEngine.SceneManagement.LoadSceneMode mode)
+        {
+            BootLog.Log("scene loaded '" + scene.name + "' (" + mode + ") frame=" + Time.frameCount +
+                        " t=" + Time.unscaledTime.ToString("0.0") + "s");
+        }
 
         private void Update()
         {
             _frames++;
-            if (Time.unscaledTime < _next) return;
-            _next = Time.unscaledTime + 5f;
-            BootLog.Log("alive t=" + Time.unscaledTime.ToString("0.0") + "s frames=" + _frames +
+            // Frame-based as well as time-based: on the first device run Time.unscaledTime
+            // appeared to stop advancing, so a time-only check could silence the heartbeat.
+            bool due = Time.unscaledTime >= _next || _frames % IntervalFrames == 0;
+            if (!due) return;
+            _next = Time.unscaledTime + (float)IntervalSeconds;
+            BootLog.Log("alive frame=" + Time.frameCount + " updates=" + _frames +
+                        " t=" + Time.unscaledTime.ToString("0.0") + "s" +
+                        " real=" + Time.realtimeSinceStartup.ToString("0.0") + "s" +
+                        " dt=" + Time.deltaTime.ToString("0.000") +
                         " scene='" + UnityEngine.SceneManagement.SceneManager.GetActiveScene().name + "'" +
                         " heap=" + (GC.GetTotalMemory(false) / (1024 * 1024)) + "MB");
         }

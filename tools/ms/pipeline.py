@@ -185,39 +185,66 @@ def stage_project(**_) -> bool:
         _log("project", "shader rules failed; refusing to hand over a project with error shaders")
         return False
 
-    _trim_build_scenes(out)
+    if not _trim_build_scenes(out):
+        return False
     _log("project", "texture/audio rules are not applied yet (they need on-device memory numbers)")
     return True
 
 
-def _trim_build_scenes(project: Path) -> None:
+# The POC needs two scenes, not one: MainMenu's Start() reloads MainScene whenever no
+# GameController exists yet, and MainScene is the bootstrap that creates GameController,
+# GlobalScript and friends before loading MainMenu again additively. With MainScene left out of
+# the build settings the reload fails, MainMenu never leaves its intro state, and every
+# ButtonView/MouseEventHandler logs "… is null" forever (measured on device, 2026-11-13).
+_POC_SCENES = (
+    "Assets/Scenes/MainMenu.unity",
+    "Assets/Scenes/MainScene.unity",
+)
+
+
+def _trim_build_scenes(project: Path) -> bool:
     """Keep only the scenes the POC needs in the build.
 
     The POC target is the title screen. Packing all 524 scenes costs tens of minutes per
     build under Wine and produces a multi-gigabyte player for content that is explicitly out
-    of scope. `MS_SCENE_LIMIT` controls how many leading scenes are kept (default 1 =
-    MainMenu). Set it to 0 to build the full list.
+    of scope. `MS_SCENE_LIMIT` controls how many leading scenes are kept (default 2 =
+    MainMenu + MainScene); the POC scenes are kept even if the limit is lower. Set it to 0 to
+    build the full list.
     """
     import os
     import re
 
-    limit = int(os.environ.get("MS_SCENE_LIMIT", "1"))
-    if limit <= 0:
-        return
     path = project / "ProjectSettings" / "EditorBuildSettings.asset"
     if not path.is_file():
-        return
+        _log("project", "EditorBuildSettings.asset missing; cannot set the build scene list")
+        return False
     text = path.read_text()
     m = re.search(r"(  m_Scenes:\n)((?:  - enabled: \d+\n    path: [^\n]+\n    guid: [^\n]+\n)+)", text)
     if not m:
         _log("project", "could not parse EditorBuildSettings; leaving scene list untouched")
-        return
+        return False
     entries = re.findall(r"  - enabled: \d+\n    path: [^\n]+\n    guid: [^\n]+\n", m.group(2))
-    kept = entries[:limit]
-    new_text = text[:m.start(2)] + "".join(kept) + text[m.end(2):]
-    path.write_text(new_text)
-    first = re.search(r"path: ([^\n]+)", kept[0]).group(1) if kept else "?"
-    _log("project", f"build scenes trimmed {len(entries)} -> {len(kept)} (first: {first}); MS_SCENE_LIMIT=0 keeps all")
+    paths = [re.search(r"path: ([^\n]+)", e).group(1) for e in entries]
+
+    missing = [s for s in _POC_SCENES if s not in paths]
+    if missing:
+        _log("project", f"build settings are missing a required POC scene: {', '.join(missing)}")
+        return False
+
+    limit = int(os.environ.get("MS_SCENE_LIMIT", str(len(_POC_SCENES))))
+    if limit <= 0:
+        kept = list(paths)
+    else:
+        keep = set(paths[:limit]) | set(_POC_SCENES)
+        kept = [p for p in paths if p in keep]
+
+    if kept != paths:
+        kept_set = set(kept)
+        new_text = text[:m.start(2)] + "".join(e for e, p in zip(entries, paths) if p in kept_set) + text[m.end(2):]
+        path.write_text(new_text)
+    _log("project", f"build scenes {len(paths)} -> {len(kept)}: {', '.join(kept)}"
+                    + ("" if limit > 0 else "; MS_SCENE_LIMIT=0 keeps all"))
+    return True
 
 
 def stage_build(**_) -> bool:

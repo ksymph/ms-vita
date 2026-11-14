@@ -1,10 +1,11 @@
 # Status — Monster Sanctuary → PS Vita
 
-**Last updated:** 2026-11-13
+**Last updated:** 2026-11-14
 
 **Current phase:** Phase 0 (Wine host) PASS · Phase 1 (rip + script binding) **PASS** ·
-Phase 2 pipeline **PASS** (`doctor` 22/22) · **first game player BUILT** (IL2CPP, 40.4 MB
-`TempBuild.self`, 86.5 MB VPK) · on-device boot **not yet tested** (needs the console).
+Phase 2 pipeline **PASS** (`doctor` 22/22) · **player BUILT and BOOTING on hardware** (IL2CPP,
+40.4 MB `TempBuild.self`; first device run wrote `log.txt` and loaded `MainMenu`) · title screen
+**pending the MainMenu+MainScene build** (see `AGENTS.md` §4.27).
 
 **Read next:** `../../docs/handoff.md` (session start), then `analysis.md` (why things are the
 way they are).
@@ -51,6 +52,19 @@ resolve. Details: [`analysis.md`](analysis.md) §2.
 `code` uses a Mono.Cecil rewriter (`tools/rewriter`) and installs a `Rewired_Windows` stub
 (`tools/compat/RewiredWindows`) because the game calls exactly one member from it:
 `Main.GetPlatformInitializer()`.
+
+### 4. Device run 2026-11-13: launches, logs, and the MainScene bootstrap bug
+
+The player installs, survives the SCE splash and writes `ux0:data/MonsterSanctuary/log.txt`
+(265 lines). The title screen did not appear: `MainMenu.Start` reloads `MainScene` to create
+`GameController`, and that scene was not in the build, so `GameController.Instance` stayed null
+(`MouseEventHandler`/`ButtonView` null spam, no `InputController.Awake`). Full analysis and
+evidence: `AGENTS.md` §4.27 and `../../docs/status.md` (Session 2026-11-14).
+
+`_POC_SCENES` now keeps `MainMenu` **and** `MainScene` (`MS_SCENE_LIMIT` default 2), the
+heartbeat logs `frame`/`real`/`dt` as well as time, and every scene load is logged. Rebuilt
+player: `Media/` 150 MB, VPK 102,974,136 B, `package` 10/10. Waiting on the next device run for
+the title screen and the input mapping.
 
 ---
 
