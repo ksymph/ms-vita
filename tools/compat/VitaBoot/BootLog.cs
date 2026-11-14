@@ -281,6 +281,7 @@ namespace MS.Vita
             if (live != null && live.targetTexture != null) Frame("MinResolution", 24, 12, live.targetTexture);
             if (parked != null && parked.targetTexture != null) Frame("MaxResolution", 24, 12, parked.targetTexture);
 
+            DumpRenderersNear(renderers, new Vector3(740f, 500f, 0f), 90f);
             DumpMenuRenderers(renderers, live);
             ProbeMenuState();
 
@@ -353,50 +354,25 @@ namespace MS.Vita
             Frame("after 2s", 32, 16);
         }
 
-        private static void TryQuadWithTitleMaterial(Renderer[] renderers)
+        private static Camera MakeCamera(string name, Vector3 position, float orthographicSize)
         {
-            try
-            {
-                Renderer source = null;
-                for (int i = 0; i < renderers.Length; i++)
-                {
-                    if (renderers[i].name.IndexOf("TitleInstance", StringComparison.Ordinal) != 0) continue;
-                    source = renderers[i];
-                    break;
-                }
-                if (source == null || source.sharedMaterial == null)
-                {
-                    BootLog.Log("quad test: no TitleInstance material");
-                    return;
-                }
-
-                GameObject host = new GameObject("MS.Vita.QuadTest");
-                MeshFilter filter = host.AddComponent<MeshFilter>();
-                Mesh mesh = new Mesh();
-                mesh.vertices = new[]
-                {
-                    new Vector3(-0.5f, -0.5f, 0f), new Vector3(0.5f, -0.5f, 0f),
-                    new Vector3(0.5f, 0.5f, 0f), new Vector3(-0.5f, 0.5f, 0f)
-                };
-                mesh.uv = new[]
-                {
-                    new Vector2(0f, 0f), new Vector2(1f, 0f),
-                    new Vector2(1f, 1f), new Vector2(0f, 1f)
-                };
-                mesh.triangles = new[] { 0, 1, 2, 0, 2, 3 };
-                filter.sharedMesh = mesh;
-
-                MeshRenderer renderer = host.AddComponent<MeshRenderer>();
-                renderer.sharedMaterial = source.sharedMaterial;
-                host.transform.position = new Vector3(406f, 324f, -30f);
-                host.transform.localScale = new Vector3(384f, 56f, 1f);
-                BootLog.Log("quad test: 384x56 quad at (406,324,-30) with material '" +
-                            source.sharedMaterial.name + "'");
-            }
-            catch (Exception e)
-            {
-                BootLog.Log("quad test failed: " + e.GetType().Name + ": " + e.Message);
-            }
+            GameObject host = new GameObject(name);
+            UnityEngine.Object.DontDestroyOnLoad(host);
+            Camera camera = host.AddComponent<Camera>();
+            camera.orthographic = true;
+            camera.clearFlags = CameraClearFlags.SolidColor;
+            camera.backgroundColor = Color.black;
+            camera.cullingMask = -1;
+            camera.depth = 100f;
+            camera.nearClipPlane = 0.1f;
+            camera.farClipPlane = 5000f;
+            camera.orthographicSize = orthographicSize;
+            camera.transform.position = position;
+            camera.transform.rotation = Quaternion.identity;
+            BootLog.Log("camera '" + name + "' at " + position.x.ToString("0.0") + "," +
+                        position.y.ToString("0.0") + "," + position.z.ToString("0.0") +
+                        " size=" + orthographicSize.ToString("0.0"));
+            return camera;
         }
 
         /// <summary>
@@ -433,8 +409,7 @@ namespace MS.Vita
                 string state = stateField == null ? "<no field>" : (stateField.GetValue(menu) ?? "null").ToString();
                 var listField = menuType.GetField("MenuList", flags);
                 var list = listField == null ? null : listField.GetValue(menu) as Component;
-                string listState = list == null ? "<none>" : ("active=" + list.gameObject.activeInHierarchy +
-                    " enabled=" + list.gameObject.activeSelf);
+                string listState = list == null ? "<none>" : ("active=" + list.gameObject.activeInHierarchy);
                 BootLog.Log("MainMenu state=" + state + " MenuList " + listState);
             }
             catch (Exception e)
@@ -443,33 +418,107 @@ namespace MS.Vita
             }
         }
 
-        private static Camera MakeCamera(string name, Vector3 position, float orthographicSize)
+        private static void TryQuadWithTitleMaterial(Renderer[] renderers)
         {
-            GameObject host = new GameObject(name);
-            UnityEngine.Object.DontDestroyOnLoad(host);
-            Camera camera = host.AddComponent<Camera>();
-            camera.orthographic = true;
-            camera.clearFlags = CameraClearFlags.SolidColor;
-            camera.backgroundColor = Color.black;
-            camera.cullingMask = -1;
-            camera.depth = 100f;
-            camera.nearClipPlane = 0.1f;
-            camera.farClipPlane = 5000f;
-            camera.orthographicSize = orthographicSize;
-            camera.transform.position = position;
-            camera.transform.rotation = Quaternion.identity;
-            BootLog.Log("camera '" + name + "' at " + position.x.ToString("0.0") + "," +
-                        position.y.ToString("0.0") + "," + position.z.ToString("0.0") +
-                        " size=" + orthographicSize.ToString("0.0"));
-            return camera;
+            // Q1: quad + a material we build ourselves from Sprites/Default and a generated white
+            // texture. Proves the quad path itself works.
+            // Q2: same, but sampling the game's own atlas texture.
+            // Q3: the title's own material. If Q1/Q2 draw and Q3 does not, the material is at
+            //     fault; if Q3 draws too, the sprite meshes are.
+            Material titleMaterial = null;
+            for (int i = 0; i < renderers.Length; i++)
+            {
+                if (renderers[i].name.IndexOf("TitleInstance", StringComparison.Ordinal) != 0) continue;
+                titleMaterial = renderers[i].sharedMaterial;
+                break;
+            }
+
+            Shader sprites = Shader.Find("Sprites/Default");
+            if (sprites == null)
+            {
+                BootLog.Log("quad test: 'Sprites/Default' not found");
+                return;
+            }
+
+            Texture2D white = new Texture2D(8, 8, TextureFormat.RGBA32, false);
+            Color32[] pixels = new Color32[64];
+            for (int i = 0; i < pixels.Length; i++) pixels[i] = new Color32(255, 255, 255, 255);
+            white.SetPixels32(pixels);
+            white.Apply();
+
+            Material whiteMaterial = new Material(sprites);
+            whiteMaterial.mainTexture = white;
+            MakeQuad("Q1 white", whiteMaterial, 120f, 420f, 160f, 100f);
+
+            if (titleMaterial != null && titleMaterial.mainTexture != null)
+            {
+                Material atlasMaterial = new Material(sprites);
+                atlasMaterial.mainTexture = titleMaterial.mainTexture;
+                MakeQuad("Q2 atlas", atlasMaterial, 340f, 420f, 160f, 100f);
+                BootLog.Log("quad test: atlas texture '" + titleMaterial.mainTexture.name + "' " +
+                            titleMaterial.mainTexture.width + "x" + titleMaterial.mainTexture.height);
+            }
+
+            if (titleMaterial != null)
+            {
+                MakeQuad("Q3 title mat", titleMaterial, 560f, 420f, 160f, 100f);
+            }
         }
 
-        /// <summary>
-        /// Compare the menu sprites the editor measured (title 384x56 at ~(406,324), icons ~13x9,
-        /// monsters ~20x29) with what the player has at runtime, and where they land on screen.
-        /// A collapsed bounds size means the geometry is wrong; a sane size that still does not
-        /// paint means the draw is being discarded.
-        /// </summary>
+        private static void MakeQuad(string label, Material material, float x, float y, float width, float height)
+        {
+            try
+            {
+                GameObject host = new GameObject("MS.Vita.Quad " + label);
+                MeshFilter filter = host.AddComponent<MeshFilter>();
+                Mesh mesh = new Mesh();
+                mesh.vertices = new[]
+                {
+                    new Vector3(-0.5f, -0.5f, 0f), new Vector3(0.5f, -0.5f, 0f),
+                    new Vector3(0.5f, 0.5f, 0f), new Vector3(-0.5f, 0.5f, 0f)
+                };
+                mesh.uv = new[]
+                {
+                    new Vector2(0f, 0f), new Vector2(1f, 0f),
+                    new Vector2(1f, 1f), new Vector2(0f, 1f)
+                };
+                mesh.triangles = new[] { 0, 1, 2, 0, 2, 3 };
+                filter.sharedMesh = mesh;
+
+                MeshRenderer renderer = host.AddComponent<MeshRenderer>();
+                renderer.sharedMaterial = material;
+                host.transform.position = new Vector3(x, y, -30f);
+                host.transform.localScale = new Vector3(width, height, 1f);
+                BootLog.Log("quad '" + label + "' at " + x.ToString("0") + "," + y.ToString("0") +
+                            " material '" + material.name + "' shader '" +
+                            (material.shader == null ? "<none>" : material.shader.name) + "'");
+            }
+            catch (Exception e)
+            {
+                BootLog.Log("quad '" + label + "' failed: " + e.GetType().Name + ": " + e.Message);
+            }
+        }
+
+        /// <summary>Name whatever occupies a world-space spot, to identify a mystery blob.</summary>
+        private static void DumpRenderersNear(Renderer[] renderers, Vector3 point, float radius)
+        {
+            int shown = 0;
+            for (int i = 0; i < renderers.Length && shown < 8; i++)
+            {
+                Renderer renderer = renderers[i];
+                Bounds bounds = renderer.bounds;
+                if (Mathf.Abs(bounds.center.x - point.x) > radius) continue;
+                if (Mathf.Abs(bounds.center.y - point.y) > radius) continue;
+                Material material = renderer.sharedMaterial;
+                BootLog.Log("  near '" + renderer.name + "' bounds=" + bounds.size.x.ToString("0.0") + "x" +
+                            bounds.size.y.ToString("0.0") + " at=" + bounds.center.x.ToString("0") + "," +
+                            bounds.center.y.ToString("0") + "," + bounds.center.z.ToString("0.0") +
+                            " mat='" + (material == null ? "<none>" : material.name) + "' shader='" +
+                            (material == null || material.shader == null ? "<none>" : material.shader.name) + "'");
+                shown++;
+            }
+        }
+
         private static void DumpMenuRenderers(Renderer[] renderers, Camera camera)
         {
             string[] wanted = { "TitleInstance", "Text", "VersionInfo", "SelectionArrow", "Icon", "ShadeLayer" };
