@@ -113,9 +113,21 @@ public static class MSBuild
             // Return type differs between editor versions; call without binding it.
             BuildPipeline.BuildPlayer(opts);
 
-            string self = output + ".self";
-            bool ok = File.Exists(self);
-            Log("playerExists=" + ok + " path=" + self
+            // Unity 2018.2 treats locationPathName as a *folder* for PSP2 and writes
+            // <output>/<folderName>.self inside it (the earlier spike saw <output>.self, which is
+            // why both shapes are accepted). Flatten it afterwards: `package` works on a player
+            // directory, and builds/<target>/ should be exactly that directory.
+            string self = FindPlayer(output);
+            if (self != null)
+            {
+                string flattened = Flatten(output);
+                if (flattened != null)
+                {
+                    self = Path.Combine(flattened, Path.GetFileName(self));
+                }
+            }
+            bool ok = self != null && File.Exists(self);
+            Log("playerExists=" + ok + " path=" + (self ?? "(none)")
                 + (ok ? " size=" + new FileInfo(self).Length : ""));
             if (!ok)
             {
@@ -131,6 +143,45 @@ public static class MSBuild
 
         Log("done exitCode=" + exitCode);
         EditorApplication.Exit(exitCode);
+    }
+
+    /// <summary>Locate the player SELF for either output shape Unity may produce.</summary>
+    static string FindPlayer(string output)
+    {
+        string flat = output + ".self";
+        if (File.Exists(flat)) return flat;
+        string nested = Path.Combine(output, Path.GetFileName(output) + ".self");
+        if (File.Exists(nested)) return nested;
+        if (Directory.Exists(output))
+        {
+            string[] any = Directory.GetFiles(output, "*.self", SearchOption.AllDirectories);
+            if (any.Length > 0) return any[0];
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Move everything inside a nested player folder up one level and delete the folder, so the
+    /// build directory is the player directory. Returns the parent path, or null if nothing was
+    /// nested.
+    /// </summary>
+    static string Flatten(string output)
+    {
+        if (!Directory.Exists(output)) return null;
+        string parent = Path.GetDirectoryName(output);
+        if (string.IsNullOrEmpty(parent)) return null;
+
+        foreach (string entry in Directory.GetFileSystemEntries(output))
+        {
+            string dest = Path.Combine(parent, Path.GetFileName(entry));
+            if (Directory.Exists(dest)) Directory.Delete(dest, true);
+            else if (File.Exists(dest)) File.Delete(dest);
+            if (Directory.Exists(entry)) Directory.Move(entry, dest);
+            else File.Move(entry, dest);
+        }
+        Directory.Delete(output);
+        Log("flattened player directory " + output + " -> " + parent);
+        return parent;
     }
 
     static void ApplyPlayerSettings()

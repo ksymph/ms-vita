@@ -3,8 +3,8 @@
 **Last updated:** 2026-11-13
 
 **Current phase:** Phase 0 (Wine host) PASS · Phase 1 (rip + script binding) **PASS** ·
-Phase 2 pipeline **PASS** (`doctor` 22/22, VPK verified) · first game player **BLOCKED** — one
-assembly per backend, see "Backend status" below.
+Phase 2 pipeline **PASS** (`doctor` 22/22) · **first game player BUILT** (IL2CPP, 40.4 MB
+`TempBuild.self`, 86.5 MB VPK) · on-device boot **not yet tested** (needs the console).
 
 **Read next:** `../../docs/handoff.md` (session start), then `analysis.md` (why things are the
 way they are).
@@ -56,34 +56,34 @@ resolve. Details: [`analysis.md`](analysis.md) §2.
 
 ## Build findings (Phase 2)
 
-### Backend status: one assembly each
+### Backend status: solved by replacing Rewired
 
-**IL2CPP** — `il2cpp.exe` fails in **~75 s** (the 7.3 h was the whole build), so each
-experiment is 4–5 minutes. The `code` stage runs four Cecil repair passes on
-`Rewired_Core.dll`, each of which removed exactly one obfuscator artefact:
+Both backends used to be blocked by one assembly each. Four Cecil repair passes on
+`Rewired_Core.dll` each removed exactly one obfuscator artefact (`normalize-overrides`,
+`seal-abstract`, `iface-fix`, `retarget-facade`), but the fifth
+(`Invalid method 'null' found in vtable for Rewired.Controller/Axis/…`) showed the repair loop
+would not converge. Mono AOT was not an alternative: `mono-xcompiler.exe` crashes under Wine in
+`mono_class_inflate_generic_type` on the game assemblies.
 
-| pass | error removed |
+**Fix (2026-11-13): replace `Rewired_Core.dll` with a purpose-built shim.**
+`tools/compat/RewiredShim` implements exactly the API surface the game references, on
+`UnityEngine.Input`:
+
+| Step | Result |
 |---|---|
-| `normalize-overrides` | `Error while creating VTable … jlQWW…` |
-| `seal-abstract` | `Invalid method 'null' … TiltControl` |
-| `iface-fix` | `IControllerTemplateElement::get_exists` not implemented |
-| `retarget-facade` | `ISerializationCallbackReceiver` not implemented on `ControllerSetSelector` |
+| Surface derived with `msrewriter deps` | 83 types / 224 members before the vendored integration is dropped |
+| Vendored integration dropped from `Assembly-CSharp` | 25 types (InputManager, templates, user-data stores, localization, template factory, UnityUI module); nothing outside that folder references them |
+| `GameController::InputManager` field | retyped to `UnityEngine.MonoBehaviour` |
+| Surface the shim provides | **34 types / 87 members** |
+| Gate | `msrewriter resolve --members` → **0 unresolved Rewired references** |
+| Shim | `Rewired_Core, 1.0.0.0`, 28,672 B, Roslyn-compiled against `MonoPSP2/mscorlib` 2.0.0.0 |
+| Boot log sink | `MS.Vita.Boot` (8,704 B) writes `ux0:data/MonsterSanctuary/log.txt` + a 5 s heartbeat |
+| IL2CPP | `il2cpp.exe … exited after 60792 ms`, `psp2ld` links |
+| Player / VPK | `TempBuild.self` 40,367,426 B / VPK 86,534,038 B, `package` 8/8 |
 
-Current failure: `Invalid method 'null' found in vtable for
-Rewired.Controller/Axis/…/LUREtyDBubYiJUMyTsYzDiMztmsw`.
-
-**Mono AOT** — three assemblies that cannot be AOT-compiled at all (2018.4 profiling/analytics
-modules, `Rewired_Windows`) are now dropped or stubbed, but `mono-xcompiler.exe` then **crashes
-under Wine** on `Assembly-CSharp.dll` and `Assembly-CSharp-firstpass.dll`:
-
-```text
-Unhandled page fault on read access to 00000014 at address 100165C6 (wow64 32-bit code)
-```
-
-Reproduced outside Unity in the captured staging folder against the **pristine** game DLLs, so
-neither AssetRipper nor the `MS.Vita.*` renaming is responsible. The same compiler emits 57 MB
-of assembly for `Rewired_Core` and succeeds on `mscorlib`, `System`, `System.Xml`,
-`System.Core` and every `UnityEngine.*` module — it is specific to these two assemblies.
+Input mapping is deliberately provisional: `Confirm` accepts face buttons 0–7 and the shim logs
+every joystick button press plus every `Joy1Axis1..8` crossing 0.5, so the first device run pins
+the real indices and the stick/D-pad axis pair.
 
 ### Shader errors are expected — and now have a decided fix
 
@@ -114,14 +114,21 @@ data pins the whole contract (one `_MainTex`, one pass, Transparent queue, `Cull
 
 ## Not yet done
 
-- **First game player** — IL2CPP gets further every pass; see the table above.
+- **On-device run** — install `builds/ms-2018.2.19f1-vita.vpk`, reach the title screen, confirm
+  D-pad/left stick + Cross, pull `ux0:data/MonsterSanctuary/log.txt`. This is the only POC item
+  left, and it also yields the real input mapping.
+- **Input mapping** — `Confirm`/`Cancel`/`Menu` indices and the stick vs D-pad axis pair are
+  provisional until the first device log arrives (`InputBackend.cs`).
+- UGUI `EventSystem` GUID repair for `MainScene`.
+- Steamworks / `Team17.Online` stubs, `link.xml`, save-path redirection to `ux0:data`.
+- Memory budget: the player's `Media/` is 120 MB and the texture set is ~206 MB uncompressed;
+  measure on device before adding any scene.
 - **Shaders — DONE.** `shader_rules` installs the three hand-authored shaders, deletes the three
   legacy particle stubs and re-points 57 materials; a real build emits zero `Shader error` lines.
   The "5 materials with no shader" never existed — they reference built-in `Sprites/Default`
   and `Particles/Standard Unlit`.
-- UGUI `EventSystem` GUID repair for `MainScene`.
-- Steamworks / `Team17.Online` stubs and the `Compat.Pad` input shim.
-- VPK of the game on hardware; `ux0:data/…/log.txt`.
+- **Backend — DONE (2026-11-13).** IL2CPP builds a full PSP2 player with the Rewired shim; see
+  "Backend status" above.
 
 ## Build tooling
 
@@ -129,7 +136,10 @@ data pins the whole contract (one `_MainTex`, one pass, Transparent queue, `Cull
 |---|---|
 | `tools/run-build.sh` | The build itself; must run on the host |
 | `tools/build-host.sh` | Starts `run-build.sh` detached so it survives the agent shell |
-| `tools/unity/BuildPSP2.cs` | Editor entry point (C# 4: no `=>`, no `BuildReport`, no `PlayerSettings.PSP2`) |
+| `tools/unity/BuildPSP2.cs` | Editor entry point (C# 4); locates either player output shape and flattens it |
 | `tools/unity/SpikeInspect.cs` | Opens `MainMenu`, reports missing scripts / shaders / `Shader.Find` |
 | `tools/unity/SpikeProbe.cs` | Dumps the MonoScript file IDs Unity assigns to a plugin |
-| `tools/rewriter/` | Cecil `info` / `rename` / `stub` |
+| `tools/compat/RewiredShim/` | The replacement `Rewired_Core.dll` (34 types / 87 members) |
+| `tools/compat/VitaBoot/` | `RuntimeInitializeOnLoadMethod` log sink → `ux0:data/MonsterSanctuary/log.txt` |
+| `tools/ms/shim.py` | Compiles both compat assemblies with Roslyn against the PSP2 profile |
+| `tools/rewriter/` | Cecil `info` / `rename` / `stub` / `drop-types` / `field-type` / `refs-to` / `resolve --members` |
