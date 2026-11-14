@@ -107,6 +107,21 @@ The same device log measured the pad: joystick 0 (`'PS Vita'`), left stick on `J
 now maps that, negates `Vertical`, and logs each interpreted `Vertical`/`Horizontal` crossing.
 Rebuilt with that mapping: VPK 100,542,099 B.
 
+### 8. Device run 2026-11-14 (late): the pixel-camera rig never reaches the display
+
+The probe resolved the black screen: `FinalCam` (the only camera targeting the display) is
+parked at its serialized scene position `(99999, -99999, -10)`, as is `SecondCam`; only `Camera`
+is moved to a live position `(400, 250, 0)` and it renders the menu into the `MinResolution`
+render texture. The display camera sees 1 of 659 renderers (it draws the `FinalCamRect` quad and
+clears), and that quad samples `MaxResolution`, which the parked `SecondCam` never fills — black.
+Clearing the display camera red lit only 6000 of 522,240 pixels, i.e. the composite quads cover
+everything except a letterbox sliver.
+
+Probe v3 disables the composite quads, retires the parked display camera, points `Camera` at the
+screen (green clear first, to prove which camera draws) and adds a camera framed on the UI bounds
+as a fallback; each step logs a frame map and the workaround is left applied.
+`MS.Vita.Boot.dll` 19,968 B, VPK 100,603,953 B, `package` 10/10.
+
 ### 7. Device run 2026-11-14 (night): boot completes, screen black
 
 Run 4 shows the full chain on hardware: `Graphics Device: Gxm`, `Game Version: 2.2.2.1`,

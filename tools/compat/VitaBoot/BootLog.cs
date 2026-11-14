@@ -255,53 +255,132 @@ namespace MS.Vita
 
             Renderer[] renderers = UnityEngine.Object.FindObjectsOfType<Renderer>();
             Camera screenCamera = DumpCameras(renderers);
-            Frame("baseline", 16, 8, null);
+            Frame("baseline", 16, 8);
 
-            // Test 1 — can the camera that owns the display paint anything we can see? If the
-            // frame stays black after a red clear, something opaque is drawn over the whole
-            // screen (or presenting is broken); if it turns red, the display path is fine and
-            // the game's content is either invisible or off-screen.
-            if (screenCamera != null)
-            {
-                CameraClearFlags oldFlags = screenCamera.clearFlags;
-                Color oldColor = screenCamera.backgroundColor;
-                screenCamera.clearFlags = CameraClearFlags.SolidColor;
-                screenCamera.backgroundColor = Color.red;
-                for (int i = 0; i < 20; i++) yield return null;
-                yield return new WaitForEndOfFrame();
-                Frame("red clear", 16, 8, null);
-                screenCamera.clearFlags = oldFlags;
-                screenCamera.backgroundColor = oldColor;
-                for (int i = 0; i < 20; i++) yield return null;
-            }
-
-            // Test 2 — the pixel-camera rig composites its render textures onto a screen-covering
-            // quad. If that quad is opaque and its texture is black, it hides everything else.
-            // Disable it and look again; leave it disabled so the user can see the result.
-            int composites = 0;
+            // The frame is pure black even though the menu renderers exist. Device evidence says
+            // the render-texture rig is to blame: the only camera targeting the display
+            // ('FinalCam') is parked at (99999,-99999) in the scene and draws a single quad that
+            // samples 'MaxResolution', which the parked 'SecondCam' never fills. Meanwhile the
+            // live camera ('Camera') renders the menu into 'MinResolution'.
+            //
+            // Workaround under test: point the live camera straight at the display, drop the
+            // composite quads that would otherwise cover it, and retire the parked display camera
+            // (it clears black over everything). Green clear proves it is *this* camera drawing.
+            Camera live = FindCameraByName("Camera");
+            Camera display = screenCamera;
+            int quads = 0;
             for (int i = 0; i < renderers.Length; i++)
             {
                 Renderer renderer = renderers[i];
                 Material material = renderer.sharedMaterial;
                 if (material == null || !(material.mainTexture is RenderTexture)) continue;
-                if (composites < 8)
-                {
-                    BootLog.Log("composite '" + renderer.name + "' z=" + renderer.transform.position.z.ToString("0.0") +
-                                " tex='" + material.mainTexture.name + "' " +
-                                ((Texture)material.mainTexture).width + "x" + ((Texture)material.mainTexture).height +
-                                " enabled=" + renderer.enabled);
-                }
                 renderer.enabled = false;
-                composites++;
+                quads++;
             }
-            BootLog.Log("composites found=" + composites + " (disabled for the experiment)");
+            BootLog.Log("composite quads disabled=" + quads);
+
+            if (display != null && display != live)
+            {
+                display.enabled = false;
+                BootLog.Log("display camera '" + display.name + "' disabled (it was parked and only cleared black)");
+            }
+
+            if (live != null)
+            {
+                CameraClearFlags flags = live.clearFlags;
+                Color background = live.backgroundColor;
+                RenderTexture target = live.targetTexture;
+                live.targetTexture = null;
+                live.clearFlags = CameraClearFlags.SolidColor;
+                live.backgroundColor = Color.green;
+                for (int i = 0; i < 20; i++) yield return null;
+                yield return new WaitForEndOfFrame();
+                Frame("live camera green", 32, 16);
+                live.backgroundColor = background == Color.green ? Color.black : background;
+                live.clearFlags = flags;
+                for (int i = 0; i < 20; i++) yield return null;
+                BootLog.Log("live camera '" + live.name + "' now renders to the screen " +
+                            "(was " + (target == null ? "screen" : target.name) + "); left applied");
+            }
+            else
+            {
+                BootLog.Log("no camera named 'Camera' found; workaround not applied");
+            }
+
+            // Fallback that answers the remaining question either way: frame every UI renderer
+            // with a camera of our own. If the menu appears, the sprites draw fine and the game's
+            // camera rig was the problem (and this camera is a usable workaround). If the frame
+            // stays empty, the sprites themselves are not rendering.
+            TryOwnCamera(renderers);
             for (int i = 0; i < 30; i++) yield return null;
             yield return new WaitForEndOfFrame();
-            Frame("composites off", 16, 8, null);
+            Frame("own camera", 32, 16);
 
             for (int i = 0; i < 120; i++) yield return null;
             yield return new WaitForEndOfFrame();
-            Frame("after 2s", 16, 8, null);
+            Frame("after 2s", 32, 16);
+        }
+
+        private static void TryOwnCamera(Renderer[] renderers)
+        {
+            try
+            {
+                bool any = false;
+                Bounds bounds = new Bounds(Vector3.zero, Vector3.zero);
+                int counted = 0;
+                for (int i = 0; i < renderers.Length; i++)
+                {
+                    Renderer renderer = renderers[i];
+                    if (!renderer.enabled) continue;
+                    Material material = renderer.sharedMaterial;
+                    if (material == null) continue;
+                    if (material.mainTexture is RenderTexture) continue;
+                    Bounds b = renderer.bounds;
+                    if (!any) { bounds = b; any = true; }
+                    else bounds.Encapsulate(b);
+                    counted++;
+                }
+                BootLog.Log("ui bounds: renderers=" + counted +
+                            " center=" + bounds.center.x.ToString("0.0") + "," + bounds.center.y.ToString("0.0") +
+                            "," + bounds.center.z.ToString("0.0") +
+                            " size=" + bounds.size.x.ToString("0.0") + "," + bounds.size.y.ToString("0.0") +
+                            "," + bounds.size.z.ToString("0.0"));
+                if (!any) return;
+
+                GameObject host = new GameObject("MS.Vita.Camera");
+                UnityEngine.Object.DontDestroyOnLoad(host);
+                Camera camera = host.AddComponent<Camera>();
+                camera.orthographic = true;
+                camera.clearFlags = CameraClearFlags.SolidColor;
+                camera.backgroundColor = Color.black;
+                camera.cullingMask = -1;
+                camera.depth = 100f;
+                camera.nearClipPlane = 0.1f;
+                camera.farClipPlane = 5000f;
+                float aspect = (float)Screen.width / Mathf.Max(1, Screen.height);
+                float halfHeight = Mathf.Max(bounds.extents.y, bounds.extents.x / Mathf.Max(0.001f, aspect));
+                camera.orthographicSize = Mathf.Max(1f, halfHeight) * 1.05f;
+                camera.transform.position = new Vector3(bounds.center.x, bounds.center.y, bounds.min.z - 50f);
+                camera.transform.rotation = Quaternion.identity;
+                BootLog.Log("own camera: pos=" + camera.transform.position.x.ToString("0.0") + "," +
+                            camera.transform.position.y.ToString("0.0") + "," +
+                            camera.transform.position.z.ToString("0.0") +
+                            " size=" + camera.orthographicSize.ToString("0.0"));
+            }
+            catch (Exception e)
+            {
+                BootLog.Log("own camera failed: " + e.GetType().Name + ": " + e.Message);
+            }
+        }
+
+        private static Camera FindCameraByName(string name)
+        {
+            Camera[] cameras = Camera.allCameras;
+            for (int i = 0; i < cameras.Length; i++)
+            {
+                if (cameras[i].name == name) return cameras[i];
+            }
+            return null;
         }
 
         private static Camera DumpCameras(Renderer[] renderers)
@@ -340,26 +419,26 @@ namespace MS.Vita
                     {
                         screenCamera = camera;
                     }
+
+                    // isVisible is per frame and across *all* cameras, so it cannot say whether a
+                    // given camera sees the menu. Test each camera's frustum directly.
+                    if (camera.enabled)
+                    {
+                        Plane[] planes = GeometryUtility.CalculateFrustumPlanes(camera);
+                        int inView = 0;
+                        for (int j = 0; j < renderers.Length; j++)
+                        {
+                            if (!renderers[j].enabled) continue;
+                            if (GeometryUtility.TestPlanesAABB(planes, renderers[j].bounds)) inView++;
+                        }
+                        BootLog.Log("      sees " + inView + "/" + renderers.Length + " renderers");
+                    }
                 }
 
                 int visible = 0;
                 for (int i = 0; i < renderers.Length; i++) if (renderers[i].isVisible) visible++;
                 BootLog.Log("renderers=" + renderers.Length + " visible=" + visible +
                             " screenCamera='" + (screenCamera == null ? "<none>" : screenCamera.name) + "'");
-
-                if (screenCamera != null)
-                {
-                    // isVisible is per frame and across *all* cameras, so it cannot say whether the
-                    // scene camera that owns the display sees the UI. Test that directly.
-                    Plane[] planes = GeometryUtility.CalculateFrustumPlanes(screenCamera);
-                    int inView = 0;
-                    for (int i = 0; i < renderers.Length; i++)
-                    {
-                        if (!renderers[i].enabled) continue;
-                        if (GeometryUtility.TestPlanesAABB(planes, renderers[i].bounds)) inView++;
-                    }
-                    BootLog.Log("screenCamera sees " + inView + "/" + renderers.Length + " renderers");
-                }
 
                 int shown = 0;
                 for (int i = 0; i < renderers.Length && shown < 8; i++)
@@ -387,24 +466,14 @@ namespace MS.Vita
             return screenCamera;
         }
 
-        private static void Frame(string label, int cols, int rows, RenderTexture source)
+        private static void Frame(string label, int cols, int rows)
         {
             try
             {
-                int width = source != null ? source.width : Screen.width;
-                int height = source != null ? source.height : Screen.height;
+                int width = Screen.width;
+                int height = Screen.height;
                 Texture2D texture = new Texture2D(width, height, TextureFormat.RGB24, false);
-                if (source != null)
-                {
-                    RenderTexture previous = RenderTexture.active;
-                    RenderTexture.active = source;
-                    texture.ReadPixels(new Rect(0, 0, width, height), 0, 0, false);
-                    RenderTexture.active = previous;
-                }
-                else
-                {
-                    texture.ReadPixels(new Rect(0, 0, width, height), 0, 0, false);
-                }
+                texture.ReadPixels(new Rect(0, 0, width, height), 0, 0, false);
                 texture.Apply();
                 Color32[] pixels = texture.GetPixels32();
                 UnityEngine.Object.Destroy(texture);
