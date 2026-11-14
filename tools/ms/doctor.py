@@ -1,7 +1,7 @@
 """Environment doctor.
 
 Every check here corresponds to something a previous session had to discover the hard
-way (see docs/handoff.md §4/§8). A failing check should say what to run, not just what
+way (see docs/build-process.md §2). A failing check should say what to run, not just what
 is wrong.
 """
 
@@ -63,7 +63,7 @@ def check_wine_prefix() -> list[C.Check]:
     checks: list[C.Check] = []
     prefix = C.wine_prefix()
     if not prefix.is_dir():
-        return [C.Check("wine prefix", False, f"missing: {prefix} (do not rebuild — see docs/handoff.md §4)")]
+        return [C.Check("wine prefix", False, f"missing: {prefix} (do not rebuild — see docs/build-process.md §2)")]
     checks.append(C.Check("wine prefix", True, str(prefix)))
 
     try:

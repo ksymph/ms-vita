@@ -27,7 +27,7 @@ def _log(msg: str) -> None:
 def ensure_prefix() -> bool:
     prefix = C.wine_prefix()
     if not prefix.is_dir():
-        _log(f"REFUSING to create {prefix}: build it once by hand (docs/handoff.md §4)")
+        _log(f"REFUSING to create {prefix}: build it once by hand (docs/build-process.md §2)")
         return False
     _log(f"wine prefix present: {prefix}")
     return True

@@ -213,7 +213,7 @@ def wine(prefix: Path | None = None):
     if exe:
         return Path(exe)
     raise RuntimeError(
-        "wine was not found on this host. The pipeline expects Wine-first (see docs/status.md)."
+        "wine was not found on this host. The pipeline expects Wine-first (see docs/build-process.md §2)."
     )
 
 

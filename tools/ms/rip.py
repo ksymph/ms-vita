@@ -1,7 +1,7 @@
 """AssetRipper 2.0 (Free) driver + rip verification.
 
 AssetRipper's Free build has no CLI export: it is an HTTP UI. The endpoints used here
-were confirmed against 2.0.0's own ``/openapi.json`` (see docs/analysis.md):
+were confirmed against 2.0.0's own ``/openapi.json`` (see docs/build-process.md §4):
 
     POST /Settings/Update      form fields: TargetVersion, ShaderExportMode, ...
     POST /LoadFolder           form field: path

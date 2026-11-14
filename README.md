@@ -7,10 +7,19 @@ title screen and accepts D-pad/left-stick + Cross input.
 Scope is deliberately tiny: all 524 scenes, save integrity, audio fidelity, framerate tuning,
 LiveArea polish and online play are out of scope.
 
-## Status
+## Documentation
 
-See [`docs/status.md`](docs/status.md) for what has actually been proven, with logs, and
-[`docs/analysis.md`](docs/analysis.md) for the measured facts about the game and the rip.
+The docs live at the workspace root, outside this repository (they describe the workspace, not just
+this package):
+
+- [`../docs/build-process.md`](../docs/build-process.md) — how this port is built, stage by stage,
+  with current restrictions and the improvement roadmap
+- [`../docs/notes.md`](../docs/notes.md) — current state, next steps, decisions, device-run timeline
+- [`../docs/blueprint.md`](../docs/blueprint.md) — generalizable Unity → PS Vita playbook
+- [`../docs/vita-input-mapping.md`](../docs/vita-input-mapping.md) — measured Vita input table
+
+Status in one line: the VPK boots on hardware, reaches the title screen, and stick/D-pad + Cross
+work (`../log/frame-title.png`).
 
 ## Layout
 
@@ -22,8 +31,15 @@ tools/ms/
   platform_setup.py      # idempotent Wine workarounds (wldap32, psp2ctrl)
   pe_stubs.py            # generated PE stubs for those workarounds
   rip.py                 # AssetRipper 2.0 HTTP driver + rip verification
+  code.py                # Cecil rewrites, shim install, reference gates
   pipeline.py            # stage dispatch
+  yaml_rules.py          # quote ' #' scalars Unity would truncate
+  texture_rules.py       # force Vita-samplable texture formats
+  shader_rules.py        # install hand-authored shaders, remap built-ins
+  shim.py                # build the Rewired shim and the boot log sink
   package.py             # .self -> eboot.bin (trial flag) -> VPK
+tools/rewriter/          # Mono.Cecil tool: rename/stub/drop/guard/method-return/resolve
+tools/compat/            # RewiredShim (Rewired_Core replacement), VitaBoot (log sink)
 tools/unity/BuildPSP2.cs # editor-side PSP2 build entry point (C# 4)
 ```
 
@@ -36,8 +52,7 @@ The stages are split by what each one actually needs:
 
 | Stage | Runs on |
 |---|---|
-| `rip`, `project`, `package` | Linux native |
-| `code` (Mono.Cecil rewrite) | Linux native (planned) |
+| `rip`, `code`, `project`, `package` | Linux native |
 | `link`, `build` | Linux host via **Wine** (`~/.wine-unity2018`) |
 
 Inside the OpenCode Flatpak sandbox, host commands are relayed automatically with
@@ -66,8 +81,9 @@ reads while packing scenes, which reached 1.3 GB and 5.2 GB and dominated wall t
 comes from `artifacts/unity-build-status.txt`; set `MS_LOG_FILE=...` only when diagnosing.
 
 Environment overrides: `MS_GAME`, `MS_WORKSPACE`, `MS_WINE_PREFIX`, `MS_TARGET`, `MS_WORK`,
-`MS_BUILDS`, `MS_ARTIFACTS`, `MS_SCENE_LIMIT` (default 1 scene), `MS_SCRIPTING_BACKEND`
-(`Mono2x` or `IL2CPP`), `MS_LOG_FILE`.
+`MS_BUILDS`, `MS_ARTIFACTS`, `MS_SCENE_LIMIT` (default 2 scenes: `MainMenu` + `MainScene`),
+`MS_SCRIPTING_BACKEND` (`IL2CPP` is the supported one), `MS_TEXTURE_MAX` (default 512),
+`MS_LOG_FILE`, `MS_DEV_BUILD`, `MS_GUARD_INIT`, `MS_GUARD_COMPONENTS`.
 
 ## Licences
 
