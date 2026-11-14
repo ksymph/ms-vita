@@ -88,6 +88,19 @@ Known and non-blocking: the 206 Vorbis clips do not decode on Vita (38 `Cannot c
 FMOD::Sound` errors when `MainScene` loads). Audio is out of POC scope; the title music will be
 silent until the clips are re-imported as AT9 or muted.
 
+### 6. Device run 2026-11-14 (later): `XmlSerializer` is not IL2CPP-compatible
+
+With the loca fix in, `GameController.Awake` got further and threw
+`NotSupportedException: … AssemblyBuilder::basic_init — System.Reflection.Emit is not supported`
+from `SaveGameManager.LoadOptions`, which constructs
+`new XmlSerializer(typeof(OptionsSaveGameData))` **outside** its try/catch. Unity then skipped
+`Start()` again.
+
+`code` now rewrites those four settings methods with `msrewriter method-return`
+(`LoadOptions`/`LoadVideoOptions` → `false`, `SaveOptions`/`SaveVideoOptions` → nothing), so
+`OptionsManager` applies defaults and continues. Rebuilt: `TempBuild.self` 40,367,426 B,
+VPK 100,542,008 B (`XmlSerializer` is linked out), `package` 10/10.
+
 ---
 
 ## Build findings (Phase 2)

@@ -90,6 +90,24 @@ def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
             "field-type", "--field", "GameController::InputManager",
             "--type", "UnityEngine.MonoBehaviour",
         ]),
+        # `new XmlSerializer(typeof(...))` builds its serializer with System.Reflection.Emit,
+        # which IL2CPP does not implement ("Unsupported internal call for IL2CPP:
+        # AssemblyBuilder::basic_init"). The game constructs it *outside* its own try/catch, so
+        # OptionsManager.InitOptions -> SaveGameManager.LoadOptions threw straight out of
+        # GameController.Awake and the boot never reloaded MainMenu (device log 2026-11-14).
+        # Settings are not POC scope: report "nothing saved" and let the defaults apply.
+        ("options-load-off", [
+            "method-return", "--method", "SaveGameManager::LoadOptions", "--value", "false",
+        ]),
+        ("video-options-load-off", [
+            "method-return", "--method", "SaveGameManager::LoadVideoOptions", "--value", "false",
+        ]),
+        ("options-save-off", [
+            "method-return", "--method", "SaveGameManager::SaveOptions",
+        ]),
+        ("video-options-save-off", [
+            "method-return", "--method", "SaveGameManager::SaveVideoOptions",
+        ]),
         ("rewired-drop", None),  # built below (variable argument list)
     ]
 

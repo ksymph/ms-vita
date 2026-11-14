@@ -82,6 +82,8 @@ internal static class Program
                     return MethodCalls(args.Skip(1).ToArray());
                 case "guard":
                     return Guard(args.Skip(1).ToArray());
+                case "method-return":
+                    return MethodReturn(args.Skip(1).ToArray());
                 default:
                     Console.Error.WriteLine($"unknown command {args[0]}");
                     return 1;
@@ -1933,5 +1935,85 @@ internal static class Program
             HandlerStart = handlerStart,
             HandlerEnd = end,
         });
+    }
+
+    /// <summary>
+    /// Replace a parameterless method body with a constant return (``false``/``true``/``0``/
+    /// ``null``/nothing for ``void``).
+    ///
+    /// Used for code paths that cannot work under IL2CPP at all: ``new XmlSerializer(type)``
+    /// generates its serializer through ``System.Reflection.Emit``, which IL2CPP does not
+    /// implement, and the game constructs it *outside* its try/catch — so one settings load
+    /// aborts ``GameController.Awake`` and the boot never reloads the main menu.
+    /// </summary>
+    private static int MethodReturn(string[] args)
+    {
+        if (args.Length < 3)
+        {
+            Console.Error.WriteLine("usage: msrewriter method-return <in.dll> <out.dll> --method Type::Name [--value false|true|0|1|null]");
+            return 1;
+        }
+
+        string inPath = args[0], outPath = args[1], spec = null, value = null;
+        for (int i = 2; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--method": spec = args[++i]; break;
+                case "--value": value = args[++i]; break;
+                default:
+                    Console.Error.WriteLine($"method-return: unknown option {args[i]}");
+                    return 1;
+            }
+        }
+        if (spec == null)
+        {
+            Console.Error.WriteLine("method-return: need --method Type::Name");
+            return 1;
+        }
+
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+        int split = spec.LastIndexOf("::", StringComparison.Ordinal);
+        var type = split < 0 ? null : module.GetType(spec[..split]);
+        var method = type?.Methods.FirstOrDefault(m => m.Name == spec[(split + 2)..] && m.Parameters.Count == 0);
+        if (method == null || !method.HasBody)
+        {
+            Console.Error.WriteLine($"method-return: parameterless method not found: {spec}");
+            return 1;
+        }
+
+        var body = new MethodBody(method);
+        method.Body = body;
+        body.InitLocals = false;
+        var il = body.Instructions;
+        var returnType = method.ReturnType.MetadataType;
+
+        if (returnType == MetadataType.Void)
+        {
+            // nothing to push
+        }
+        else if (returnType == MetadataType.Boolean)
+        {
+            bool truthy = value == "true" || value == "1";
+            il.Add(Instruction.Create(truthy ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0));
+        }
+        else if (returnType == MetadataType.Int32 || returnType == MetadataType.Int16 ||
+                 returnType == MetadataType.Int64 || returnType == MetadataType.Byte)
+        {
+            int number = 0;
+            if (value != null) int.TryParse(value, out number);
+            il.Add(Instruction.Create(OpCodes.Ldc_I4, number));
+            if (returnType == MetadataType.Int64) il.Add(Instruction.Create(OpCodes.Conv_I8));
+        }
+        else
+        {
+            il.Add(Instruction.Create(OpCodes.Ldnull));
+        }
+        il.Add(Instruction.Create(OpCodes.Ret));
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        Console.WriteLine($"method-return {spec} -> {(returnType == MetadataType.Void ? "void" : value ?? "null")}");
+        return 0;
     }
 }
