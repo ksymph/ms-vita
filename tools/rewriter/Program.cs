@@ -78,6 +78,8 @@ internal static class Program
                     return RefsTo(args.Skip(1).ToArray());
                 case "field-type":
                     return FieldType(args.Skip(1).ToArray());
+                case "method-calls":
+                    return MethodCalls(args.Skip(1).ToArray());
                 default:
                     Console.Error.WriteLine($"unknown command {args[0]}");
                     return 1;
@@ -1510,6 +1512,118 @@ internal static class Program
 
         Console.WriteLine($"field-type {owner}::{name}: {field.FieldType.FullName} -> {typeName}");
         field.FieldType = replacement;
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        return 0;
+    }
+
+    /// <summary>
+    /// Replace a method body with a short sequence of calls on `this`, then return.
+    ///
+    /// Used to take Steam out of the boot path: `PCSteamPlatform.Awake` runs
+    /// `SteamAPI.RestartAppIfNecessary`, catches `DllNotFoundException` and calls
+    /// `Application.Quit()`, so on Vita the game exits before the title screen when
+    /// `steam_api64` is absent. Rewriting the body to `base.Awake(); InitialisePlatform();`
+    /// leaves the platform in exactly the "Steam not initialised" state its own guards expect
+    /// (`Update`, `OnEnable`, `OnDestroy` all test `initialized` and then do nothing).
+    ///
+    /// `--call base::X` walks the base chain; `--call self::X` looks on the declaring type.
+    /// Only parameterless methods are supported, which is enough for lifecycle hooks.
+    /// </summary>
+    private static int MethodCalls(string[] args)
+    {
+        if (args.Length < 2)
+        {
+            Console.Error.WriteLine("usage: msrewriter method-calls <in.dll> <out.dll> --method Type::Name --call base::X --call self::Y");
+            return 1;
+        }
+
+        string inPath = args[0], outPath = args[1], methodSpec = null;
+        var calls = new List<string>();
+        for (int i = 2; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--method": methodSpec = args[++i]; break;
+                case "--call": calls.Add(args[++i]); break;
+            }
+        }
+
+        if (methodSpec == null || calls.Count == 0)
+        {
+            Console.Error.WriteLine("method-calls: need --method and at least one --call");
+            return 1;
+        }
+
+        int split = methodSpec.LastIndexOf("::", StringComparison.Ordinal);
+        if (split < 0)
+        {
+            Console.Error.WriteLine($"method-calls: --method must be Type::Name, got '{methodSpec}'");
+            return 1;
+        }
+
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+        var type = module.GetType(methodSpec[..split]);
+        var method = type?.Methods.FirstOrDefault(m => m.Name == methodSpec[(split + 2)..] && m.Parameters.Count == 0);
+        if (method == null)
+        {
+            Console.Error.WriteLine($"method-calls: method not found: {methodSpec}");
+            return 1;
+        }
+
+        var body = new MethodBody(method);
+        method.Body = body;
+        body.InitLocals = false;
+
+        foreach (string spec in calls)
+        {
+            var parts = spec.Split(new[] { "::" }, StringSplitOptions.None);
+            if (parts.Length != 2)
+            {
+                Console.Error.WriteLine($"method-calls: --call must be base::X or self::X, got '{spec}'");
+                return 1;
+            }
+
+            string scope = parts[0], name = parts[1];
+            MethodDefinition target = null;
+            if (scope == "self")
+            {
+                target = type.Methods.FirstOrDefault(m => m.Name == name && m.Parameters.Count == 0);
+            }
+            else if (scope == "base")
+            {
+                for (var cursor = type.BaseType; cursor != null && target == null;)
+                {
+                    var resolved = cursor.Resolve();
+                    if (resolved == null) break;
+                    target = resolved.Methods.FirstOrDefault(m => m.Name == name && m.Parameters.Count == 0);
+                    cursor = resolved.BaseType;
+                }
+            }
+            else
+            {
+                Console.Error.WriteLine($"method-calls: unknown scope '{scope}' (use base or self)");
+                return 1;
+            }
+
+            if (target == null)
+            {
+                Console.Error.WriteLine($"method-calls: could not resolve {spec} on {type.FullName}");
+                return 1;
+            }
+
+            body.Instructions.Add(Instruction.Create(OpCodes.Ldarg_0));
+            body.Instructions.Add(Instruction.Create(OpCodes.Call, module.ImportReference(target)));
+            if (target.ReturnType.MetadataType != MetadataType.Void)
+            {
+                body.Instructions.Add(Instruction.Create(OpCodes.Pop));
+            }
+        }
+
+        body.Instructions.Add(Instruction.Create(OpCodes.Ret));
+
+        Console.WriteLine($"method-calls {methodSpec}: body -> " + string.Join(", ", calls));
 
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
         module.Write(outPath);

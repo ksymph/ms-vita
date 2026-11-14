@@ -55,46 +55,58 @@ def build_rewriter() -> bool:
     return ok
 
 
-def _drop_vendored_rewired(game_assembly: Path, out: Path) -> bool:
-    """Remove the vendored Rewired integration from the renamed game assembly.
+def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
+    """Apply the three game-assembly edits the Vita POC needs, then verify each step.
 
-    Two edits, both required before the types can be dropped:
-
-    * ``GameController::InputManager`` is a public field typed ``Rewired.InputManager``; retype
-      it to ``UnityEngine.MonoBehaviour`` so the type is not still referenced.
-    * the integration types themselves (see ``C.VENDORED_REWIRED_TYPES``) are removed. Nothing
-      outside that folder references them (checked with ``msrewriter refs-to``), and the POC
-      builds only ``MainMenu.unity``, which has no Rewired components.
+    * ``PCSteamPlatform::Awake`` runs ``SteamAPI.RestartAppIfNecessary``, catches
+      ``DllNotFoundException`` and calls ``Application.Quit()``. On Vita there is no
+      ``steam_api64``, so the game would exit before the title screen. The body becomes
+      ``base.Awake(); InitialisePlatform();`` — the platform then sits in the state its own
+      guards expect (``initialized == false``, so ``Update``/``OnEnable``/``OnDestroy`` do
+      nothing, and every ``PCSteamPlatformAchievements`` method returns early).
+    * ``GameController::InputManager`` is publicly typed ``Rewired.InputManager``; retype it to
+      ``UnityEngine.MonoBehaviour``.
+    * the vendored Rewired integration types are removed (see ``C.VENDORED_REWIRED_TYPES``).
+      Nothing outside that folder references them (checked with ``msrewriter refs-to``), and the
+      POC builds only ``MainMenu.unity``, which has no Rewired components.
     """
     if not game_assembly.is_file():
         print(f"[code] missing {game_assembly}")
         return False
 
-    staged = out / "MS.Vita.Game.rewired-drop.dll"
-    cp = C.run_host([
-        "dotnet", str(_rewriter_dll()), "field-type", str(game_assembly), str(staged),
-        "--field", "GameController::InputManager", "--type", "UnityEngine.MonoBehaviour",
-    ], check=False, timeout=300)
-    print((cp.stdout or "").strip())
-    if cp.returncode != 0 or not staged.is_file():
-        print((cp.stderr or "").strip())
-        return False
+    steps = [
+        ("steam-off", [
+            "method-calls", "--method", "PCSteamPlatform::Awake",
+            "--call", "base::Awake", "--call", "self::InitialisePlatform",
+        ]),
+        ("input-manager-field", [
+            "field-type", "--field", "GameController::InputManager",
+            "--type", "UnityEngine.MonoBehaviour",
+        ]),
+        ("rewired-drop", None),  # built below (variable argument list)
+    ]
 
-    final = out / "MS.Vita.Game.types-dropped.dll"
-    args = ["dotnet", str(_rewriter_dll()), "drop-types", str(staged), str(final)]
-    for prefix in C.VENDORED_REWIRED_PREFIXES:
-        args += ["--prefix", prefix]
-    for name in C.VENDORED_REWIRED_TYPES:
-        args += ["--name", name]
-    cp = C.run_host(args, check=False, timeout=300)
-    lines = (cp.stdout or "").strip().splitlines()
-    print(f"[code] {lines[0] if lines else '(no output)'}")
-    if cp.returncode != 0 or not final.is_file():
-        print((cp.stderr or "").strip())
-        return False
+    current = game_assembly
+    for name, args in steps:
+        staged = out / f"MS.Vita.Game.{name}.dll"
+        if args is None:
+            args = ["drop-types"]
+            for prefix in C.VENDORED_REWIRED_PREFIXES:
+                args += ["--prefix", prefix]
+            for dropped in C.VENDORED_REWIRED_TYPES:
+                args += ["--name", dropped]
+        cp = C.run_host(["dotnet", str(_rewriter_dll()), args[0], str(current), str(staged)]
+                        + args[1:], check=False, timeout=300)
+        line = (cp.stdout or "").strip().splitlines()
+        print(f"[code] {line[0] if line else '(no output)'}")
+        if cp.returncode != 0 or not staged.is_file():
+            print((cp.stderr or "").strip())
+            return False
+        if current != game_assembly:
+            current.unlink(missing_ok=True)
+        current = staged
 
-    staged.unlink(missing_ok=True)
-    final.replace(game_assembly)
+    current.replace(game_assembly)
     return True
 
 
@@ -197,7 +209,7 @@ def run(*, force: bool = False) -> bool:
     # templates, user-data stores, UnityUI module) exists to drive the real Rewired. Keeping it
     # would force the shim to reproduce every virtual and interface those types override, so it
     # is dropped. The POC builds only the title scene, which uses none of them.
-    if not _drop_vendored_rewired(out / "Assembly-CSharp.dll", out):
+    if not _patch_game_assembly(out / "Assembly-CSharp.dll", out):
         return False
 
     # Record what the stage did, so later stages and the docs can point at evidence.
