@@ -14,7 +14,7 @@ from . import code as code_mod
 from . import common as C
 from . import doctor as doctor_mod
 from . import package as package_mod
-from . import platform_setup, rip as rip_mod, shader_rules, yaml_rules
+from . import platform_setup, rip as rip_mod, shader_rules, texture_rules, yaml_rules
 
 STAGES = ("rip", "code", "link", "project", "build", "package")
 
@@ -185,6 +185,13 @@ def stage_project(**_) -> bool:
         _log("project", "asset text still contains scalars Unity would truncate")
         return False
 
+    # Texture rules: Unity resolves "automatic" to BC7 for PSP2, which the Vita cannot sample,
+    # so every sprite/text atlas rendered black (the menu was invisible with only particles
+    # drawing). Force PVRTC_RGBA4 for POT and RGBA32 for NPOT.
+    if not texture_rules.apply(out):
+        _log("project", "texture format rules failed; the player would ship desktop formats")
+        return False
+
     # Shader rules: hand-authored sources replace AssetRipper's dummy bodies, and the
     # built-in particle stubs are deleted (materials are re-pointed at the engine shaders).
     if not shader_rules.apply(out):
@@ -193,7 +200,7 @@ def stage_project(**_) -> bool:
 
     if not _trim_build_scenes(out):
         return False
-    _log("project", "texture/audio rules are not applied yet (they need on-device memory numbers)")
+    _log("project", "audio format rules are not applied yet (they need on-device memory numbers)")
     return True
 
 
