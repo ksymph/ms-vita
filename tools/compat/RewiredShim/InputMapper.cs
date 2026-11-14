@@ -26,6 +26,7 @@ namespace Rewired
     public class InputMapper
     {
         private static InputMapper _default;
+        private static bool _stopPending;
 
         public static InputMapper Default
         {
@@ -46,7 +47,26 @@ namespace Rewired
         public bool Start(Context context)
         {
             ShimInput.Log("InputMapper.Start ignored (rebinding is out of POC scope)");
-            return false;
+            // The options screen shows its "press a key" popup after Start() regardless of the
+            // return value. Queue a stopped event so the popup closes on the next input tick
+            // instead of locking the menu forever.
+            _stopPending = true;
+            return true;
+        }
+
+        /// <summary>Called once per frame from ShimInput.Tick.</summary>
+        internal static void PumpEvents()
+        {
+            if (!_stopPending) return;
+            _stopPending = false;
+            InputMapper mapper = _default;
+            if (mapper != null) mapper.RaiseStopped();
+        }
+
+        private void RaiseStopped()
+        {
+            Action<StoppedEventData> handler = StoppedEvent;
+            if (handler != null) handler(new StoppedEventData());
         }
 
         public event Action<ConflictFoundEventData> ConflictFoundEvent;

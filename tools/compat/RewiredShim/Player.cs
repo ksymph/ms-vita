@@ -82,8 +82,12 @@ namespace Rewired
 
             public Controller GetLastActiveController()
             {
-                if (ShimInput.AnyJoystickInput()) return ReInput.controllers.JoystickInstance;
-                return ReInput.controllers.KeyboardInstance;
+                // The Vita has no hardware keyboard, so the pad is always the controller the
+                // player is using. Reporting the keyboard while the pad was idle made
+                // InputController::get_CurrentlyUsingKeyboard return true: NameMenu opened the
+                // direct-input text field (which waits for a physical keyboard) and ButtonView
+                // drew key names such as "Pad 4" instead of controller glyphs.
+                return ReInput.controllers.JoystickInstance;
             }
 
             public Controller GetController(ControllerType controllerType, int controllerId)
@@ -142,7 +146,11 @@ namespace Rewired
                             return map;
                         }
                     }
-                    return ControllerMap.Create(controllerType, categoryId, layoutId);
+                    // Keep the synthetic map so repeated calls from the options screen see the
+                    // same element-map ids (GetElementMap is used when a binding is selected).
+                    ControllerMap created = ControllerMap.Create(controllerType, categoryId, layoutId);
+                    _maps.Add(created);
+                    return created;
                 }
 
                 public ControllerMap GetMap(ControllerType controllerType, int controllerId, string categoryName, string layoutName)

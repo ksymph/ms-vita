@@ -19,6 +19,30 @@ namespace Rewired
             this.controllerType = controllerType;
             this.categoryId = categoryId;
             this.layoutId = layoutId;
+            PopulateDefaultElementMaps();
+        }
+
+        /// <summary>
+        /// One synthetic element map per action. The options screen reads these to draw the
+        /// current bindings and to verify that every input still has a key; without them the
+        /// empty list makes the Back button refuse to close the options menu.
+        /// </summary>
+        private void PopulateDefaultElementMaps()
+        {
+            for (int id = 1; id <= ShimInput.ActionCount; id++)
+            {
+                AddSyntheticElementMap(ShimInput.ActionName(id));
+            }
+            // The four directions are two stick actions, and the options screen lists both
+            // halves of each pair. They share ActionId() == -1, so the map matches on actionName.
+            AddSyntheticElementMap("Horizontal");
+            AddSyntheticElementMap("Vertical");
+        }
+
+        private void AddSyntheticElementMap(string actionName)
+        {
+            ActionElementMap map = ActionElementMap.ForAction(null, actionName);
+            if (map != null) _elementMaps.Add(map);
         }
 
         public ControllerType controllerType { get; protected set; }
@@ -63,10 +87,19 @@ namespace Rewired
 
         public ActionElementMap GetFirstElementMapWithAction(string actionName)
         {
+            if (string.IsNullOrEmpty(actionName))
+            {
+                // OptionsMenu.Close walks every EInputType, including None (empty action name).
+                // Returning a placeholder keeps its "no key assigned" guard from locking the
+                // menu; the placeholder is never used for a real binding.
+                return _elementMaps.Count > 0 ? _elementMaps[0] : null;
+            }
+
             int actionId = ShimInput.ActionId(actionName);
             for (int i = 0; i < _elementMaps.Count; i++)
             {
-                if (_elementMaps[i].actionId == actionId) return _elementMaps[i];
+                ActionElementMap map = _elementMaps[i];
+                if (map.actionName == actionName || (map.actionName == null && map.actionId == actionId)) return map;
             }
             return null;
         }
@@ -76,7 +109,8 @@ namespace Rewired
             int actionId = ShimInput.ActionId(actionName);
             for (int i = 0; i < _elementMaps.Count; i++)
             {
-                if (_elementMaps[i].actionId == actionId) yield return _elementMaps[i];
+                ActionElementMap map = _elementMaps[i];
+                if (map.actionName == actionName || (map.actionName == null && map.actionId == actionId)) yield return map;
             }
         }
 
@@ -129,6 +163,9 @@ namespace Rewired
 
         public int actionId { get; internal set; }
 
+        /// <summary>Original action name; needed for Horizontal/Vertical where ActionId is -1.</summary>
+        internal string actionName;
+
         public int elementIdentifierId { get; internal set; }
 
         public ControllerElementType elementType { get; internal set; }
@@ -158,6 +195,7 @@ namespace Rewired
             if (string.IsNullOrEmpty(actionName)) return null;
 
             ActionElementMap map = new ActionElementMap(ShimInput.ActionId(actionName));
+            map.actionName = actionName;
             map.elementType = ControllerElementType.Button;
             map.axisRange = AxisRange.Full;
             map.axisContribution = Pole.Positive;
@@ -261,14 +299,22 @@ namespace Rewired
 
     public struct PlayerSaveData
     {
-        private static readonly KeyboardMapSaveData[] NoKeyboardMaps = new KeyboardMapSaveData[0];
+        // OptionsMenu/OptionsSnapshot reads keyboardMapSaveData[0] unconditionally. An empty
+        // array made IL2CPP emit an unchecked ldelem.ref, read a zero from past the array, and
+        // then dereference null+8 (data abort at DFAR=0x8) when the options menu opened.
+        private static readonly KeyboardMapSaveData DefaultKeyboardMap =
+            new KeyboardMapSaveData(ControllerMap.Create(ControllerType.Keyboard, 0, 0));
+
+        private static readonly KeyboardMapSaveData[] DefaultKeyboardMaps = { DefaultKeyboardMap };
         private static readonly ControllerMapSaveData[] NoControllerMaps = new ControllerMapSaveData[0];
 
         public KeyboardMapSaveData[] keyboardMapSaveData
         {
-            get { return NoKeyboardMaps; }
+            get { return DefaultKeyboardMaps; }
         }
 
+        // Kept empty on purpose: SaveInputMaps iterates this and would write an XML file for
+        // every entry. Input persistence is out of POC scope.
         public IEnumerable<ControllerMapSaveData> AllControllerMapSaveData
         {
             get { return NoControllerMaps; }

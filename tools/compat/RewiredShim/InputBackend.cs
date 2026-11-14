@@ -4,8 +4,8 @@
 // reports on **Joy1Axis1 (X) and Joy1Axis2 (Y)**, and Cross is joystick button 0 (logged as
 // "joystick button 0 down"). One run also saw Joy1Axis4/5 move while the console was handled —
 // those readings did not repeat when the stick alone was moved, so they are not the stick.
-// The D-pad indices are still unmeasured: the diagnostics log every joystick button 0..19 and
-// every axis crossing 0.5, so one press pins them.
+// The D-pad buttons are 8..11 and also appear as a hat on Axis6/Axis7; the diagnostics still log
+// every joystick button 0..19 and every axis crossing 0.5 so a re-measure is a two-minute step.
 //
 // Unity's raw joystick Y is positive *down*, so Vertical is negated to match the game's
 // expectation that "up" is positive (InputController compares against +0.3 / -0.3). Every
@@ -20,9 +20,7 @@ namespace Rewired
 {
     internal static class ShimInput
     {
-        // Everything below is a measured guess until the first device run; the diagnostics log
-        // turns that measurement into a two-minute step.
-        private const int Joy = 1;
+        // Measured on hardware; the diagnostics log keeps the mapping re-checkable.
 
         // Measured on hardware 2026-11-14 (device press-order run). Vita pad on joystick 0,
         // "PS Vita":
@@ -68,6 +66,12 @@ namespace Rewired
             "Confirm", "Cancel", "Jump", "Interact", "Menu",
             "RightMonster", "LeftMonster", "BuffInfo", "Map", "ToggleDirectKeyboardInput"
         };
+
+        /// <summary>Number of actions in <see cref="ActionNames"/>; ids are 1..ActionCount.</summary>
+        internal static int ActionCount
+        {
+            get { return ActionNames.Length; }
+        }
 
         // Measured twice on hardware: the left stick reports on Joy1Axis1 (X) / Joy1Axis2 (Y).
         // An earlier run also showed Joy1Axis4/5 moving while the pad was handled — those are not
@@ -128,19 +132,26 @@ namespace Rewired
             return Sample(action);
         }
 
-        internal static bool AnyJoystickInput()
+        /// <summary>
+        /// Descriptive element name for the game's glyph lookup. ButtonView maps this string
+        /// through its PlayStation dictionary, so it must match the keys exactly. A null result
+        /// means the action has no glyph (the caller falls back to ButtonNeutral).
+        /// </summary>
+        internal static string TemplateElementName(int actionId)
         {
-            Tick();
-            for (int i = 0; i < 20; i++) if (SafeKey(B(i))) return true;
-            for (int i = 0; i < HorizontalAxes.Length; i++)
+            switch (ActionName(actionId))
             {
-                if (Math.Abs(Axis(HorizontalAxes[i])) > 0.5f) return true;
+                case "Confirm":
+                case "Jump": return "Action Bottom Row 1";
+                case "Cancel": return "Action Bottom Row 2";
+                case "Interact": return "Action Top Row 1";
+                case "BuffInfo": return "Action Top Row 2";
+                case "LeftMonster": return "Left Shoulder 1";
+                case "RightMonster": return "Right Shoulder 1";
+                case "Map": return "Center 1";
+                case "Menu": return "Center 2";
+                default: return null;
             }
-            for (int i = 0; i < VerticalAxes.Length; i++)
-            {
-                if (Math.Abs(Axis(VerticalAxes[i])) > 0.5f) return true;
-            }
-            return false;
         }
 
         /// <summary>Readable key name for the rebinding UI ("Cross", "Return", ...).</summary>
@@ -155,11 +166,35 @@ namespace Rewired
             if (buttons.Length > 0)
             {
                 int padButton = buttons[0] - KeyCode.Joystick1Button0;
-                if (padButton >= 0 && padButton < 20) return "Pad " + padButton;
+                if (padButton >= 0 && padButton < 20) return PadName(padButton);
             }
 
             KeyCode[] keys = KeyboardButtons[index];
             return keys.Length > 0 ? keys[0].ToString() : action;
+        }
+
+        /// <summary>
+        /// Vita button name used by the options input list. The glyph path uses the same
+        /// PlayStation identity, so the text and the icon now agree.
+        /// </summary>
+        private static string PadName(int button)
+        {
+            switch (button)
+            {
+                case 0: return "Cross";
+                case 1: return "Circle";
+                case 2: return "Square";
+                case 3: return "Triangle";
+                case 4: return "L1";
+                case 5: return "R1";
+                case 6: return "Select";
+                case 7: return "Start";
+                case 8: return "Up";
+                case 9: return "Right";
+                case 10: return "Down";
+                case 11: return "Left";
+                default: return "Pad " + button;
+            }
         }
 
         internal static int ActionId(string action)
@@ -299,6 +334,8 @@ namespace Rewired
             int frame = Time.frameCount;
             if (frame == _lastFrame) return;
             _lastFrame = frame;
+
+            InputMapper.PumpEvents();
 
             // Rotate the per-action cache: current becomes previous, next frame refills it.
             var recycled = Previous;
