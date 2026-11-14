@@ -250,14 +250,63 @@ namespace MS.Vita
         /// </summary>
         private System.Collections.IEnumerator Probe()
         {
-            for (int i = 0; i < 360; i++) yield return null;   // ~6 s at 60 fps, ignores timeScale
+            for (int i = 0; i < 300; i++) yield return null;   // ~5 s at 60 fps, ignores timeScale
             yield return new WaitForEndOfFrame();
-            DumpCameras();
-            CaptureFrame();
+
+            Renderer[] renderers = UnityEngine.Object.FindObjectsOfType<Renderer>();
+            Camera screenCamera = DumpCameras(renderers);
+            Frame("baseline", 16, 8, null);
+
+            // Test 1 — can the camera that owns the display paint anything we can see? If the
+            // frame stays black after a red clear, something opaque is drawn over the whole
+            // screen (or presenting is broken); if it turns red, the display path is fine and
+            // the game's content is either invisible or off-screen.
+            if (screenCamera != null)
+            {
+                CameraClearFlags oldFlags = screenCamera.clearFlags;
+                Color oldColor = screenCamera.backgroundColor;
+                screenCamera.clearFlags = CameraClearFlags.SolidColor;
+                screenCamera.backgroundColor = Color.red;
+                for (int i = 0; i < 20; i++) yield return null;
+                yield return new WaitForEndOfFrame();
+                Frame("red clear", 16, 8, null);
+                screenCamera.clearFlags = oldFlags;
+                screenCamera.backgroundColor = oldColor;
+                for (int i = 0; i < 20; i++) yield return null;
+            }
+
+            // Test 2 — the pixel-camera rig composites its render textures onto a screen-covering
+            // quad. If that quad is opaque and its texture is black, it hides everything else.
+            // Disable it and look again; leave it disabled so the user can see the result.
+            int composites = 0;
+            for (int i = 0; i < renderers.Length; i++)
+            {
+                Renderer renderer = renderers[i];
+                Material material = renderer.sharedMaterial;
+                if (material == null || !(material.mainTexture is RenderTexture)) continue;
+                if (composites < 8)
+                {
+                    BootLog.Log("composite '" + renderer.name + "' z=" + renderer.transform.position.z.ToString("0.0") +
+                                " tex='" + material.mainTexture.name + "' " +
+                                ((Texture)material.mainTexture).width + "x" + ((Texture)material.mainTexture).height +
+                                " enabled=" + renderer.enabled);
+                }
+                renderer.enabled = false;
+                composites++;
+            }
+            BootLog.Log("composites found=" + composites + " (disabled for the experiment)");
+            for (int i = 0; i < 30; i++) yield return null;
+            yield return new WaitForEndOfFrame();
+            Frame("composites off", 16, 8, null);
+
+            for (int i = 0; i < 120; i++) yield return null;
+            yield return new WaitForEndOfFrame();
+            Frame("after 2s", 16, 8, null);
         }
 
-        private static void DumpCameras()
+        private static Camera DumpCameras(Renderer[] renderers)
         {
+            Camera screenCamera = null;
             try
             {
                 Camera[] cameras = Camera.allCameras;
@@ -268,6 +317,8 @@ namespace MS.Vita
                 for (int i = 0; i < cameras.Length; i++)
                 {
                     Camera camera = cameras[i];
+                    Vector3 position = camera.transform.position;
+                    RenderTexture target = camera.targetTexture;
                     BootLog.Log("  cam " + i + " '" + camera.name + "'" +
                                 " depth=" + camera.depth +
                                 " clear=" + camera.clearFlags +
@@ -275,20 +326,57 @@ namespace MS.Vita
                                 " ortho=" + camera.orthographic +
                                 (camera.orthographic ? " size=" + camera.orthographicSize.ToString("0.0")
                                                      : " fov=" + camera.fieldOfView.ToString("0.0")) +
+                                " near=" + camera.nearClipPlane.ToString("0.0") +
+                                " far=" + camera.farClipPlane.ToString("0.0") +
+                                " pos=" + position.x.ToString("0.0") + "," + position.y.ToString("0.0") +
+                                "," + position.z.ToString("0.0") +
                                 " rect=" + camera.rect.x.ToString("0.00") + "," + camera.rect.y.ToString("0.00") +
                                 "," + camera.rect.width.ToString("0.00") + "," + camera.rect.height.ToString("0.00") +
-                                " target=" + (camera.targetTexture == null ? "screen" : camera.targetTexture.name));
+                                " target=" + (target == null ? "screen"
+                                    : target.name + " " + target.width + "x" + target.height +
+                                      " created=" + target.IsCreated()));
+                    if (target == null && camera.enabled &&
+                        (screenCamera == null || camera.depth > screenCamera.depth))
+                    {
+                        screenCamera = camera;
+                    }
                 }
 
-                Renderer[] renderers = UnityEngine.Object.FindObjectsOfType<Renderer>();
                 int visible = 0;
                 for (int i = 0; i < renderers.Length; i++) if (renderers[i].isVisible) visible++;
-                BootLog.Log("renderers=" + renderers.Length + " visible=" + visible);
-                int shown = 0;
-                for (int i = 0; i < renderers.Length && shown < 6; i++)
+                BootLog.Log("renderers=" + renderers.Length + " visible=" + visible +
+                            " screenCamera='" + (screenCamera == null ? "<none>" : screenCamera.name) + "'");
+
+                if (screenCamera != null)
                 {
-                    if (!renderers[i].isVisible) continue;
-                    BootLog.Log("  visible '" + renderers[i].name + "' z=" + renderers[i].transform.position.z.ToString("0.0"));
+                    // isVisible is per frame and across *all* cameras, so it cannot say whether the
+                    // scene camera that owns the display sees the UI. Test that directly.
+                    Plane[] planes = GeometryUtility.CalculateFrustumPlanes(screenCamera);
+                    int inView = 0;
+                    for (int i = 0; i < renderers.Length; i++)
+                    {
+                        if (!renderers[i].enabled) continue;
+                        if (GeometryUtility.TestPlanesAABB(planes, renderers[i].bounds)) inView++;
+                    }
+                    BootLog.Log("screenCamera sees " + inView + "/" + renderers.Length + " renderers");
+                }
+
+                int shown = 0;
+                for (int i = 0; i < renderers.Length && shown < 8; i++)
+                {
+                    Renderer renderer = renderers[i];
+                    if (!renderer.isVisible || !renderer.enabled) continue;
+                    Material material = renderer.sharedMaterial;
+                    string shader = material == null ? "<none>" : (material.shader == null ? "<none>" : material.shader.name);
+                    Texture texture = material == null ? null : material.mainTexture;
+                    string textureDescription = texture == null
+                        ? "<null>"
+                        : texture.name + " " + texture.width + "x" + texture.height;
+                    Color color = material == null ? Color.clear : material.color;
+                    BootLog.Log("  vis '" + renderer.name + "' z=" + renderer.transform.position.z.ToString("0.0") +
+                                " shader='" + shader + "' tex=" + textureDescription +
+                                " color=" + color.r.ToString("0.00") + "," + color.g.ToString("0.00") + "," +
+                                color.b.ToString("0.00") + "," + color.a.ToString("0.00"));
                     shown++;
                 }
             }
@@ -296,45 +384,56 @@ namespace MS.Vita
             {
                 BootLog.Log("camera probe failed: " + e.GetType().Name + ": " + e.Message);
             }
+            return screenCamera;
         }
 
-        private static void CaptureFrame()
+        private static void Frame(string label, int cols, int rows, RenderTexture source)
         {
             try
             {
-                int width = Screen.width;
-                int height = Screen.height;
+                int width = source != null ? source.width : Screen.width;
+                int height = source != null ? source.height : Screen.height;
                 Texture2D texture = new Texture2D(width, height, TextureFormat.RGB24, false);
-                texture.ReadPixels(new Rect(0, 0, width, height), 0, 0, false);
+                if (source != null)
+                {
+                    RenderTexture previous = RenderTexture.active;
+                    RenderTexture.active = source;
+                    texture.ReadPixels(new Rect(0, 0, width, height), 0, 0, false);
+                    RenderTexture.active = previous;
+                }
+                else
+                {
+                    texture.ReadPixels(new Rect(0, 0, width, height), 0, 0, false);
+                }
                 texture.Apply();
                 Color32[] pixels = texture.GetPixels32();
                 UnityEngine.Object.Destroy(texture);
                 if (pixels == null || pixels.Length == 0)
                 {
-                    BootLog.Log("frame grab: no pixels");
+                    BootLog.Log("frame[" + label + "]: no pixels");
                     return;
                 }
 
                 long sum = 0;
                 int lit = 0;
+                int red = 0;
                 for (int i = 0; i < pixels.Length; i++)
                 {
                     int luminance = Luminance(pixels[i]);
                     sum += luminance;
                     if (luminance > 8) lit++;
+                    if (pixels[i].r > 64 && pixels[i].g < 64 && pixels[i].b < 64) red++;
                 }
-                BootLog.Log("frame grab: " + width + "x" + height +
+                BootLog.Log("frame[" + label + "]: " + width + "x" + height +
                             " lit=" + lit + "/" + pixels.Length +
+                            " red=" + red +
                             " mean=" + ((double)sum / pixels.Length).ToString("0.00"));
 
-                const int cols = 32;
-                const int rows = 16;
                 const string ramp = " .:-=+*#%@";
-                BootLog.Log("frame map (top row first):");
                 for (int row = rows - 1; row >= 0; row--)
                 {
-                    StringBuilder sb = new StringBuilder(cols + 4);
-                    sb.Append("  |");
+                    StringBuilder sb = new StringBuilder(cols + 8);
+                    sb.Append("  ").Append(label).Append(" |");
                     int y0 = row * height / rows;
                     int y1 = (row + 1) * height / rows;
                     for (int col = 0; col < cols; col++)
@@ -360,7 +459,7 @@ namespace MS.Vita
             }
             catch (Exception e)
             {
-                BootLog.Log("frame grab failed: " + e.GetType().Name + ": " + e.Message);
+                BootLog.Log("frame[" + label + "] failed: " + e.GetType().Name + ": " + e.Message);
             }
         }
 
