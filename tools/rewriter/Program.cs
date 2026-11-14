@@ -44,6 +44,8 @@ internal static class Program
                     return Stub(args.Skip(1).ToArray());
                 case "trim":
                     return Trim(args.Skip(1).ToArray());
+                case "drop-types":
+                    return DropTypes(args.Skip(1).ToArray());
                 case "blank":
                     return Blank(args.Skip(1).ToArray());
                 case "info":
@@ -70,6 +72,12 @@ internal static class Program
                     return RetargetFacade(args.Skip(1).ToArray());
                 case "type":
                     return TypeInfo(args.Skip(1).ToArray());
+                case "deps":
+                    return Deps(args.Skip(1).ToArray());
+                case "refs-to":
+                    return RefsTo(args.Skip(1).ToArray());
+                case "field-type":
+                    return FieldType(args.Skip(1).ToArray());
                 default:
                     Console.Error.WriteLine($"unknown command {args[0]}");
                     return 1;
@@ -191,6 +199,59 @@ internal static class Program
         module.Write(outPath);
         Console.WriteLine($"trim {Path.GetFileName(inPath)} -> {Path.GetFileName(outPath)}: " +
                           $"kept={types.Count - removed - 1} removed={removed} (top-level, excl. <Module>)");
+        return 0;
+    }
+
+    /// <summary>
+    /// Remove named top-level types, with the same "leave dangling references" contract as
+    /// `trim`. The Rewired compatibility shim replaces Rewired_Core wholesale, so the vendored
+    /// Rewired integration that ships inside Assembly-CSharp (input manager, controller
+    /// templates, user-data stores, UnityUI module) would otherwise force the shim to
+    /// reproduce every virtual and interface those types override. The POC only builds the
+    /// title scene, which uses none of them.
+    ///
+    /// Names are exact (`--name`) or namespace/type prefixes (`--prefix`); nested types go
+    /// with their declaring type.
+    /// </summary>
+    private static int DropTypes(string[] args)
+    {
+        if (args.Length < 2)
+        {
+            Console.Error.WriteLine("usage: msrewriter drop-types <in.dll> <out.dll> --name X [--prefix N]");
+            return 1;
+        }
+
+        string inPath = args[0];
+        string outPath = args[1];
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        var prefixes = new List<string>();
+        for (int i = 2; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--name": names.Add(args[++i]); break;
+                case "--prefix": prefixes.Add(args[++i]); break;
+            }
+        }
+
+        if (names.Count == 0 && prefixes.Count == 0)
+        {
+            Console.Error.WriteLine("drop-types: nothing to drop (pass --name or --prefix)");
+            return 1;
+        }
+
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+        var doomed = module.Types
+            .Where(t => t.Name != "<Module>")
+            .Where(t => names.Contains(t.FullName) || prefixes.Any(p => t.FullName.StartsWith(p, StringComparison.Ordinal)))
+            .ToList();
+
+        foreach (var type in doomed) module.Types.Remove(type);
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        Console.WriteLine($"drop-types {Path.GetFileName(inPath)} -> {Path.GetFileName(outPath)}: removed={doomed.Count}");
+        foreach (var type in doomed) Console.WriteLine($"  - {type.FullName}");
         return 0;
     }
 
@@ -461,6 +522,33 @@ internal static class Program
         }
 
         Console.WriteLine($"resolve {Path.GetFileName(inPath)}: {total} distinct type reference(s), {bad} unresolved");
+
+        if (args.Length > 0 && args.Contains("--members"))
+        {
+            int mTotal = 0, mBad = 0;
+            foreach (var member in module.GetMemberReferences())
+            {
+                mTotal++;
+                try
+                {
+                    var def = member.Resolve();
+                    if (def == null)
+                    {
+                        mBad++;
+                        Console.WriteLine($"UNRESOLVED-MEMBER {member.DeclaringType.FullName}::{member.Name}");
+                    }
+                }
+                catch (Exception e)
+                {
+                    mBad++;
+                    Console.WriteLine($"UNRESOLVED-MEMBER {member.DeclaringType.FullName}::{member.Name} -> " +
+                                      $"{e.GetType().Name}: {e.Message}");
+                }
+            }
+            Console.WriteLine($"resolve members {Path.GetFileName(inPath)}: {mTotal} member reference(s), {mBad} unresolved");
+            if (mBad != 0) return 2;
+        }
+
         return bad == 0 ? 0 : 2;
     }
 
@@ -1214,6 +1302,217 @@ internal static class Program
         module.Write(outPath);
         Console.WriteLine($"retarget-facade {Path.GetFileName(inPath)} -> {Path.GetFileName(outPath)}: " +
                           $"{moved} type reference(s) {from} -> {to}, {kept} left (not in {to})");
+        return 0;
+    }
+
+    /// <summary>
+    /// List everything an assembly uses from another assembly:
+    ///   deps <assembly.dll> <scopeAssemblyName>
+    /// Prints the referenced types and every member (with signature) plus the AssemblyRef
+    /// identity, which is exactly what a replacement shim has to provide.
+    /// </summary>
+    private static int Deps(string[] args)
+    {
+        if (args.Length < 2)
+        {
+            Console.Error.WriteLine("usage: msrewriter deps <assembly.dll> <scopeName>");
+            return 1;
+        }
+
+        using var module = ModuleDefinition.ReadModule(args[0], new ReaderParameters { InMemory = true });
+        string scope = args[1];
+
+        var reference = module.AssemblyReferences.FirstOrDefault(r => r.Name == scope);
+        if (reference != null)
+        {
+            Console.WriteLine($"assemblyref {reference.Name} {reference.Version} " +
+                              $"token={BitConverter.ToString(reference.PublicKeyToken ?? Array.Empty<byte>()).Replace("-", "")} " +
+                              $"culture='{reference.Culture}'");
+        }
+
+        string ScopeOf(TypeReference t)
+        {
+            var root = t;
+            while (root.DeclaringType != null) root = root.DeclaringType;
+            if (root is TypeSpecification spec) return ScopeOf(spec.ElementType);
+            return root.Scope?.Name ?? "";
+        }
+
+        var types = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (var t in module.GetTypeReferences())
+        {
+            if (ScopeOf(t) == scope) types.Add(t.FullName);
+        }
+        Console.WriteLine($"-- types ({types.Count})");
+        foreach (var t in types) Console.WriteLine(t);
+
+        var members = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (var m in module.GetMemberReferences())
+        {
+            if (ScopeOf(m.DeclaringType) != scope) continue;
+            var sb = new StringBuilder();
+            switch (m)
+            {
+                case MethodReference method:
+                    sb.Append(method.ReturnType.FullName).Append(' ')
+                      .Append(method.DeclaringType.FullName).Append("::").Append(method.Name).Append('(');
+                    for (int i = 0; i < method.Parameters.Count; i++)
+                    {
+                        if (i > 0) sb.Append(',');
+                        sb.Append(method.Parameters[i].ParameterType.FullName);
+                    }
+                    sb.Append(')');
+                    break;
+                case FieldReference field:
+                    sb.Append(field.FieldType.FullName).Append(' ')
+                      .Append(field.DeclaringType.FullName).Append("::").Append(field.Name);
+                    break;
+                default:
+                    sb.Append(m.FullName);
+                    break;
+            }
+            members.Add(sb.ToString());
+        }
+        Console.WriteLine($"-- members ({members.Count})");
+        foreach (var m in members) Console.WriteLine(m);
+        return 0;
+    }
+
+    /// <summary>
+    /// Report every place a module mentions a given type name: base types, interfaces, fields,
+    /// properties, events, method signatures, IL operand types and custom attributes. Used to
+    /// prove that a type can be dropped from an assembly before `drop-types` tries it.
+    /// </summary>
+    private static int RefsTo(string[] args)
+    {
+        if (args.Length < 2)
+        {
+            Console.Error.WriteLine("usage: msrewriter refs-to <assembly.dll> <Type.FullName>");
+            return 1;
+        }
+
+        using var module = ModuleDefinition.ReadModule(args[0], new ReaderParameters { InMemory = true });
+        string target = args[1];
+        int hits = 0;
+
+        void Mention(string where, TypeReference type)
+        {
+            if (type == null) return;
+            var root = type;
+            while (root.DeclaringType != null) root = root.DeclaringType;
+            if (root is TypeSpecification spec) { Mention(where, spec.ElementType); return; }
+            if (root.FullName != target) return;
+            hits++;
+            Console.WriteLine($"{where}: {type.FullName}");
+        }
+
+        foreach (var type in module.Types)
+        {
+            Mention(type.FullName + " (base)", type.BaseType);
+            foreach (var i in type.Interfaces) Mention(type.FullName + " (interface)", i.InterfaceType);
+            foreach (var f in type.Fields) Mention($"{type.FullName}::{f.Name} (field)", f.FieldType);
+            foreach (var p in type.Properties) Mention($"{type.FullName}::{p.Name} (property)", p.PropertyType);
+            foreach (var e in type.Events) Mention($"{type.FullName}::{e.Name} (event)", e.EventType);
+            foreach (var m in type.Methods)
+            {
+                if (!m.HasBody) continue;
+                foreach (var v in m.Body.Variables) Mention($"{type.FullName}::{m.Name} (local)", v.VariableType);
+                foreach (var ins in m.Body.Instructions)
+                {
+                    if (ins.Operand is TypeReference t) Mention($"{type.FullName}::{m.Name} (il {ins.OpCode})", t);
+                    else if (ins.Operand is MethodReference mr)
+                    {
+                        Mention($"{type.FullName}::{m.Name} (il {ins.OpCode} return)", mr.ReturnType);
+                        foreach (var p in mr.Parameters) Mention($"{type.FullName}::{m.Name} (il {ins.OpCode} param)", p.ParameterType);
+                    }
+                }
+            }
+        }
+
+        Console.WriteLine($"refs-to {target}: {hits} mention(s)");
+        return 0;
+    }
+
+    /// <summary>
+    /// Re-type a single field: `--field Type::field --type Namespace.Type`. Used to detach a
+    /// field from a dropped type without touching the rest of the assembly. The replacement
+    /// must be a type the module already references (or a core type), so no new reference is
+    /// invented.
+    /// </summary>
+    private static int FieldType(string[] args)
+    {
+        if (args.Length < 2)
+        {
+            Console.Error.WriteLine("usage: msrewriter field-type <in.dll> <out.dll> --field Type::name --type Namespace.Type");
+            return 1;
+        }
+
+        string inPath = args[0], outPath = args[1], fieldSpec = null, typeName = null;
+        for (int i = 2; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--field": fieldSpec = args[++i]; break;
+                case "--type": typeName = args[++i]; break;
+            }
+        }
+
+        if (fieldSpec == null || typeName == null)
+        {
+            Console.Error.WriteLine("field-type: need --field and --type");
+            return 1;
+        }
+
+        int split = fieldSpec.LastIndexOf("::", StringComparison.Ordinal);
+        if (split < 0)
+        {
+            Console.Error.WriteLine($"field-type: --field must be Type::name, got '{fieldSpec}'");
+            return 1;
+        }
+
+        string owner = fieldSpec[..split], name = fieldSpec[(split + 2)..];
+
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+        var type = module.GetType(owner);
+        if (type == null)
+        {
+            Console.Error.WriteLine($"field-type: type not found: {owner}");
+            return 1;
+        }
+
+        var field = type.Fields.FirstOrDefault(f => f.Name == name);
+        if (field == null)
+        {
+            Console.Error.WriteLine($"field-type: field not found: {owner}::{name}");
+            return 1;
+        }
+
+        var reference = module.GetTypeReferences().FirstOrDefault(t => t.FullName == typeName);
+        TypeReference replacement = reference;
+        if (replacement == null)
+        {
+            switch (typeName)
+            {
+                case "System.Object": replacement = module.TypeSystem.Object; break;
+                case "System.String": replacement = module.TypeSystem.String; break;
+                case "System.Int32": replacement = module.TypeSystem.Int32; break;
+                case "System.Single": replacement = module.TypeSystem.Single; break;
+                case "System.Boolean": replacement = module.TypeSystem.Boolean; break;
+                case "System.Void": replacement = module.TypeSystem.Void; break;
+            }
+        }
+
+        if (replacement == null)
+        {
+            Console.Error.WriteLine($"field-type: replacement type not referenced by the module: {typeName}");
+            return 1;
+        }
+
+        Console.WriteLine($"field-type {owner}::{name}: {field.FieldType.FullName} -> {typeName}");
+        field.FieldType = replacement;
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
         return 0;
     }
 

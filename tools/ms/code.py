@@ -55,6 +55,87 @@ def build_rewriter() -> bool:
     return ok
 
 
+def _drop_vendored_rewired(game_assembly: Path, out: Path) -> bool:
+    """Remove the vendored Rewired integration from the renamed game assembly.
+
+    Two edits, both required before the types can be dropped:
+
+    * ``GameController::InputManager`` is a public field typed ``Rewired.InputManager``; retype
+      it to ``UnityEngine.MonoBehaviour`` so the type is not still referenced.
+    * the integration types themselves (see ``C.VENDORED_REWIRED_TYPES``) are removed. Nothing
+      outside that folder references them (checked with ``msrewriter refs-to``), and the POC
+      builds only ``MainMenu.unity``, which has no Rewired components.
+    """
+    if not game_assembly.is_file():
+        print(f"[code] missing {game_assembly}")
+        return False
+
+    staged = out / "MS.Vita.Game.rewired-drop.dll"
+    cp = C.run_host([
+        "dotnet", str(_rewriter_dll()), "field-type", str(game_assembly), str(staged),
+        "--field", "GameController::InputManager", "--type", "UnityEngine.MonoBehaviour",
+    ], check=False, timeout=300)
+    print((cp.stdout or "").strip())
+    if cp.returncode != 0 or not staged.is_file():
+        print((cp.stderr or "").strip())
+        return False
+
+    final = out / "MS.Vita.Game.types-dropped.dll"
+    args = ["dotnet", str(_rewriter_dll()), "drop-types", str(staged), str(final)]
+    for prefix in C.VENDORED_REWIRED_PREFIXES:
+        args += ["--prefix", prefix]
+    for name in C.VENDORED_REWIRED_TYPES:
+        args += ["--name", name]
+    cp = C.run_host(args, check=False, timeout=300)
+    lines = (cp.stdout or "").strip().splitlines()
+    print(f"[code] {lines[0] if lines else '(no output)'}")
+    if cp.returncode != 0 or not final.is_file():
+        print((cp.stderr or "").strip())
+        return False
+
+    staged.unlink(missing_ok=True)
+    final.replace(game_assembly)
+    return True
+
+
+def _verify_rewired_surface(out: Path) -> bool:
+    """Fail the stage if any Rewired reference in the game assemblies stops resolving.
+
+    This is the contract with the shim: the surface is derived from the assemblies, so a game
+    update that calls a new Rewired member must break the build here rather than on hardware.
+    """
+    check = C.work_dir() / "rewired-check"
+    if check.exists():
+        shutil.rmtree(check)
+    check.mkdir(parents=True, exist_ok=True)
+
+    # The resolver is name-based: give it the names the assemblies actually reference.
+    for old, new in C.ASSEMBLY_RENAMES.items():
+        src = out / f"{old}.dll"
+        if src.is_file():
+            shutil.copy2(src, check / f"{new}.dll")
+    if (out / "Rewired_Core.dll").is_file():
+        shutil.copy2(out / "Rewired_Core.dll", check / "Rewired_Core.dll")
+    if (out / f"{C.REWIRED_WINDOWS}.dll").is_file():
+        shutil.copy2(out / f"{C.REWIRED_WINDOWS}.dll", check / f"{C.REWIRED_WINDOWS}.dll")
+
+    args = ["dotnet", str(_rewriter_dll()), "resolve", str(check / "MS.Vita.Game.dll"),
+            "--path", str(check), "--members"]
+    for p in _managed_search_paths():
+        args += ["--path", p]
+    cp = C.run_host(args, check=False, timeout=600)
+    output = (cp.stdout or "") + (cp.stderr or "")
+    unresolved = [line for line in output.splitlines()
+                  if "UNRESOLVED" in line and "Rewired" in line]
+    for line in unresolved:
+        print(f"[code] {line}")
+    if unresolved:
+        print(f"[code] {len(unresolved)} unresolved Rewired reference(s); the shim is incomplete")
+        return False
+    print("[code] Rewired reference surface: 0 unresolved")
+    return True
+
+
 def build_rewired_stub() -> Path | None:
     """Emit the Rewired_Windows stub assembly with Cecil (mscorlib-only, no framework profile).
 
@@ -102,61 +183,22 @@ def run(*, force: bool = False) -> bool:
         print((cp.stderr or "").strip())
         return False
 
-    # Rewired's obfuscated vtable breaks IL2CPP: a property getter and a plain override both
-    # normalise to the same base method name. Renaming the (forwarding) accessors is
-    # behaviour-preserving, and the Mono backend does not care either way.
-    rewired = out / "Rewired_Core.dll"
-    if rewired.is_file():
-        patched = out / "Rewired_Core.norm.dll"
-        paths = _managed_search_paths()
-        path_args: list[str] = []
-        for p in paths:
-            path_args += ["--path", p]
-        cp = C.run_host(["dotnet", str(_rewriter_dll()), "normalize-overrides", str(rewired), str(patched)]
-                        + path_args, check=False, timeout=600)
-        lines = (cp.stdout or "").strip().splitlines()
-        for line in lines[-2:]:
-            print(f"[code] {line}")
-        if cp.returncode != 0 or not patched.is_file():
-            print((cp.stderr or "").strip())
-            return False
+    # Replace Rewired_Core with the compatibility shim. Rewired's obfuscated metadata is what
+    # both Vita scripting backends choke on (IL2CPP vtables; Mono's
+    # mono_class_inflate_generic_type crash), and patching it artefact by artefact does not
+    # converge. The shim implements exactly the surface the game calls, on UnityEngine.Input.
+    from . import shim
 
-        # Second obfuscation artefact: an abstract property getter whose implementation the
-        # obfuscator renamed (`get_Foo` -> `Foo`), leaving concrete subclasses with an
-        # unfillable vtable slot ("Invalid method 'null' found in vtable for X").
-        sealed_path = out / "Rewired_Core.sealed.dll"
-        cp = C.run_host(["dotnet", str(_rewriter_dll()), "seal-abstract", str(patched), str(sealed_path)],
-                        check=False, timeout=600)
-        lines = (cp.stdout or "").strip().splitlines()
-        for line in lines[-2:]:
-            print(f"[code] {line}")
-        if cp.returncode != 0 or not sealed_path.is_file():
-            print((cp.stderr or "").strip())
-            return False
-        # Third artefact: interface members implemented only through a renamed twin interface,
-        # which IL2CPP rejects as "not implemented on non-abstract class".
-        iface_path = out / "Rewired_Core.iface.dll"
-        cp = C.run_host(["dotnet", str(_rewriter_dll()), "iface-fix", str(sealed_path), str(iface_path)]
-                        + path_args, check=False, timeout=600)
-        lines = (cp.stdout or "").strip().splitlines()
-        for line in lines[-2:]:
-            print(f"[code] {line}")
-        if cp.returncode != 0 or not iface_path.is_file():
-            print((cp.stderr or "").strip())
-            return False
-        # Fourth artefact: every type reference points at the `UnityEngine` facade; the linker
-        # rewrites interface lists but not always the MethodImpl declarations, and IL2CPP then
-        # reports the interface as unimplemented. Re-scope to the real module up front.
-        facade_path = out / "Rewired_Core.facade.dll"
-        cp = C.run_host(["dotnet", str(_rewriter_dll()), "retarget-facade", str(iface_path), str(facade_path)]
-                        + path_args, check=False, timeout=600)
-        lines = (cp.stdout or "").strip().splitlines()
-        for line in lines[-2:]:
-            print(f"[code] {line}")
-        if cp.returncode != 0 or not facade_path.is_file():
-            print((cp.stderr or "").strip())
-            return False
-        facade_path.replace(rewired)
+    if not shim.install(out):
+        print("[code] Rewired shim build failed")
+        return False
+
+    # The vendored Rewired integration inside Assembly-CSharp (input manager, controller
+    # templates, user-data stores, UnityUI module) exists to drive the real Rewired. Keeping it
+    # would force the shim to reproduce every virtual and interface those types override, so it
+    # is dropped. The POC builds only the title scene, which uses none of them.
+    if not _drop_vendored_rewired(out / "Assembly-CSharp.dll", out):
+        return False
 
     # Record what the stage did, so later stages and the docs can point at evidence.
     from .common import sha256
@@ -164,11 +206,16 @@ def run(*, force: bool = False) -> bool:
     stub = build_rewired_stub()
     if stub is not None:
         shutil.copy2(stub, out / f"{C.REWIRED_WINDOWS}.dll")
-        print(f"[code] installed {C.REWIRED_WINDOWS} stub (game calls only Main.GetPlatformInitializer)")
+        print(f"[code] installed {C.REWIRED_WINDOWS} stub (unreferenced after the shim; kept for safety)")
+
+    if not _verify_rewired_surface(out):
+        return False
 
     manifest = {
         "target": C.target_version(),
         "renames": C.ASSEMBLY_RENAMES,
+        "rewired_shim": "tools/compat/RewiredShim -> Rewired_Core.dll (1.0.0.0)",
+        "rewired_dropped": list(C.VENDORED_REWIRED_PREFIXES) + list(C.VENDORED_REWIRED_TYPES),
         "stubs": {f"{C.REWIRED_WINDOWS}.dll": "Main.GetPlatformInitializer() -> null"},
         "inputs": {p.name: sha256(p) for p in sorted(src.glob("*.dll"))},
         "outputs": {p.name: sha256(p) for p in sorted(out.glob("*.dll"))},

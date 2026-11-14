@@ -86,6 +86,38 @@ DROP_PLUGINS = {
 # Windows-only Rewired backend, replaced by a tiny stub in tools/compat/RewiredWindows.
 REWIRED_WINDOWS = "Rewired_Windows"
 
+# Rewired ships as two plugins: Rewired_Core.dll (the runtime) and the vendored integration that
+# is compiled *into* Assembly-CSharp (input manager, controller templates, user-data stores,
+# UnityUI event module). The `code` stage replaces Rewired_Core with tools/compat/RewiredShim and
+# drops the vendored integration, because every one of those types overrides Rewired_Core
+# virtuals or implements its interfaces, which would force the shim to reproduce them.
+#
+# Nothing outside this folder references the dropped types (checked with `msrewriter refs-to`),
+# and the POC builds only MainMenu.unity, which contains no Rewired components. GameController
+# still declares `public InputManager InputManager`, so `code` retypes that field first.
+VENDORED_REWIRED_PREFIXES = (
+    "Rewired.Integration.UnityUI.",
+    "Rewired.Data.UserDataStore_",
+    "Rewired.Localization.",
+    "Rewired.Internal.",
+)
+VENDORED_REWIRED_TYPES = (
+    "Rewired.InputManager",
+    "Rewired.Utils.ExternalTools",
+    "Rewired.GamepadTemplate",
+    "Rewired.RacingWheelTemplate",
+    "Rewired.HOTASTemplate",
+    "Rewired.FlightYokeTemplate",
+    "Rewired.FlightPedalsTemplate",
+    "Rewired.SixDofControllerTemplate",
+    "Rewired.IGamepadTemplate",
+    "Rewired.IRacingWheelTemplate",
+    "Rewired.IHOTASTemplate",
+    "Rewired.IFlightYokeTemplate",
+    "Rewired.IFlightPedalsTemplate",
+    "Rewired.ISixDofControllerTemplate",
+)
+
 
 # --------------------------------------------------------------------------------------
 # Pinned toolchain

@@ -146,14 +146,24 @@ def stage_project(**_) -> bool:
         shutil.copy2(stub, plugins / f"{C.REWIRED_WINDOWS}.dll")
         _log("project", f"installed {C.REWIRED_WINDOWS}.dll stub (GUID preserved)")
 
-    # Rewired_Core itself is rewritten by the `code` stage (vtable-fix for IL2CPP); the rip's
-    # copy in Assets/Plugins is the original, so install the patched one and keep the .meta.
+    # Rewired_Core is replaced by the compatibility shim (tools/compat/RewiredShim) in `code`;
+    # the rip's copy in Assets/Plugins is the original obfuscated runtime, so install the shim
+    # and keep the exported .meta (its GUID is what any remaining reference resolves through).
     rewired = assemblies / "Rewired_Core.dll"
     if rewired.is_file():
         shutil.copy2(rewired, plugins / "Rewired_Core.dll")
         if not (plugins / "Rewired_Core.dll.meta").is_file():
             _log("project", "warning: no exported .meta for Rewired_Core.dll; references may break")
-        _log("project", "installed patched Rewired_Core.dll (vtable-fix applied by `code`)")
+        _log("project", "installed Rewired_Core.dll shim (replaces the obfuscated Rewired runtime)")
+
+    # Boot log sink: writes ux0:data/MonsterSanctuary/log.txt before the first scene loads,
+    # because the Vita exposes no Player.log and the game writes none.
+    boot = assemblies / "MS.Vita.Boot.dll"
+    if boot.is_file():
+        shutil.copy2(boot, plugins / "MS.Vita.Boot.dll")
+        _log("project", "installed MS.Vita.Boot.dll (log sink -> ux0:data/MonsterSanctuary/log.txt)")
+    else:
+        _log("project", "warning: MS.Vita.Boot.dll missing; the POC log will not be written")
 
     # Editor-side build script (C# 4 compatible).
     src = C.repo_root() / "tools" / "unity" / "BuildPSP2.cs"
