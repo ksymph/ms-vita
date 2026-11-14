@@ -24,6 +24,23 @@ namespace MS.Vita
             get { return _path; }
         }
 
+        /// <summary>Directory holding the log; the frame dumps land next to it.</summary>
+        public static string LogDirectory
+        {
+            get
+            {
+                try
+                {
+                    return string.IsNullOrEmpty(_path) ? null
+                        : System.IO.Path.GetDirectoryName(_path);
+                }
+                catch (Exception)
+                {
+                    return null;
+                }
+            }
+        }
+
         private static bool _installed;
 
         /// <summary>
@@ -311,14 +328,23 @@ namespace MS.Vita
             // with a camera of our own. If the menu appears, the sprites draw fine and the game's
             // camera rig was the problem (and this camera is a usable workaround). If the frame
             // stays empty, the sprites themselves are not rendering.
+            DumpMeshColours(renderers, 8);
+
             TryOwnCamera(renderers);
             for (int i = 0; i < 30; i++) yield return null;
             yield return new WaitForEndOfFrame();
-            Frame("own camera", 32, 16);
+            Frame("own camera", 24, 12);
+
+            // If the UI is still empty, the authored shaders are the prime suspect: they replace
+            // AssetRipper dummy bodies, and nothing else in the frame explains a transparent menu.
+            SwapAuthoredShaders(renderers);
+            for (int i = 0; i < 30; i++) yield return null;
+            yield return new WaitForEndOfFrame();
+            Frame("sprites default", 24, 12);
 
             for (int i = 0; i < 120; i++) yield return null;
             yield return new WaitForEndOfFrame();
-            Frame("after 2s", 32, 16);
+            Frame("after 2s", 24, 12);
         }
 
         private static void TryOwnCamera(Renderer[] renderers)
@@ -476,6 +502,7 @@ namespace MS.Vita
                 texture.ReadPixels(new Rect(0, 0, width, height), 0, 0, false);
                 texture.Apply();
                 Color32[] pixels = texture.GetPixels32();
+                SavePng(texture, label);
                 UnityEngine.Object.Destroy(texture);
                 if (pixels == null || pixels.Length == 0)
                 {
@@ -529,6 +556,96 @@ namespace MS.Vita
             catch (Exception e)
             {
                 BootLog.Log("frame[" + label + "] failed: " + e.GetType().Name + ": " + e.Message);
+            }
+        }
+
+        /// <summary>
+        /// Write the captured frame next to the log so the picture can actually be looked at
+        /// instead of inferred from an ASCII map.
+        /// </summary>
+        private static void SavePng(Texture2D texture, string label)
+        {
+            try
+            {
+                string directory = BootLog.LogDirectory;
+                if (string.IsNullOrEmpty(directory)) return;
+                byte[] png = texture.EncodeToPNG();
+                if (png == null || png.Length == 0)
+                {
+                    BootLog.Log("png[" + label + "]: EncodeToPNG returned nothing");
+                    return;
+                }
+                string file = System.IO.Path.Combine(directory, "frame-" +
+                    label.Replace(' ', '-') + ".png");
+                System.IO.File.WriteAllBytes(file, png);
+                BootLog.Log("png[" + label + "]: " + png.Length + " bytes -> " + file);
+            }
+            catch (Exception e)
+            {
+                BootLog.Log("png[" + label + "] failed: " + e.GetType().Name + ": " + e.Message);
+            }
+        }
+
+        /// <summary>
+        /// Replace the three hand-authored shaders with Unity's built-in sprite shader on every
+        /// material that uses them. If the menu appears afterwards, the authored shaders are what
+        /// keep the UI invisible; if it stays empty, the sprites themselves are not drawing
+        /// (e.g. zero vertex alpha or degenerate meshes).
+        /// </summary>
+        private static int SwapAuthoredShaders(Renderer[] renderers)
+        {
+            Shader spritesDefault = Shader.Find("Sprites/Default");
+            if (spritesDefault == null)
+            {
+                BootLog.Log("shader swap: 'Sprites/Default' not found");
+                return 0;
+            }
+
+            int swapped = 0;
+            for (int i = 0; i < renderers.Length; i++)
+            {
+                Material material = renderers[i].sharedMaterial;
+                if (material == null || material.shader == null) continue;
+                string name = material.shader.name;
+                if (name != "16bitMonsters/BlendVertexColor" &&
+                    name != "16bitMonsters/AdditiveVertexColor" &&
+                    name != "tk2d/BlendVertexColor") continue;
+                material.shader = spritesDefault;
+                swapped++;
+            }
+            BootLog.Log("shader swap: " + swapped + " material(s) -> Sprites/Default");
+            return swapped;
+        }
+
+        /// <summary>
+        /// First vertex colour of a renderer's mesh. Our authored shaders multiply the texture by
+        /// the vertex colour, so a sprite whose vertex alpha is zero can never be seen no matter
+        /// how healthy the shader looks.
+        /// </summary>
+        private static void DumpMeshColours(Renderer[] renderers, int max)
+        {
+            int shown = 0;
+            for (int i = 0; i < renderers.Length && shown < max; i++)
+            {
+                Renderer renderer = renderers[i];
+                if (!renderer.isVisible || !renderer.enabled) continue;
+                MeshFilter filter = renderer.GetComponent<MeshFilter>();
+                if (filter == null || filter.sharedMesh == null) continue;
+                Mesh mesh = filter.sharedMesh;
+                Color32[] colours = mesh.colors32;
+                string first;
+                if (colours == null || colours.Length == 0)
+                {
+                    first = "<none>";
+                }
+                else
+                {
+                    Color32 c = colours[0];
+                    first = c.r + "," + c.g + "," + c.b + "," + c.a + " (of " + colours.Length + ")";
+                }
+                BootLog.Log("  mesh '" + renderer.name + "' verts=" + mesh.vertexCount +
+                            " colours=" + first);
+                shown++;
             }
         }
 

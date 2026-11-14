@@ -60,6 +60,9 @@ def reference_args() -> list[str]:
         mono / "System.Xml.dll",
         tools / "UnityEngine.dll",
         tools / "UnityEngine.CoreModule.dll",
+        # Texture2D.EncodeToPNG lives here; the boot sink uses it to dump the framebuffer so a
+        # "black screen" can be looked at instead of guessed about.
+        tools / "UnityEngine.ImageConversionModule.dll",
     ]
     return [f"-r:{path}" for path in refs if path.is_file()]
 
