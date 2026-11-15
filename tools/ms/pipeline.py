@@ -248,6 +248,12 @@ _POC_SCENES = (
     "Assets/Scenes/Intro/MountainPath_Intro.unity",
     "Assets/Scenes/Intro/KeepersStronghold_Intro.unity",
     "Assets/Scenes/MountainPath/MountainPath_North1.unity",
+    # The two screens reachable from MountainPath_North1 on the world map
+    # (North2 is due east of North1; Center2 is south of North2). Without them a transition
+    # calls LoadScene on an unpacked scene, Unity logs an error, and the game dereferences the
+    # missing map/player.
+    "Assets/Scenes/MountainPath/MountainPath_North2.unity",
+    "Assets/Scenes/MountainPath/MountainPath_Center2.unity",
 )
 
 

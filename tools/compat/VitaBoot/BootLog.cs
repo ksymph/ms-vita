@@ -242,11 +242,24 @@ namespace MS.Vita
         {
             _instance = this;
             UnityEngine.SceneManagement.SceneManager.sceneLoaded += OnSceneLoaded;
+            UnityEngine.SceneManagement.SceneManager.sceneUnloaded += OnSceneUnloaded;
         }
 
         private void OnDestroy()
         {
             UnityEngine.SceneManagement.SceneManager.sceneLoaded -= OnSceneLoaded;
+            UnityEngine.SceneManagement.SceneManager.sceneUnloaded -= OnSceneUnloaded;
+        }
+
+        private void OnSceneUnloaded(UnityEngine.SceneManagement.Scene scene)
+        {
+            BootLog.Log("scene unloaded '" + scene.name + "' frame=" + Time.frameCount +
+                        " t=" + Time.unscaledTime.ToString("0.0") + "s");
+            // The game starts loading the next additive scene in the same frame it unloads the
+            // old one, so both sets of scene objects/assets are briefly resident. Release the
+            // old scene's unused assets as soon as Unity reports it gone.
+            CollectNow("unloaded " + scene.name);
+            RequestUnload("unloaded " + scene.name);
         }
 
         private void OnSceneLoaded(UnityEngine.SceneManagement.Scene scene,
@@ -254,6 +267,10 @@ namespace MS.Vita
         {
             BootLog.Log("scene loaded '" + scene.name + "' (" + mode + ") frame=" + Time.frameCount +
                         " t=" + Time.unscaledTime.ToString("0.0") + "s");
+            // This handler runs before the game's own OnSceneLoaded (it subscribed later), so
+            // collect the previous scene's managed garbage before the new scene builds its
+            // objects. The game's setup allocates several MB.
+            CollectNow("loaded " + scene.name);
             SceneSummary(scene, "load");
             try
             {
@@ -300,6 +317,31 @@ namespace MS.Vita
         {
             if (_instance == null || _unloading) return;
             _instance.StartCoroutine(UnloadUnused(why));
+        }
+
+        /// <summary>
+        /// Force a managed collection and log what it reclaimed. The game allocates a steady
+        /// stream of garbage (per-frame debug strings, UI/pathfinding temporaries) but Boehm only
+        /// collects on scene transitions, so the heap climbs until an allocation fails.
+        /// </summary>
+        internal static void CollectNow(string why)
+        {
+            try
+            {
+                long before = GC.GetTotalMemory(false);
+                GC.Collect();
+                long after = GC.GetTotalMemory(false);
+                if (before - after >= 256 * 1024)
+                {
+                    BootLog.Log("memory: collect (" + why + ") " + (before / (1024 * 1024)) + "MB -> " +
+                                (after / (1024 * 1024)) + "MB");
+                }
+                MemoryCompat.MarkCollected(after);
+            }
+            catch (Exception e)
+            {
+                BootLog.Log("memory: collect failed (" + why + "): " + e.GetType().Name);
+            }
         }
 
         private static System.Collections.IEnumerator UnloadUnused(string why)
@@ -512,7 +554,7 @@ namespace MS.Vita
             // release unused assets when the player returns from combat or the pause menu
             // (the app has no memory to spare for the menu's monster/summary atlases).
             AudioCompat.Tick();
-            if (_frames % 30 == 0) MemoryCompat.Tick(GameStateName());
+            if (_frames % 6 == 0) MemoryCompat.Tick(GameStateName());
 
             bool due = Time.unscaledTime >= _next || _frames % IntervalFrames == 0;
             if (!due) return;
@@ -844,44 +886,50 @@ namespace MS.Vita
     internal static class MemoryCompat
     {
         private static string _lastState = "";
-        private static int _ticksInMenu;
+        private static long _heapAfterCollect;
+
+        // 4 MB of garbage is worth a collection; at the observed ~0.5 MB/s growth this bounds
+        // the heap and costs a pause every ~8-10 s instead of a crash.
+        private const long GrowLimit = 4L * 1024 * 1024;
 
         internal static void Tick(string state)
         {
             if (state == null) return;
+
+            // The game allocates a steady stream of garbage (debug strings, UI/pathfinding
+            // temporaries) but Boehm only collects on scene transitions. During 20 s of normal
+            // walking the heap climbs ~10 MB; the next battle-start allocation then fails in
+            // `GC_expand_hp_inner`. Collect whenever a few MB have accumulated, in every state.
+            long heap = GC.GetTotalMemory(false);
+            if (_heapAfterCollect == 0) _heapAfterCollect = heap;
+
             if (state != _lastState)
             {
                 string previous = _lastState;
                 _lastState = state;
-                _ticksInMenu = 0;
-                // Combat and the pause menu both allocate a lot (monster prefabs, summary
-                // atlases, effects). Free whatever is unreferenced as soon as the game is
-                // back in the world, and again when the menu opens.
-                if (state == "IngameMenu" ||
-                    (state == "Exploring" && (previous == "Combat" || previous == "IngameMenu")))
+                if (state == "Combat")
+                {
+                    // Battle start is the biggest single allocation burst in the game; free the
+                    // exploration garbage before the combat UI/monster prefabs load.
+                    BootHeartbeat.CollectNow("state -> Combat");
+                }
+                else if (state == "IngameMenu" ||
+                         (state == "Exploring" && (previous == "Combat" || previous == "IngameMenu")))
                 {
                     BootHeartbeat.RequestUnload("state " + previous + " -> " + state);
                 }
                 return;
             }
 
-            if (state != "IngameMenu") return;
-
-            // The game never collects while a menu is open, and the pause menu's scrolling
-            // allocates transient menu-item/tooltip objects. Collect every ~2 s (the tick is
-            // sampled at 30 Hz) so the Boehm heap reuses freed blocks instead of expanding
-            // into the memory the app does not have.
-            if (++_ticksInMenu % 4 == 0)
+            if (heap - _heapAfterCollect >= GrowLimit)
             {
-                long before = GC.GetTotalMemory(false);
-                GC.Collect();
-                long after = GC.GetTotalMemory(false);
-                if (before - after > 256 * 1024)
-                {
-                    BootLog.Log("memory: menu collect " + (before / (1024 * 1024)) + "MB -> " +
-                                (after / (1024 * 1024)) + "MB");
-                }
+                BootHeartbeat.CollectNow("heap +" + ((heap - _heapAfterCollect) / (1024 * 1024)) + "MB");
             }
+        }
+
+        internal static void MarkCollected(long heap)
+        {
+            _heapAfterCollect = heap;
         }
     }
 }
