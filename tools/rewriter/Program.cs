@@ -93,8 +93,6 @@ internal static class Program
                     return RetConcat(args.Skip(1).ToArray());
                 case "options-persist":
                     return OptionsPersist(args.Skip(1).ToArray());
-                case "force-resolution":
-                    return ForceResolution(args.Skip(1).ToArray());
                 case "guard":
                     return Guard(args.Skip(1).ToArray());
                 case "method-return":
@@ -2280,87 +2278,6 @@ internal static class Program
         il.Add(Instruction.Create(OpCodes.Ldc_I4_1));
         il.Add(Instruction.Create(OpCodes.Ret));
         Console.WriteLine($"options-persist {method.Name} -> BinaryFormatter {fileName}");
-    }
-
-    /// <summary>
-    /// Force a Resolution argument to a fixed size before the method's original body runs.
-    /// Used on OptionsManager.SetResolution: the saved PC/Vita options can ask for 480x272, which
-    /// makes the whole game (and the engine splash) render in a quarter of the Vita's 960x544
-    /// panel. The original body still applies the fullscreen mode and updates the pixel camera.
-    /// </summary>
-    private static int ForceResolution(string[] args)
-    {
-        if (args.Length < 4)
-        {
-            Console.Error.WriteLine(
-                "usage: msrewriter force-resolution <in.dll> <out.dll> --method Type::Name --width N --height N");
-            return 1;
-        }
-
-        string inPath = args[0], outPath = args[1], spec = null;
-        int width = 0, height = 0;
-        for (int i = 2; i < args.Length; i++)
-        {
-            switch (args[i])
-            {
-                case "--method": spec = args[++i]; break;
-                case "--width": width = int.Parse(args[++i]); break;
-                case "--height": height = int.Parse(args[++i]); break;
-                default:
-                    Console.Error.WriteLine($"force-resolution: unknown option {args[i]}");
-                    return 1;
-            }
-        }
-        if (spec == null || width <= 0 || height <= 0)
-        {
-            Console.Error.WriteLine("force-resolution: need --method, --width and --height");
-            return 1;
-        }
-
-        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
-        int split = spec.LastIndexOf("::", StringComparison.Ordinal);
-        var type = split < 0 ? null : module.GetType(spec[..split]);
-        var method = type?.Methods.FirstOrDefault(m =>
-            m.Name == spec[(split + 2)..] && m.HasBody && m.Parameters.Count == 2);
-        if (method == null || method.Body.Instructions.Count == 0)
-        {
-            Console.Error.WriteLine($"force-resolution: method not found or empty: {spec}");
-            return 1;
-        }
-        if (method.Parameters[0].ParameterType.FullName != "UnityEngine.Resolution")
-        {
-            Console.Error.WriteLine(
-                $"force-resolution: first parameter is {method.Parameters[0].ParameterType.FullName}, not UnityEngine.Resolution");
-            return 1;
-        }
-
-        var setWidth = method.Body.Instructions
-            .Select(i => i.Operand).OfType<MethodReference>()
-            .FirstOrDefault(m => m.Name == "set_width" && m.DeclaringType.FullName == "UnityEngine.Resolution");
-        var setHeight = method.Body.Instructions
-            .Select(i => i.Operand).OfType<MethodReference>()
-            .FirstOrDefault(m => m.Name == "set_height" && m.DeclaringType.FullName == "UnityEngine.Resolution");
-        if (setWidth == null || setHeight == null)
-        {
-            Console.Error.WriteLine("force-resolution: Resolution set_width/set_height not found in the body");
-            return 1;
-        }
-
-        var il = method.Body.GetILProcessor();
-        var first = method.Body.Instructions[0];
-        // Insert before the original first instruction; each insertion lands after the previous
-        // inserted instruction, so the emitted order is ldarga/ldc/call/ldarga/ldc/call.
-        il.InsertBefore(first, Instruction.Create(OpCodes.Ldarga_S, method.Parameters[0]));
-        il.InsertBefore(first, Instruction.Create(OpCodes.Ldc_I4, width));
-        il.InsertBefore(first, Instruction.Create(OpCodes.Call, setWidth));
-        il.InsertBefore(first, Instruction.Create(OpCodes.Ldarga_S, method.Parameters[0]));
-        il.InsertBefore(first, Instruction.Create(OpCodes.Ldc_I4, height));
-        il.InsertBefore(first, Instruction.Create(OpCodes.Call, setHeight));
-
-        Console.WriteLine($"force-resolution {spec} -> {width}x{height} (prefix)");
-        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
-        module.Write(outPath);
-        return 0;
     }
 
     private static int RetConcat(string[] args)

@@ -221,14 +221,11 @@ namespace MS.Vita
     {
         private const double IntervalSeconds = 5.0;
         private const int IntervalFrames = 60;
-        private const int NativeWidth = 960;
-        private const int NativeHeight = 544;
         private const int ProbeFrames = 420;    // ~7 s at 60 fps, after the title screen settles
         private const int ProbeCols = 32;
         private const int ProbeRows = 16;
 
         private float _next;
-        private float _nextResolution;
         private int _frames;
         private bool _probeStarted;
         private static BootHeartbeat _instance;
@@ -566,19 +563,6 @@ namespace MS.Vita
         {
             _frames++;
 
-            // The Vita panel is 960x544; the saved PC/Vita video options can still ask for
-            // 480x272. `code` forces OptionsManager.SetResolution, and this is the belt-and-braces
-            // fallback for any other path that changes the screen size.
-            if (Screen.width != NativeWidth || Screen.height != NativeHeight)
-            {
-                if (Time.unscaledTime >= _nextResolution)
-                {
-                    _nextResolution = Time.unscaledTime + 1f;
-                    BootLog.Log("resolution: forcing " + NativeWidth + "x" + NativeHeight +
-                                " (was " + Screen.width + "x" + Screen.height + ")");
-                    Screen.SetResolution(NativeWidth, NativeHeight, true);
-                }
-            }
             if (!_probeStarted)
             {
                 _probeStarted = true;
