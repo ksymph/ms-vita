@@ -122,9 +122,18 @@ def _format_map() -> dict[str, tuple[int, int, int | None]]:
     return result
 
 
-def _detail_backgrounds() -> bool:
+def _background_size() -> int:
+    """Background sheets are their own case: RGBA32 and at most 1024.
+
+    The native 2048 RGBA4444 experiment made the title/game backgrounds render black and
+    intermittently hung the MainMenu load (runs 31/33), while the RGBA32 512 background from the
+    earlier build was visible. 1024 RGBA32 is 2x the old detail and stays in a proven format.
+    """
     import os
-    return os.environ.get("MS_TEXTURE_DETAIL_BACKGROUNDS", "0") == "1"
+    try:
+        return int(os.environ.get("MS_TEXTURE_MAX_BACKGROUND", "1024") or 1024)
+    except ValueError:
+        return 1024
 
 
 def _detail_min() -> int:
@@ -143,8 +152,8 @@ def _format_for(png_name: str) -> tuple[int, int, int | None]:
     base = _max_size()
     if png_name in _SPLASH_TEXTURES:
         return RGBA32, UNCOMPRESSED, base
-    if png_name in _BACKGROUND_TEXTURES and not _detail_backgrounds():
-        return RGBA32, UNCOMPRESSED, base
+    if png_name in _BACKGROUND_TEXTURES:
+        return RGBA32, UNCOMPRESSED, max(base, _background_size())
     if png_name.startswith("atlas0"):
         import os
         try:
