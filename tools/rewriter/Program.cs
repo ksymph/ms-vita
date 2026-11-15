@@ -91,6 +91,8 @@ internal static class Program
                     return MethodCalls(args.Skip(1).ToArray());
                 case "ret-concat":
                     return RetConcat(args.Skip(1).ToArray());
+                case "options-persist":
+                    return OptionsPersist(args.Skip(1).ToArray());
                 case "guard":
                     return Guard(args.Skip(1).ToArray());
                 case "method-return":
@@ -2109,6 +2111,175 @@ internal static class Program
     /// implement, and the game constructs it *outside* its try/catch — so one settings load
     /// aborts ``GameController.Awake`` and the boot never reloads the main menu.
     /// </summary>
+    private static int OptionsPersist(string[] args)
+    {
+        if (args.Length < 2)
+        {
+            Console.Error.WriteLine(
+                "usage: msrewriter options-persist <in.dll> <out.dll> [--helper MS.Vita.Boot.dll]");
+            return 1;
+        }
+
+        string inPath = args[0], outPath = args[1], helperPath = null;
+        for (int i = 2; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--helper": helperPath = args[++i]; break;
+                default:
+                    Console.Error.WriteLine($"options-persist: unknown option {args[i]}");
+                    return 1;
+            }
+        }
+
+        helperPath ??= Path.Combine(
+            Path.GetDirectoryName(Path.GetFullPath(inPath))!, "MS.Vita.Boot.dll");
+        if (!File.Exists(helperPath))
+        {
+            Console.Error.WriteLine($"options-persist: helper assembly not found: {helperPath}");
+            return 1;
+        }
+
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+        using var helper = ModuleDefinition.ReadModule(helperPath, new ReaderParameters { InMemory = true });
+
+        var helperType = helper.GetType("MS.Vita.OptionsCompat");
+        var helperSave = helperType?.Methods.FirstOrDefault(
+            m => m.Name == "Save" && m.IsStatic && m.Parameters.Count == 2);
+        var helperLoad = helperType?.Methods.FirstOrDefault(
+            m => m.Name == "Load" && m.IsStatic && m.Parameters.Count == 1);
+        if (helperSave == null || helperLoad == null)
+        {
+            Console.Error.WriteLine("options-persist: MS.Vita.OptionsCompat.Save/Load not found");
+            return 1;
+        }
+
+        // Build the references by hand against this module's mscorlib. Importing the helper
+        // methods would carry MS.Vita.Boot's own mscorlib reference (2.0.0.0) into the game
+        // assembly, which already targets mscorlib 4.0.0.0 — two corlib versions in one
+        // assembly is exactly the kind of thing IL2CPP resolves wrong.
+        var helperAssembly = new AssemblyNameReference(
+            helper.Assembly.Name.Name, helper.Assembly.Name.Version);
+        if (!module.AssemblyReferences.Any(a => a.Name == helperAssembly.Name))
+        {
+            module.AssemblyReferences.Add(helperAssembly);
+        }
+        var helperTypeRef = new TypeReference("MS.Vita", "OptionsCompat", module, helperAssembly);
+        var saveRef = new MethodReference("Save", module.TypeSystem.Boolean, helperTypeRef)
+        {
+            HasThis = false,
+        };
+        saveRef.Parameters.Add(new ParameterDefinition(
+            "path", ParameterAttributes.None, module.TypeSystem.String));
+        saveRef.Parameters.Add(new ParameterDefinition(
+            "data", ParameterAttributes.None, module.TypeSystem.Object));
+        var loadRef = new MethodReference("Load", module.TypeSystem.Object, helperTypeRef)
+        {
+            HasThis = false,
+        };
+        loadRef.Parameters.Add(new ParameterDefinition(
+            "path", ParameterAttributes.None, module.TypeSystem.String));
+
+        var saveManager = module.GetType("SaveGameManager");
+        var gameController = module.GetType("GameController");
+        var optionsManager = module.GetType("OptionsManager");
+        var optionsData = module.GetType("OptionsSaveGameData");
+        var videoData = module.GetType("VideoOptionsSaveGameData");
+        if (saveManager == null || gameController == null || optionsManager == null ||
+            optionsData == null || videoData == null)
+        {
+            Console.Error.WriteLine("options-persist: expected game types not found");
+            return 1;
+        }
+
+        var getSavePath = saveManager.Methods.FirstOrDefault(
+            m => m.Name == "GetSavegamePath" && m.Parameters.Count == 1);
+        var getReadPath = saveManager.Methods.FirstOrDefault(
+            m => m.Name == "GetSavegameReadPath" && m.Parameters.Count == 1);
+        var getInstance = gameController.Methods.FirstOrDefault(
+            m => m.Name == "get_Instance" && m.IsStatic && m.Parameters.Count == 0);
+        var gcOptionsField = gameController.Fields.FirstOrDefault(f => f.Name == "OptionsManager");
+        var optionsField = optionsManager.Fields.FirstOrDefault(f => f.Name == "OptionsData");
+        var videoField = optionsManager.Fields.FirstOrDefault(f => f.Name == "VideoOptionsData");
+        var saveOptionsMethod = saveManager.Methods.FirstOrDefault(m => m.Name == "SaveOptions" && m.Parameters.Count == 0);
+        var loadOptionsMethod = saveManager.Methods.FirstOrDefault(m => m.Name == "LoadOptions" && m.Parameters.Count == 0);
+        var saveVideoMethod = saveManager.Methods.FirstOrDefault(m => m.Name == "SaveVideoOptions" && m.Parameters.Count == 0);
+        var loadVideoMethod = saveManager.Methods.FirstOrDefault(m => m.Name == "LoadVideoOptions" && m.Parameters.Count == 0);
+        if (getSavePath == null || getReadPath == null || getInstance == null ||
+            gcOptionsField == null || optionsField == null || videoField == null ||
+            saveOptionsMethod == null || loadOptionsMethod == null ||
+            saveVideoMethod == null || loadVideoMethod == null)
+        {
+            Console.Error.WriteLine("options-persist: expected SaveGameManager members not found");
+            return 1;
+        }
+
+        EmitOptionsSave(saveOptionsMethod, "Settings.bin", getSavePath, getInstance, gcOptionsField,
+                        optionsField, saveRef);
+        EmitOptionsLoad(loadOptionsMethod, "Settings.bin", getReadPath, getInstance, gcOptionsField,
+                        optionsField, optionsData, loadRef);
+        EmitOptionsSave(saveVideoMethod, "VideoSettings.bin", getSavePath, getInstance, gcOptionsField,
+                        videoField, saveRef);
+        EmitOptionsLoad(loadVideoMethod, "VideoSettings.bin", getReadPath, getInstance, gcOptionsField,
+                        videoField, videoData, loadRef);
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        return 0;
+    }
+
+    private static void EmitOptionsSave(MethodDefinition method, string fileName,
+        MethodDefinition getSavePath, MethodDefinition getInstance, FieldDefinition gcOptionsField,
+        FieldDefinition dataField, MethodReference saveRef)
+    {
+        var body = new MethodBody(method);
+        method.Body = body;
+        body.InitLocals = false;
+        var il = body.Instructions;
+        il.Add(Instruction.Create(OpCodes.Ldarg_0));
+        il.Add(Instruction.Create(OpCodes.Ldstr, fileName));
+        il.Add(Instruction.Create(OpCodes.Call, getSavePath));
+        il.Add(Instruction.Create(OpCodes.Call, getInstance));
+        il.Add(Instruction.Create(OpCodes.Ldfld, gcOptionsField));
+        il.Add(Instruction.Create(OpCodes.Ldfld, dataField));
+        il.Add(Instruction.Create(OpCodes.Call, saveRef));
+        il.Add(Instruction.Create(OpCodes.Pop));
+        il.Add(Instruction.Create(OpCodes.Ret));
+        Console.WriteLine($"options-persist {method.Name} -> BinaryFormatter {fileName}");
+    }
+
+    private static void EmitOptionsLoad(MethodDefinition method, string fileName,
+        MethodDefinition getReadPath, MethodDefinition getInstance, FieldDefinition gcOptionsField,
+        FieldDefinition dataField, TypeDefinition dataType, MethodReference loadRef)
+    {
+        var body = new MethodBody(method);
+        method.Body = body;
+        body.InitLocals = true;
+        var local = new VariableDefinition(method.Module.TypeSystem.Object);
+        body.Variables.Add(local);
+
+        var il = body.Instructions;
+        var assign = Instruction.Create(OpCodes.Nop);
+        il.Add(Instruction.Create(OpCodes.Ldarg_0));
+        il.Add(Instruction.Create(OpCodes.Ldstr, fileName));
+        il.Add(Instruction.Create(OpCodes.Call, getReadPath));
+        il.Add(Instruction.Create(OpCodes.Call, loadRef));
+        il.Add(Instruction.Create(OpCodes.Stloc, local));
+        il.Add(Instruction.Create(OpCodes.Ldloc, local));
+        il.Add(Instruction.Create(OpCodes.Brtrue, assign));
+        il.Add(Instruction.Create(OpCodes.Ldc_I4_0));
+        il.Add(Instruction.Create(OpCodes.Ret));
+        il.Add(assign);
+        il.Add(Instruction.Create(OpCodes.Call, getInstance));
+        il.Add(Instruction.Create(OpCodes.Ldfld, gcOptionsField));
+        il.Add(Instruction.Create(OpCodes.Ldloc, local));
+        il.Add(Instruction.Create(OpCodes.Castclass, dataType));
+        il.Add(Instruction.Create(OpCodes.Stfld, dataField));
+        il.Add(Instruction.Create(OpCodes.Ldc_I4_1));
+        il.Add(Instruction.Create(OpCodes.Ret));
+        Console.WriteLine($"options-persist {method.Name} -> BinaryFormatter {fileName}");
+    }
+
     private static int RetConcat(string[] args)
     {
         if (args.Length < 4)

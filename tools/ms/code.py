@@ -101,24 +101,6 @@ def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
             "--then", "ScriptNode::get_ScriptOwner",
             "--then", "UnityEngine.Component::get_gameObject",
         ]),
-        # `new XmlSerializer(typeof(...))` builds its serializer with System.Reflection.Emit,
-        # which IL2CPP does not implement ("Unsupported internal call for IL2CPP:
-        # AssemblyBuilder::basic_init"). The game constructs it *outside* its own try/catch, so
-        # OptionsManager.InitOptions -> SaveGameManager.LoadOptions threw straight out of
-        # GameController.Awake and the boot never reloaded MainMenu (device log 2026-11-14).
-        # Settings are not POC scope: report "nothing saved" and let the defaults apply.
-        ("options-load-off", [
-            "method-return", "--method", "SaveGameManager::LoadOptions", "--value", "false",
-        ]),
-        ("video-options-load-off", [
-            "method-return", "--method", "SaveGameManager::LoadVideoOptions", "--value", "false",
-        ]),
-        ("options-save-off", [
-            "method-return", "--method", "SaveGameManager::SaveOptions",
-        ]),
-        ("video-options-save-off", [
-            "method-return", "--method", "SaveGameManager::SaveVideoOptions",
-        ]),
         # The PC save layout is `Environment.GetFolderPath(Personal)/My Games/...` (on PSP2 that
         # resolves under the read-only /app0 image) with a relative fallback (the read-only CWD).
         # Both fail on device: `InitSavegames exception: FileNotFoundException` then
@@ -137,6 +119,13 @@ def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
         ]),
         ("legacy-save-migration-off", [
             "method-return", "--method", "SaveGameManager::DetectAndMoveLegacySaves",
+        ]),
+        # `new XmlSerializer(typeof(...))` builds its serializer with System.Reflection.Emit,
+        # which IL2CPP does not implement. The options data classes are plain [Serializable]
+        # field bags, so replace the four XmlSerializer methods with BinaryFormatter calls
+        # through MS.Vita.OptionsCompat (the same serializer that already round-trips saves).
+        ("options-persist", [
+            "options-persist",
         ]),
         ("rewired-drop", None),  # built below (variable argument list)
     ]
@@ -193,6 +182,8 @@ def _verify_rewired_surface(out: Path) -> bool:
             shutil.copy2(src, check / f"{new}.dll")
     if (out / "Rewired_Core.dll").is_file():
         shutil.copy2(out / "Rewired_Core.dll", check / "Rewired_Core.dll")
+    if (out / "MS.Vita.Boot.dll").is_file():
+        shutil.copy2(out / "MS.Vita.Boot.dll", check / "MS.Vita.Boot.dll")
     if (out / f"{C.REWIRED_WINDOWS}.dll").is_file():
         shutil.copy2(out / f"{C.REWIRED_WINDOWS}.dll", check / f"{C.REWIRED_WINDOWS}.dll")
 
