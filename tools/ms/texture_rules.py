@@ -88,15 +88,99 @@ _BACKGROUND_TEXTURES = {"atlas0_2.png", "atlas0_8.png", "atlas0_20.png"}
 # Splash-only art. The engine draws these before the first scene; the POC does not need them
 # at detail resolution, and the Unity splash bug is tracked separately.
 _SPLASH_TEXTURES = {"MoiRaiLogo.png", "T17 Logo New.png", "LegalLines.png"}
+# Text/UI and the protagonist keep 32-bit color: 4-bit alpha/color is visible on font edges and
+# the always-on-screen character, and these sheets are small (2 MB or less at native size).
+_RGBA32_KEEP = {"atlas0_12.png", "atlas0_23.png"}
+
+
+def _format_map() -> dict[str, tuple[int, int, int | None]]:
+    """Optional per-texture override: ``name=format[:compression][@maxSize],...``.
+
+    Used by the format-matrix experiment (RGBA4444 / ETC2 / PVRTC); the normal build leaves
+    it unset and every texture uses the RGBA32 detail/default rule.
+    """
+    import os
+    raw = os.environ.get("MS_TEXTURE_FORMAT_MAP", "").strip()
+    result: dict[str, tuple[int, int, int | None]] = {}
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        name, spec = part.split("=", 1)
+        max_size: int | None = None
+        if "@" in spec:
+            spec, max_text = spec.rsplit("@", 1)
+            max_size = int(max_text)
+        compression = 0
+        if ":" in spec:
+            fmt_text, compression_text = spec.split(":", 1)
+            fmt = int(fmt_text)
+            compression = int(compression_text)
+        else:
+            fmt = int(spec)
+        result[name.strip()] = (fmt, compression, max_size)
+    return result
+
+
+def _detail_backgrounds() -> bool:
+    import os
+    return os.environ.get("MS_TEXTURE_DETAIL_BACKGROUNDS", "0") == "1"
+
+
+def _detail_min() -> int:
+    """Only atlases at least this large take the detail format (small sheets stay RGBA32)."""
+    import os
+    try:
+        return int(os.environ.get("MS_TEXTURE_DETAIL_MIN", "1024") or 1024)
+    except ValueError:
+        return 1024
+
+
+def _format_for(png_name: str) -> tuple[int, int, int | None]:
+    override = _format_map().get(png_name)
+    if override is not None:
+        return override
+    base = _max_size()
+    if png_name in _SPLASH_TEXTURES:
+        return RGBA32, UNCOMPRESSED, base
+    if png_name in _BACKGROUND_TEXTURES and not _detail_backgrounds():
+        return RGBA32, UNCOMPRESSED, base
+    if png_name.startswith("atlas0"):
+        import os
+        try:
+            fmt = int(os.environ.get("MS_TEXTURE_FORMAT_DETAIL", str(RGBA32)) or RGBA32)
+            compression = int(os.environ.get("MS_TEXTURE_COMPRESSION_DETAIL", "0") or 0)
+        except ValueError:
+            fmt, compression = RGBA32, UNCOMPRESSED
+        return fmt, compression, max(base, _detail_size())
+    return RGBA32, UNCOMPRESSED, base
 
 
 def _cap_for(png_name: str) -> int:
-    base = _max_size()
-    if png_name in _BACKGROUND_TEXTURES or png_name in _SPLASH_TEXTURES:
-        return base
-    if png_name.startswith("atlas0"):
-        return max(base, _detail_size())
-    return base
+    _fmt, _comp, cap = _format_for(png_name)
+    return cap if cap is not None else _max_size()
+
+
+def _apply_render_textures(project: Path) -> None:
+    """Point-filter the pixel-camera render texture.
+
+    ``MaxResolution.renderTexture`` shipped with bilinear filtering. The game renders the pixel
+    camera into a 400x240 (at 480x272) or 800x480 (at 960x544) texture and the final quad scales
+    it to the panel; bilinear sampling at that 1.2x step is the softness/seam source. The
+    MinResolution texture is already Point.
+    """
+    changed = 0
+    for rt in sorted((project / "Assets").rglob("*.renderTexture")):
+        text = rt.read_text(encoding="utf-8", errors="surrogateescape")
+        if "m_Name: MaxResolution" not in text:
+            continue
+        if "m_FilterMode: 1" not in text:
+            _log(f"{rt.name}: MaxResolution filter is already {text.count('m_FilterMode: 0')} point")
+            continue
+        rt.write_text(text.replace("m_FilterMode: 1", "m_FilterMode: 0"),
+                      encoding="utf-8", errors="surrogateescape")
+        changed += 1
+    _log(f"pixel-camera render texture: {changed} MaxResolution filter(s) -> Point")
 
 
 def apply(project: Path) -> bool:
@@ -122,6 +206,9 @@ def apply(project: Path) -> bool:
             continue
         width, height = size
         png_name = meta.name[: -len(".meta")]
+        fmt, compression, _ = _format_for(png_name)
+        if fmt != RGBA32 and (png_name in _RGBA32_KEEP or max(width, height) < _detail_min()):
+            fmt, compression = RGBA32, UNCOMPRESSED
         cap = _cap_for(png_name)
         if cap > _max_size():
             detailed += 1
@@ -141,8 +228,8 @@ def apply(project: Path) -> bool:
             "    buildTarget: PSP2\n"
             f"    maxTextureSize: {max_size}\n"
             "    resizeAlgorithm: 0\n"
-            f"    textureFormat: {RGBA32}\n"
-            f"    textureCompression: {UNCOMPRESSED}\n"
+            f"    textureFormat: {fmt}\n"
+            f"    textureCompression: {compression}\n"
             "    compressionQuality: 50\n"
             "    crunchedCompression: 0\n"
             "    allowsAlphaSplitting: 0\n"
@@ -169,4 +256,5 @@ def apply(project: Path) -> bool:
     if textures == 0:
         _log("no TextureImporter .meta files found; the player would ship desktop formats")
         return False
+    _apply_render_textures(project)
     return True

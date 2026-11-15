@@ -629,10 +629,71 @@ namespace MS.Vita
                 int visible = 0;
                 for (int i = 0; i < renderers.Length; i++) if (renderers[i].isVisible) visible++;
                 BootLog.Log("renderers=" + renderers.Length + " visible=" + visible);
+                BootLog.Log("  pixelcam: " + PixelCameraInfo());
             }
             catch (Exception e)
             {
                 BootLog.Log("camera probe failed: " + e.GetType().Name + ": " + e.Message);
+            }
+        }
+
+        /// <summary>
+        /// Read-only view of the pixel-camera compositor: the blur amount, the quad alphas/scales
+        /// and the render-texture filter. Seams/dimness on device are diagnosed from these values.
+        /// </summary>
+        private static string PixelCameraInfo()
+        {
+            try
+            {
+                Type type = FindType("PixelCamera2D");
+                if (type == null) return "<no-type>";
+                UnityEngine.Object camera = UnityEngine.Object.FindObjectOfType(type);
+                if (camera == null) return "<no-instance>";
+
+                object blur = type.GetField("currentBlur", AnyMember)?.GetValue(camera);
+                var text = new StringBuilder("blur=" + (blur == null ? "?" : blur.ToString()));
+
+                var quads = type.GetField("quads", AnyMember)?.GetValue(camera) as IList;
+                if (quads != null)
+                {
+                    text.Append(" quads=").Append(quads.Count);
+                    for (int i = 0; i < quads.Count; i++)
+                    {
+                        var renderer = quads[i] as Renderer;
+                        if (renderer == null) continue;
+                        Material material = renderer.sharedMaterial;
+                        Color color = material == null ? Color.magenta : material.color;
+                        Vector3 scale = renderer.transform.localScale;
+                        text.Append(" q").Append(i)
+                            .Append("=a").Append(color.a.ToString("0.00"))
+                            .Append(",r").Append(color.r.ToString("0.00"))
+                            .Append(",s").Append(scale.x.ToString("0.00"));
+                    }
+                }
+
+                var final = type.GetField("FinalCamRect", AnyMember)?.GetValue(camera) as Renderer;
+                if (final != null)
+                {
+                    Material material = final.sharedMaterial;
+                    Color color = material == null ? Color.magenta : material.color;
+                    Vector3 scale = final.transform.localScale;
+                    text.Append(" final=a").Append(color.a.ToString("0.00"))
+                        .Append(",r").Append(color.r.ToString("0.00"))
+                        .Append(",s").Append(scale.x.ToString("0.00"));
+                }
+
+                var target = type.GetField("SecondRenderTexture", AnyMember)?.GetValue(camera)
+                    as RenderTexture;
+                if (target != null)
+                {
+                    text.Append(" rt=").Append(target.width).Append("x").Append(target.height)
+                        .Append(" filter=").Append(target.filterMode);
+                }
+                return text.ToString();
+            }
+            catch (Exception e)
+            {
+                return "probe-failed:" + e.GetType().Name + ": " + e.Message;
             }
         }
 
