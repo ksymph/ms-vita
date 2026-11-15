@@ -22,7 +22,7 @@ Shader "16bitMonsters/AdditiveVertexColor"
             "RenderType" = "Transparent"
         }
 
-        Blend SrcAlpha One
+        Blend One OneMinusSrcColor
         Cull Off
         Lighting Off
         ZWrite Off

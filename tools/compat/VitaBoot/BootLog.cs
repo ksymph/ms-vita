@@ -630,6 +630,7 @@ namespace MS.Vita
                 for (int i = 0; i < renderers.Length; i++) if (renderers[i].isVisible) visible++;
                 BootLog.Log("renderers=" + renderers.Length + " visible=" + visible);
                 BootLog.Log("  pixelcam: " + PixelCameraInfo());
+                BootLog.Log("  lights: " + LightInfo());
             }
             catch (Exception e)
             {
@@ -688,6 +689,64 @@ namespace MS.Vita
                 {
                     text.Append(" rt=").Append(target.width).Append("x").Append(target.height)
                         .Append(" filter=").Append(target.filterMode);
+                }
+                return text.ToString();
+            }
+            catch (Exception e)
+            {
+                return "probe-failed:" + e.GetType().Name + ": " + e.Message;
+            }
+        }
+
+        /// <summary>
+        /// Read-only summary of the LightAffectedObject tint path. The game multiplies the
+        /// sprite vertex colour by AffectedColor; if the room lights are missing on device, every
+        /// lit tree/enemy stays at the dark initial value while the unlit ground looks normal.
+        /// </summary>
+        private static string LightInfo()
+        {
+            try
+            {
+                Type type = FindType("LightAffectedObject");
+                if (type == null) return "<no-type>";
+                UnityEngine.Object[] objects = UnityEngine.Object.FindObjectsOfType(type);
+                var text = new StringBuilder("count=" + objects.Length);
+
+                Type spriteType = FindType("tk2dBaseSprite");
+                var affectedProperty = type.GetProperty("AffectedColor", AnyMember);
+                int shown = 0;
+                for (int i = 0; i < objects.Length && shown < 6; i++)
+                {
+                    var component = objects[i] as Component;
+                    if (component == null) continue;
+                    Color affected = Color.magenta;
+                    if (affectedProperty != null)
+                    {
+                        object value = affectedProperty.GetValue(objects[i], null);
+                        if (value is Color) affected = (Color)value;
+                    }
+                    Color sprite = Color.magenta;
+                    if (spriteType != null)
+                    {
+                        Component spriteComponent = component.GetComponent(spriteType);
+                        if (spriteComponent != null)
+                        {
+                            var colorProperty = spriteType.GetProperty("color", AnyMember);
+                            if (colorProperty != null)
+                            {
+                                object value = colorProperty.GetValue(spriteComponent, null);
+                                if (value is Color) sprite = (Color)value;
+                            }
+                        }
+                    }
+                    text.Append(" L").Append(i)
+                        .Append("=sprite(").Append(sprite.r.ToString("0.00")).Append(",")
+                        .Append(sprite.g.ToString("0.00")).Append(",")
+                        .Append(sprite.b.ToString("0.00")).Append(")")
+                        .Append("/aff(").Append(affected.r.ToString("0.00")).Append(",")
+                        .Append(affected.g.ToString("0.00")).Append(",")
+                        .Append(affected.b.ToString("0.00")).Append(")");
+                    shown++;
                 }
                 return text.ToString();
             }

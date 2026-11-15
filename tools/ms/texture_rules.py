@@ -33,9 +33,11 @@ import re
 import struct
 from pathlib import Path
 
-# TextureImporterFormat.RGBA32 / TextureImporterCompression.Uncompressed, as written into a
-# .meta. PVRTC is deliberately not used: the PSP2 player build converts it to DXT5 (see above).
+# TextureImporterFormat.RGBA32 / RGBA4444 and TextureImporterCompression.Uncompressed, as
+# written into a .meta. PVRTC/ETC2 are deliberately not used: the PSP2 player build converts
+# both to DXT5 (see above and the format-matrix build).
 RGBA32 = 4
+RGBA4444 = 13
 UNCOMPRESSED = 0
 
 _PLATFORM_BLOCK_RE = re.compile(
@@ -76,14 +78,13 @@ def _detail_size() -> int:
     """Cap for the sprite/monster/UI atlases that carry the game's visible detail."""
     import os
     try:
-        return int(os.environ.get("MS_TEXTURE_MAX_DETAIL", "1024") or 1024)
+        return int(os.environ.get("MS_TEXTURE_MAX_DETAIL", "2048") or 2048)
     except ValueError:
-        return 1024
+        return 2048
 
 
-# Full-screen background sheets stay at the base cap for the first graphics pass: they are
-# tiled and their detail is less visible than the characters, and those three 2048x2048 sheets
-# would add ~9 MB on their own. Raise them after device memory is measured.
+# Background sheets are the exception: native 2048 RGBA4444 backgrounds rendered black and
+# intermittently hung the additive MainMenu load. They stay RGBA32 at 1024.
 _BACKGROUND_TEXTURES = {"atlas0_2.png", "atlas0_8.png", "atlas0_20.png"}
 # Splash-only art. The engine draws these before the first scene; the POC does not need them
 # at detail resolution, and the Unity splash bug is tracked separately.
@@ -157,10 +158,10 @@ def _format_for(png_name: str) -> tuple[int, int, int | None]:
     if png_name.startswith("atlas0"):
         import os
         try:
-            fmt = int(os.environ.get("MS_TEXTURE_FORMAT_DETAIL", str(RGBA32)) or RGBA32)
+            fmt = int(os.environ.get("MS_TEXTURE_FORMAT_DETAIL", str(RGBA4444)) or RGBA4444)
             compression = int(os.environ.get("MS_TEXTURE_COMPRESSION_DETAIL", "0") or 0)
         except ValueError:
-            fmt, compression = RGBA32, UNCOMPRESSED
+            fmt, compression = RGBA4444, UNCOMPRESSED
         return fmt, compression, max(base, _detail_size())
     return RGBA32, UNCOMPRESSED, base
 

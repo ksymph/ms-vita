@@ -17,8 +17,21 @@ by `tools/ms/shader_rules.py` from the `project` stage, and a real PSP2 build no
 | `16bitMonsters/AdditiveVertexColor` | `_MainTex ("Base (RGB) Trans (A)")` | 1 / 1 | `IgnoreProjector=true`, `Queue=Transparent` |
 | `tk2d/BlendVertexColor` | `_MainTex ("Base (RGB) Trans (A)")` | 1 / 1 | `IgnoreProjector=true`, `Queue=Transparent` |
 
-All three: `Cull Off`, `Lighting Off`, `ZTest LEqual`, no fog, no keywords, no properties other
-than `_MainTex`. Materials using them carry `m_CustomRenderQueue: 3000` (Transparent).
+All three: `Cull Off`, `Lighting Off`, `ZTest LEqual`, no fog, no keywords, only `_MainTex`
+(plus the optional `_Color` tint). Materials using them carry `m_CustomRenderQueue: 3000`
+(Transparent).
+
+The shipped blend state is **premultiplied**:
+
+| Shader | Blend |
+|---|---|
+| `16bitMonsters/BlendVertexColor` | `One OneMinusSrcAlpha` |
+| `tk2d/BlendVertexColor` | `One OneMinusSrcAlpha` |
+| `16bitMonsters/AdditiveVertexColor` | `One OneMinusSrcColor` |
+
+The sources originally used `SrcAlpha OneMinusSrcAlpha` / `SrcAlpha One`; that double-multiplied
+atlas alpha on semi-transparent pixels and made trees/UI/soft sprites dim while opaque ground
+looked normal. The current sources match the shipped `Shader` state.
 
 Usage in `MainMenu`: `16bitMonsters/BlendVertexColor` ×112 renderers,
 `tk2d/BlendVertexColor` ×9, `Legacy Shaders/Particles/Alpha Blended` ×1.
@@ -27,8 +40,8 @@ The only difference between the two `16bitMonsters` variants is the blend:
 
 | Shader | Blend |
 |---|---|
-| `BlendVertexColor` | `SrcAlpha OneMinusSrcAlpha` |
-| `AdditiveVertexColor` | `SrcAlpha One` |
+| `BlendVertexColor` | `One OneMinusSrcAlpha` |
+| `AdditiveVertexColor` | `One OneMinusSrcColor` |
 
 `tk2d/BlendVertexColor` is tk2d's stock sprite shader and has the same shape (alpha blended,
 vertex colour multiplied). The only runtime `Shader.Find` in the game's managed code is

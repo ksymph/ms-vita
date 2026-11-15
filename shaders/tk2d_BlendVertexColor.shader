@@ -26,7 +26,7 @@ Shader "tk2d/BlendVertexColor"
             "RenderType" = "Transparent"
         }
 
-        Blend SrcAlpha OneMinusSrcAlpha
+        Blend One OneMinusSrcAlpha
         Cull Off
         Lighting Off
         ZWrite Off
