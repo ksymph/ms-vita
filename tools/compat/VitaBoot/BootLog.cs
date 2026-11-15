@@ -228,6 +228,8 @@ namespace MS.Vita
         private float _next;
         private int _frames;
         private bool _probeStarted;
+        private static BootHeartbeat _instance;
+        private static bool _unloading;
 
         // One settled probe (summary + PNG) per gameplay scene; the bootstrap pair is covered by
         // the one-shot title probe below.
@@ -238,6 +240,7 @@ namespace MS.Vita
 
         private void Start()
         {
+            _instance = this;
             UnityEngine.SceneManagement.SceneManager.sceneLoaded += OnSceneLoaded;
         }
 
@@ -282,7 +285,76 @@ namespace MS.Vita
                 BootLog.Log("scene[" + name + "] settled probe failed: " + e.GetType().Name);
             }
             Frame("scene-" + Sanitize(name), ProbeCols, ProbeRows);
+            // Unity only unloads assets referenced by the previous scene on a Single-mode load;
+            // additive scene changes (this game always loads levels additively) keep them
+            // resident. The title/intro atlases are several MB.
+            RequestUnload("scene " + name);
         }
+
+        /// <summary>
+        /// Start an unused-asset unload unless one is already running. Safe to call from a
+        /// state transition: Unity only frees objects nothing references, which are reloaded
+        /// on demand if the game asks for them again.
+        /// </summary>
+        internal static void RequestUnload(string why)
+        {
+            if (_instance == null || _unloading) return;
+            _instance.StartCoroutine(UnloadUnused(why));
+        }
+
+        private static System.Collections.IEnumerator UnloadUnused(string why)
+        {
+            _unloading = true;
+            long before = MemoryAllocatedMb();
+            BootLog.Log("memory: unloading unused assets (" + why + ") alloc=" + before + "MB");
+            AsyncOperation operation = null;
+            try
+            {
+                operation = Resources.UnloadUnusedAssets();
+            }
+            catch (Exception e)
+            {
+                BootLog.Log("memory: unload failed (" + why + "): " + e.GetType().Name);
+                _unloading = false;
+                yield break;
+            }
+            while (operation != null && !operation.isDone) yield return null;
+            try
+            {
+                GC.Collect();
+            }
+            catch (Exception)
+            {
+            }
+            BootLog.Log("memory: unloaded (" + why + ") alloc=" + before + "MB -> " +
+                        MemoryAllocatedMb() + "MB");
+            _unloading = false;
+        }
+
+        internal static long MemoryAllocatedMb()
+        {
+            try
+            {
+                return UnityEngine.Profiling.Profiler.GetTotalAllocatedMemoryLong() / (1024 * 1024);
+            }
+            catch (Exception)
+            {
+                return -1;
+            }
+        }
+
+        internal static long MemoryReservedMb()
+        {
+            try
+            {
+                return UnityEngine.Profiling.Profiler.GetTotalReservedMemoryLong() / (1024 * 1024);
+            }
+            catch (Exception)
+            {
+                return -1;
+            }
+        }
+
 
         private static string Sanitize(string name)
         {
@@ -335,12 +407,12 @@ namespace MS.Vita
             }
         }
 
-        private const System.Reflection.BindingFlags AnyMember =
+        internal const System.Reflection.BindingFlags AnyMember =
             System.Reflection.BindingFlags.Instance |
             System.Reflection.BindingFlags.Public |
             System.Reflection.BindingFlags.NonPublic;
 
-        private static Type FindType(string name)
+        internal static Type FindType(string name)
         {
             try
             {
@@ -434,6 +506,14 @@ namespace MS.Vita
                 _probeStarted = true;
                 StartCoroutine(Probe());
             }
+
+            // Replace the game's AudioMixer crossfade (the PSP2 backend does not apply the
+            // mixer volume parameters, so the old BGM kept playing over the new one) and
+            // release unused assets when the player returns from combat or the pause menu
+            // (the app has no memory to spare for the menu's monster/summary atlases).
+            AudioCompat.Tick();
+            if (_frames % 30 == 0) MemoryCompat.Tick(GameStateName());
+
             bool due = Time.unscaledTime >= _next || _frames % IntervalFrames == 0;
             if (!due) return;
             _next = Time.unscaledTime + (float)IntervalSeconds;
@@ -443,7 +523,9 @@ namespace MS.Vita
                         " real=" + Time.realtimeSinceStartup.ToString("0.0") + "s" +
                         " dt=" + Time.deltaTime.ToString("0.000") +
                         " scene='" + UnityEngine.SceneManagement.SceneManager.GetActiveScene().name + "'" +
-                        " heap=" + (GC.GetTotalMemory(false) / (1024 * 1024)) + "MB");
+                        " heap=" + (GC.GetTotalMemory(false) / (1024 * 1024)) + "MB" +
+                        " alloc=" + MemoryAllocatedMb() + "MB" +
+                        " reserved=" + MemoryReservedMb() + "MB");
         }
 
         private System.Collections.IEnumerator Probe()
@@ -618,6 +700,188 @@ namespace MS.Vita
         private static int Luminance(Color32 color)
         {
             return (color.r * 30 + color.g * 59 + color.b * 11) / 100;
+        }
+    }
+
+    /// <summary>
+    /// Crossfade the game's two BGM AudioSources without the AudioMixer.
+    ///
+    /// `AudioController` keeps two sources and fades them with
+    /// `mixer.SetFloat("Volume1"/"Volume2", dB)`. The PSP2 audio backend does not apply those
+    /// mixer parameters, so the source that should fade out keeps playing at full volume:
+    /// after a battle the combat theme kept playing on top of the exploration theme. This
+    /// mirrors the same linear crossfade/fade-out into `AudioSource.volume`, which the backend
+    /// does honour, and leaves the mixers alone. The game never writes `AudioSource.volume`
+    /// itself, so there is nothing to fight over.
+    /// </summary>
+    internal static class AudioCompat
+    {
+        private static bool _failed;
+        private static int _frames;
+        private static Type _type;
+        private static UnityEngine.Object _instance;
+        private static System.Reflection.FieldInfo _primary;
+        private static System.Reflection.FieldInfo _secondary;
+        private static System.Reflection.FieldInfo _isPrimary;
+        private static System.Reflection.FieldInfo _isCrossFading;
+        private static System.Reflection.FieldInfo _isFadingOut;
+        private static System.Reflection.FieldInfo _timer;
+        private static System.Reflection.FieldInfo _duration;
+        private static System.Reflection.FieldInfo _primaryMax;
+        private static System.Reflection.FieldInfo _secondaryMax;
+        private static System.Reflection.PropertyInfo _isSilent;
+        private static bool _lastPrimary;
+        private static string _lastClip = "";
+
+        internal static void Tick()
+        {
+            if (_failed) return;
+            if ((++_frames & 1) != 0) return;   // 30 Hz is plenty for a 0.5-2 s fade
+            try
+            {
+                if (_instance == null) Resolve();
+                if (_instance == null) return;
+
+                bool primary = (bool)_isPrimary.GetValue(_instance);
+                bool crossFading = (bool)_isCrossFading.GetValue(_instance);
+                bool fadingOut = (bool)_isFadingOut.GetValue(_instance);
+                bool silent = _isSilent != null && (bool)_isSilent.GetValue(_instance, null);
+
+                AudioSource first = _primary.GetValue(_instance) as AudioSource;
+                AudioSource second = _secondary.GetValue(_instance) as AudioSource;
+                if (first == null || second == null) return;
+
+                float maxFirst = (float)_primaryMax.GetValue(_instance);
+                float maxSecond = (float)_secondaryMax.GetValue(_instance);
+                float progress = 1f;
+                if (crossFading || fadingOut)
+                {
+                    float duration = (float)_duration.GetValue(_instance);
+                    float elapsed = (float)_timer.GetValue(_instance);
+                    progress = duration <= 0.0001f ? 1f : Mathf.Clamp01(elapsed / duration);
+                }
+
+                float firstVolume;
+                float secondVolume;
+                if (fadingOut || silent)
+                {
+                    // FadeOutBGM fades the *primary* source out; the other one is already silent.
+                    float level = silent ? 0f : 1f - progress;
+                    firstVolume = primary ? maxFirst * level : 0f;
+                    secondVolume = primary ? 0f : maxSecond * level;
+                }
+                else if (crossFading)
+                {
+                    firstVolume = primary ? maxFirst * progress : maxFirst * (1f - progress);
+                    secondVolume = primary ? maxSecond * (1f - progress) : maxSecond * progress;
+                }
+                else
+                {
+                    firstVolume = primary ? maxFirst : 0f;
+                    secondVolume = primary ? 0f : maxSecond;
+                }
+
+                Set(first, firstVolume);
+                Set(second, secondVolume);
+
+                AudioSource active = primary ? first : second;
+                string clip = active.clip == null ? "<none>" : active.clip.name;
+                if (primary != _lastPrimary || clip != _lastClip)
+                {
+                    _lastPrimary = primary;
+                    _lastClip = clip;
+                    BootLog.Log("audio: active BGM source=" + (primary ? "primary" : "secondary") +
+                                " clip='" + clip + "'");
+                }
+            }
+            catch (Exception e)
+            {
+                _failed = true;
+                BootLog.Log("audio compat disabled: " + e.GetType().Name + ": " + e.Message);
+            }
+        }
+
+        private static void Set(AudioSource source, float volume)
+        {
+            if (Mathf.Abs(source.volume - volume) > 0.001f) source.volume = volume;
+        }
+
+        private static void Resolve()
+        {
+            if (_type == null)
+            {
+                _type = BootHeartbeat.FindType("AudioController");
+                if (_type == null) return;
+                _primary = _type.GetField("audioSourcePrimary", BootHeartbeat.AnyMember);
+                _secondary = _type.GetField("audioSourceSecondary", BootHeartbeat.AnyMember);
+                _isPrimary = _type.GetField("isPrimaryPlaying", BootHeartbeat.AnyMember);
+                _isCrossFading = _type.GetField("isCrossFading", BootHeartbeat.AnyMember);
+                _isFadingOut = _type.GetField("isFadingOut", BootHeartbeat.AnyMember);
+                _timer = _type.GetField("crossFadeTimer", BootHeartbeat.AnyMember);
+                _duration = _type.GetField("crossFadeDuration", BootHeartbeat.AnyMember);
+                _primaryMax = _type.GetField("primaryMaxVolume", BootHeartbeat.AnyMember);
+                _secondaryMax = _type.GetField("secondaryMaxVolume", BootHeartbeat.AnyMember);
+                _isSilent = _type.GetProperty("IsSilent", BootHeartbeat.AnyMember);
+                if (_primary == null || _secondary == null || _isPrimary == null ||
+                    _isCrossFading == null || _isFadingOut == null || _timer == null ||
+                    _duration == null || _primaryMax == null || _secondaryMax == null)
+                {
+                    throw new MissingMemberException("AudioController fields changed");
+                }
+            }
+            _instance = UnityEngine.Object.FindObjectOfType(_type);
+        }
+    }
+
+    /// <summary>
+    /// Release unused assets at safe points. This game loads every level additively, so Unity
+    /// never runs its Single-mode cleanup, and it never calls `Resources.UnloadUnusedAssets`
+    /// itself. After a battle, the combat UI/effects and their atlases stay resident; the
+    /// pause menu then has no headroom left and the Boehm heap cannot expand (device crash
+    /// dump: `psp2_get_mem` → `bkpt` from `GC_expand_hp_inner`). The title and intro scenes'
+    /// atlases are freed the same way.
+    /// </summary>
+    internal static class MemoryCompat
+    {
+        private static string _lastState = "";
+        private static int _ticksInMenu;
+
+        internal static void Tick(string state)
+        {
+            if (state == null) return;
+            if (state != _lastState)
+            {
+                string previous = _lastState;
+                _lastState = state;
+                _ticksInMenu = 0;
+                // Combat and the pause menu both allocate a lot (monster prefabs, summary
+                // atlases, effects). Free whatever is unreferenced as soon as the game is
+                // back in the world, and again when the menu opens.
+                if (state == "IngameMenu" ||
+                    (state == "Exploring" && (previous == "Combat" || previous == "IngameMenu")))
+                {
+                    BootHeartbeat.RequestUnload("state " + previous + " -> " + state);
+                }
+                return;
+            }
+
+            if (state != "IngameMenu") return;
+
+            // The game never collects while a menu is open, and the pause menu's scrolling
+            // allocates transient menu-item/tooltip objects. Collect every ~2 s (the tick is
+            // sampled at 30 Hz) so the Boehm heap reuses freed blocks instead of expanding
+            // into the memory the app does not have.
+            if (++_ticksInMenu % 4 == 0)
+            {
+                long before = GC.GetTotalMemory(false);
+                GC.Collect();
+                long after = GC.GetTotalMemory(false);
+                if (before - after > 256 * 1024)
+                {
+                    BootLog.Log("memory: menu collect " + (before / (1024 * 1024)) + "MB -> " +
+                                (after / (1024 * 1024)) + "MB");
+                }
+            }
         }
     }
 }

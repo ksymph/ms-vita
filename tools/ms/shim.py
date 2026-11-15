@@ -66,6 +66,9 @@ def reference_args() -> list[str]:
         # Texture2D.EncodeToPNG lives here; the boot sink uses it to dump the framebuffer so a
         # "black screen" can be looked at instead of guessed about.
         tools / "UnityEngine.ImageConversionModule.dll",
+        # AudioSource lives here; the boot sink drives the BGM volume directly because the
+        # PSP2 backend ignores AudioMixer.SetFloat.
+        tools / "UnityEngine.AudioModule.dll",
     ]
     return [f"-r:{path}" for path in refs if path.is_file()]
 
