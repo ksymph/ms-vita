@@ -229,6 +229,13 @@ namespace MS.Vita
         private int _frames;
         private bool _probeStarted;
 
+        // One settled probe (summary + PNG) per gameplay scene; the bootstrap pair is covered by
+        // the one-shot title probe below.
+        private static readonly System.Collections.Generic.HashSet<string> ProbedScenes =
+            new System.Collections.Generic.HashSet<string>();
+
+        private const int SceneProbeFrames = 120;   // ~2 s at 60 fps: transition fade-in is done
+
         private void Start()
         {
             UnityEngine.SceneManagement.SceneManager.sceneLoaded += OnSceneLoaded;
@@ -239,11 +246,184 @@ namespace MS.Vita
             UnityEngine.SceneManagement.SceneManager.sceneLoaded -= OnSceneLoaded;
         }
 
-        private static void OnSceneLoaded(UnityEngine.SceneManagement.Scene scene,
-                                          UnityEngine.SceneManagement.LoadSceneMode mode)
+        private void OnSceneLoaded(UnityEngine.SceneManagement.Scene scene,
+                                   UnityEngine.SceneManagement.LoadSceneMode mode)
         {
             BootLog.Log("scene loaded '" + scene.name + "' (" + mode + ") frame=" + Time.frameCount +
                         " t=" + Time.unscaledTime.ToString("0.0") + "s");
+            SceneSummary(scene, "load");
+            try
+            {
+                DumpCameras(UnityEngine.Object.FindObjectsOfType<Renderer>());
+            }
+            catch (Exception e)
+            {
+                BootLog.Log("scene[" + scene.name + "] camera probe failed: " + e.GetType().Name);
+            }
+
+            // A cutscene/level that loads but draws nothing is indistinguishable from one that
+            // never loaded once the transition fade is up: the music keeps playing in both
+            // cases. A per-scene frame dump answers that question from the log alone.
+            if (scene.name == "MainMenu" || scene.name == "MainScene") return;
+            if (!ProbedScenes.Add(scene.name)) return;
+            StartCoroutine(SceneProbe(scene.name));
+        }
+
+        private System.Collections.IEnumerator SceneProbe(string name)
+        {
+            for (int i = 0; i < SceneProbeFrames; i++) yield return null;
+            yield return new WaitForEndOfFrame();
+            try
+            {
+                SceneSummary(UnityEngine.SceneManagement.SceneManager.GetSceneByName(name), "settled");
+            }
+            catch (Exception e)
+            {
+                BootLog.Log("scene[" + name + "] settled probe failed: " + e.GetType().Name);
+            }
+            Frame("scene-" + Sanitize(name), ProbeCols, ProbeRows);
+        }
+
+        private static string Sanitize(string name)
+        {
+            StringBuilder sb = new StringBuilder(name.Length);
+            for (int i = 0; i < name.Length; i++)
+            {
+                char c = name[i];
+                sb.Append((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                          (c >= '0' && c <= '9') ? c : '-');
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>
+        /// Scene/content/state facts that separate the three "black screen" causes: the scene never
+        /// loaded, the scene loaded but has no map/player/camera, or the transition fade is stuck.
+        /// Everything is read-only reflection; a missing member only costs one log line.
+        /// </summary>
+        private static void SceneSummary(UnityEngine.SceneManagement.Scene scene, string when)
+        {
+            try
+            {
+                StringBuilder sb = new StringBuilder(160);
+                sb.Append("scene[").Append(scene.name).Append("] ").Append(when)
+                  .Append(" active='").Append(UnityEngine.SceneManagement.SceneManager.GetActiveScene().name)
+                  .Append("' loaded=").Append(UnityEngine.SceneManagement.SceneManager.sceneCount)
+                  .Append(" roots=").Append(scene.IsValid() ? scene.GetRootGameObjects().Length : -1)
+                  .Append(" timeScale=").Append(Time.timeScale.ToString("0.00"));
+
+                string[] tags = { "MapSettings", "Player", "IntroScript", "Tilemap", "Tilemap2", "Water", "Teleport" };
+                for (int i = 0; i < tags.Length; i++)
+                {
+                    try
+                    {
+                        sb.Append(' ').Append(tags[i]).Append('=')
+                          .Append(GameObject.FindGameObjectsWithTag(tags[i]).Length);
+                    }
+                    catch (Exception)
+                    {
+                    }
+                }
+                BootLog.Log(sb.ToString());
+
+                BootLog.Log("scene[" + scene.name + "] game=" + GameStateName() +
+                            " player=" + PlayerState() + " overlay=" + OverlayState());
+            }
+            catch (Exception e)
+            {
+                BootLog.Log("scene summary failed: " + e.GetType().Name + ": " + e.Message);
+            }
+        }
+
+        private const System.Reflection.BindingFlags AnyMember =
+            System.Reflection.BindingFlags.Instance |
+            System.Reflection.BindingFlags.Public |
+            System.Reflection.BindingFlags.NonPublic;
+
+        private static Type FindType(string name)
+        {
+            try
+            {
+                var assemblies = AppDomain.CurrentDomain.GetAssemblies();
+                for (int i = 0; i < assemblies.Length; i++)
+                {
+                    Type type = assemblies[i].GetType(name, false);
+                    if (type != null) return type;
+                }
+            }
+            catch (Exception)
+            {
+            }
+            return null;
+        }
+
+        private static string GameStateName()
+        {
+            try
+            {
+                Type type = FindType("GameStateManager");
+                if (type == null) return "<no-type>";
+                UnityEngine.Object manager = UnityEngine.Object.FindObjectOfType(type);
+                if (manager == null) return "<no-instance>";
+                var stateProperty = type.GetProperty("State", AnyMember);
+                object machine = stateProperty == null ? null : stateProperty.GetValue(manager, null);
+                if (machine == null) return "<no-machine>";
+                var currentProperty = machine.GetType().GetProperty("CurrentState", AnyMember);
+                object current = currentProperty == null ? null : currentProperty.GetValue(machine, null);
+                if (current == null) return "<no-state>";
+                var idProperty = current.GetType().GetProperty("ID", AnyMember);
+                object id = idProperty == null ? null : idProperty.GetValue(current, null);
+                return id == null ? "<no-id>" : id.ToString();
+            }
+            catch (Exception e)
+            {
+                return "probe-failed:" + e.GetType().Name;
+            }
+        }
+
+        private static string PlayerState()
+        {
+            try
+            {
+                Type type = FindType("PlayerController");
+                if (type == null) return "<no-type>";
+                Component player = UnityEngine.Object.FindObjectOfType(type) as Component;
+                if (player == null) return "<no-instance>";
+                Vector3 position = player.transform.position;
+                return (player.gameObject.activeInHierarchy ? "active" : "inactive") +
+                       "@" + position.x.ToString("0.0") + "," + position.y.ToString("0.0");
+            }
+            catch (Exception e)
+            {
+                return "probe-failed:" + e.GetType().Name;
+            }
+        }
+
+        /// <summary>
+        /// Alpha of the full-screen fade sprite. A loaded scene behind an overlay stuck at alpha 1
+        /// looks exactly like a scene that never loaded.
+        /// </summary>
+        private static string OverlayState()
+        {
+            try
+            {
+                Type type = FindType("UIController");
+                if (type == null) return "<no-type>";
+                UnityEngine.Object controller = UnityEngine.Object.FindObjectOfType(type);
+                if (controller == null) return "<no-instance>";
+                var field = type.GetField("Overlay", AnyMember);
+                object overlay = field == null ? null : field.GetValue(controller);
+                Component component = overlay as Component;
+                if (component == null) return "<no-overlay>";
+                SpriteRenderer sprite = component.gameObject.GetComponent<SpriteRenderer>();
+                string alpha = sprite == null ? "<no-sprite>"
+                    : sprite.color.a.ToString("0.00");
+                return (component.gameObject.activeInHierarchy ? "shown" : "hidden") + " a=" + alpha;
+            }
+            catch (Exception e)
+            {
+                return "probe-failed:" + e.GetType().Name;
+            }
         }
 
         private void Update()

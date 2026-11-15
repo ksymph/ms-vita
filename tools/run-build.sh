@@ -42,23 +42,45 @@ export MS_SCRIPTING_BACKEND="${MS_SCRIPTING_BACKEND:-Mono2x}"
 # Unity writes one log line per object it reads while packing scenes, with a stack trace.
 # That reached 1.3 GB and 5.2 GB on this project and the logging dominated wall time, so the
 # editor log is discarded by default and progress comes from MS_BUILD_STATUS instead.
-if [ -n "${MS_LOG_FILE:-}" ]; then
+#
+# MS_BUILD_LOG_FILTER=1 streams the log through tools/ms/build_log_filter.py instead: phase
+# lines (IL2CPP, linking, compressing, errors) are kept, the per-object spam is counted and
+# dropped, and the result lands in artifacts/unity-build-filtered.log.
+FILTERED_LOG="$W/artifacts/unity-build-filtered.log"
+if [ -n "${MS_BUILD_LOG_FILTER:-}" ]; then
+  LOG_ARG="-"
+  USE_FILTER=1
+  : > "$FILTERED_LOG"
+elif [ -n "${MS_LOG_FILE:-}" ]; then
   LOG_ARG="$(win "$MS_LOG_FILE")"
+  USE_FILTER=0
 else
   LOG_ARG="NUL"
+  USE_FILTER=0
 fi
 
 echo "$(date +%H:%M:%S) runner-start backend=$MS_SCRIPTING_BACKEND log=$LOG_ARG" \
   >> "$W/artifacts/unity-build-runner.txt"
 
 cd "$WINEPREFIX/drive_c" || exit 1
-wine "C:\\Unity\\2018.2.19f1\\Editor\\Unity.exe" \
-  -batchmode -nographics -quit \
-  -accept-apiupdate \
-  -buildTarget PSP2 \
-  -projectPath "$PROJECT" \
-  -executeMethod MSBuild.Build \
-  -logFile "$LOG_ARG"
+if [ "$USE_FILTER" = 1 ]; then
+  set -o pipefail
+  wine "C:\\Unity\\2018.2.19f1\\Editor\\Unity.exe" \
+    -batchmode -nographics -quit \
+    -accept-apiupdate \
+    -buildTarget PSP2 \
+    -projectPath "$PROJECT" \
+    -executeMethod MSBuild.Build \
+    -logFile - 2>&1 | python3 "$W/ms-vita/tools/ms/build_log_filter.py" > "$FILTERED_LOG"
+else
+  wine "C:\\Unity\\2018.2.19f1\\Editor\\Unity.exe" \
+    -batchmode -nographics -quit \
+    -accept-apiupdate \
+    -buildTarget PSP2 \
+    -projectPath "$PROJECT" \
+    -executeMethod MSBuild.Build \
+    -logFile "$LOG_ARG"
+fi
 rc=$?
 
 echo "UNITY_RC=$rc" >> "$W/artifacts/unity-build-runner.txt"

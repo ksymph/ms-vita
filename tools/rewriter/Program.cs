@@ -16,6 +16,10 @@
 //       Mono AOT crash bisection; it is not used by the pipeline stages.
 //   info <assembly.dll>
 //       Prints assembly name, references and type count.
+//   redirect-field-get <in.dll> <out.dll> --method Type::Name --field name --then Type::Getter
+//       Replace `this.<field>` loads with a chain of property getters. Used to drop the
+//       asset -> scene reference in `NameMonstersAction.gameObject`, which makes Unity's build
+//       dependency walker loop forever.
 //
 // Exit code 0 on success, 1 on error.
 using System.Text;
@@ -78,6 +82,8 @@ internal static class Program
                     return RefsTo(args.Skip(1).ToArray());
                 case "field-type":
                     return FieldType(args.Skip(1).ToArray());
+                case "redirect-field-get":
+                    return RedirectFieldGet(args.Skip(1).ToArray());
                 case "method-calls":
                     return MethodCalls(args.Skip(1).ToArray());
                 case "guard":
@@ -1528,6 +1534,158 @@ internal static class Program
 
         Console.WriteLine($"field-type {owner}::{name}: {field.FieldType.FullName} -> {typeName}");
         field.FieldType = replacement;
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        return 0;
+    }
+
+    /// <summary>
+    /// Replace `this.<field>` loads inside one method with a chain of instance calls.
+    ///
+    /// The motivating case is `NameMonstersAction.gameObject`: AssetRipper exported it as a
+    /// reference to a GameObject in the scene that owns the node asset, and Unity's build
+    /// dependency walker never finishes on that scene -> asset -> scene cycle (measured: 40+
+    /// minutes, 6.6 GB, killed). The field is only the host for the `Timer` between name
+    /// prompts, so the reference is nulled and the method reads
+    /// `ScriptOwner.gameObject` instead - a live object in the same scene, no asset reference.
+    ///
+    /// `--then Type::Property` may be repeated; each is called on the value produced so far.
+    /// Only parameterless instance methods are supported, which is what property getters are.
+    /// </summary>
+    private static int RedirectFieldGet(string[] args)
+    {
+        if (args.Length < 4)
+        {
+            Console.Error.WriteLine(
+                "usage: msrewriter redirect-field-get <in.dll> <out.dll> --method Type::Name " +
+                "--field name --then Type::Property [--then ...]");
+            return 1;
+        }
+
+        string inPath = args[0], outPath = args[1], methodSpec = null, fieldName = null;
+        var chain = new List<string>();
+        for (int i = 2; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--method": methodSpec = args[++i]; break;
+                case "--field": fieldName = args[++i]; break;
+                case "--then": chain.Add(args[++i]); break;
+                default:
+                    Console.Error.WriteLine($"redirect-field-get: unknown option {args[i]}");
+                    return 1;
+            }
+        }
+
+        if (methodSpec == null || fieldName == null || chain.Count == 0)
+        {
+            Console.Error.WriteLine("redirect-field-get: need --method, --field and at least one --then");
+            return 1;
+        }
+
+        int split = methodSpec.LastIndexOf("::", StringComparison.Ordinal);
+        if (split < 0)
+        {
+            Console.Error.WriteLine($"redirect-field-get: --method must be Type::Name, got '{methodSpec}'");
+            return 1;
+        }
+
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+        var type = module.GetType(methodSpec[..split]);
+        var method = type?.Methods.FirstOrDefault(
+            m => m.Name == methodSpec[(split + 2)..] && m.HasBody);
+        if (method == null)
+        {
+            Console.Error.WriteLine($"redirect-field-get: method not found: {methodSpec}");
+            return 1;
+        }
+
+        var calls = new List<MethodReference>();
+        foreach (string spec in chain)
+        {
+            int colon = spec.LastIndexOf("::", StringComparison.Ordinal);
+            if (colon < 0)
+            {
+                Console.Error.WriteLine($"redirect-field-get: --then must be Type::Name, got '{spec}'");
+                return 1;
+            }
+            string ownerName = spec[..colon], getterName = spec[(colon + 2)..];
+            var owner = module.GetType(ownerName);
+            if (owner != null)
+            {
+                var target = owner.Methods.FirstOrDefault(
+                    m => m.Name == getterName && m.Parameters.Count == 0 && !m.IsStatic);
+                if (target == null)
+                {
+                    Console.Error.WriteLine($"redirect-field-get: parameterless instance method not found: {spec}");
+                    return 1;
+                }
+                calls.Add(target);
+                continue;
+            }
+
+            // External property getters cannot be enumerated without resolving the reference
+            // assembly, so the two Unity getters this pipeline needs are spelled out.
+            var ownerRef = module.GetTypeReferences().FirstOrDefault(t => t.FullName == ownerName);
+            MethodReference external = null;
+            if (ownerRef != null && ownerName == "UnityEngine.Component" && getterName == "get_gameObject")
+            {
+                var gameObject = module.GetTypeReferences().FirstOrDefault(t => t.FullName == "UnityEngine.GameObject");
+                if (gameObject != null)
+                {
+                    external = new MethodReference(getterName, gameObject, ownerRef) { HasThis = true };
+                }
+            }
+            if (external == null)
+            {
+                Console.Error.WriteLine($"redirect-field-get: cannot resolve getter: {spec}");
+                return 1;
+            }
+            calls.Add(external);
+        }
+
+        var field = type.Fields.FirstOrDefault(f => f.Name == fieldName);
+        if (field == null)
+        {
+            Console.Error.WriteLine($"redirect-field-get: field not found: {type.FullName}::{fieldName}");
+            return 1;
+        }
+
+        var il = method.Body.GetILProcessor();
+        var instructions = method.Body.Instructions;
+        int replaced = 0;
+        for (int i = 0; i < instructions.Count - 1; i++)
+        {
+            var load = instructions[i];
+            var get = instructions[i + 1];
+            if (load.OpCode != OpCodes.Ldarg_0 || get.OpCode != OpCodes.Ldfld) continue;
+            if (!(get.Operand is FieldReference reference) || reference.Name != fieldName) continue;
+
+            // `ldarg.0` stays (the instance for the first getter); the field load becomes the
+            // first call, and the rest of the chain is inserted after it.
+            var first = Instruction.Create(OpCodes.Call, calls[0]);
+            il.Replace(get, first);
+            var anchor = first;
+            for (int c = 1; c < calls.Count; c++)
+            {
+                var call = Instruction.Create(OpCodes.Call, calls[c]);
+                il.InsertAfter(anchor, call);
+                anchor = call;
+            }
+            replaced++;
+        }
+
+        if (replaced == 0)
+        {
+            Console.Error.WriteLine(
+                $"redirect-field-get: no `this.{fieldName}` load in {methodSpec}");
+            return 1;
+        }
+
+        Console.WriteLine(
+            $"redirect-field-get {methodSpec}: this.{fieldName} -> " +
+            string.Join(" -> ", chain) + $" ({replaced} load(s))");
 
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
         module.Write(outPath);

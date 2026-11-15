@@ -90,6 +90,17 @@ def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
             "field-type", "--field", "GameController::InputManager",
             "--type", "UnityEngine.MonoBehaviour",
         ]),
+        # `NameMonstersAction.gameObject` is an asset -> scene reference (AssetRipper exported
+        # it pointing at MountainPath_North1's MapSettings). Unity's build dependency walker
+        # follows scene -> asset -> scene and never terminates. `project` (scene_rules) nulls
+        # the reference; this makes the method use the node's live ScriptOwner instead. The
+        # field is only the host for the Timer between the two monster-name prompts.
+        ("name-monsters-timer-host", [
+            "redirect-field-get", "--method", "NameMonstersAction::ConfirmNames",
+            "--field", "gameObject",
+            "--then", "ScriptNode::get_ScriptOwner",
+            "--then", "UnityEngine.Component::get_gameObject",
+        ]),
         # `new XmlSerializer(typeof(...))` builds its serializer with System.Reflection.Emit,
         # which IL2CPP does not implement ("Unsupported internal call for IL2CPP:
         # AssemblyBuilder::basic_init"). The game constructs it *outside* its own try/catch, so

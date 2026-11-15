@@ -23,6 +23,7 @@ flatpak-spawn --host bash -lc "
     MS_SCRIPTING_BACKEND='${MS_SCRIPTING_BACKEND:-Mono2x}' \
     MS_DEV_BUILD='${MS_DEV_BUILD:-}' \
     MS_LOG_FILE='${MS_LOG_FILE:-}' \
+    MS_BUILD_LOG_FILTER='${MS_BUILD_LOG_FILTER:-}' \
     MS_WORKSPACE='$W' \
     bash '$W/ms-vita/tools/run-build.sh' > '$STDOUT' 2>&1 < /dev/null &
   disown

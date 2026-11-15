@@ -1,0 +1,200 @@
+"""Scene/asset rules the `project` stage applies after the rip is copied.
+
+These are not rendering or audio rules; they remove build-breaking leftovers of the
+AssetRipper export:
+
+1. **Dropped components.** `code` removes the vendored Rewired integration types, so any
+   scene component whose script was one of those types is a missing script. The worst one is
+   `Rewired.InputManager` on `MainScene`'s `InputManager` object: its serialized
+   `ControllerDataFiles` graph makes Unity load every Rewired controller prefab during the
+   build (187 "script is missing" warnings) and at boot. The game never reads
+   `GameController.InputManager` (the field is null in the scene and the shim owns input), so
+   the component is removed.
+
+2. **Asset -> scene reference cycles.** Unity's build dependency walker follows a scene's
+   asset references and an asset's scene references. AssetRipper exported
+   `NameMonstersAction.gameObject` as a reference to the `MapSettings` object in
+   `MountainPath_North1`; because that scene references the asset, the walker never
+   terminates. Measured: the build sat in `BuildPlayerInternalNoCheck` for 40+ minutes,
+   logging `Do not use ReadObjectThreaded on scene objects!` per object and growing past
+   6.6 GB before it was killed. The field is only used as the GameObject that hosts the
+   `Timer` between monster-name prompts, so the reference is nulled here and `code`
+   (`redirect-field-get`) rewrites the field read to `ScriptOwner.gameObject` — a live object
+   in the same scene. The build then completes in ~2 minutes.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+from . import common as C
+
+# (scene, script fileID, why). The fileID is the MonoScript fileID AssetRipper wrote into
+# the scene; the script GUID is the game assembly's, so the pair identifies the component.
+DROPPED_COMPONENTS = (
+    (
+        "Assets/Scenes/MainScene.unity",
+        "-1718233253",
+        "Rewired.InputManager (vendored integration dropped by `code`; never read by the game)",
+    ),
+)
+
+# Asset fields that point at a scene. Unity's build dependency walker follows a scene's asset
+# references and an asset's scene references, so an asset that references the scene referencing
+# it never finishes (measured: 40+ minutes, 6.6 GB, `Do not use ReadObjectThreaded on scene
+# objects!` per object, killed). The reference cannot survive into the build; null it and let
+# `code` (redirect-field-get) read a live object instead.
+SCENE_REFERENCE_FIELDS = (
+    {
+        "asset": "Assets/MonoBehaviour/MonoBehaviour_4902.asset",
+        "field": "gameObject",
+        "why": "NameMonstersAction.gameObject is only the Timer host; `code` reads "
+               "ScriptOwner.gameObject instead",
+    },
+)
+
+
+def _log(msg: str) -> None:
+    print(f"[scene] {msg}")
+
+
+def _meta_guid(path: Path) -> str | None:
+    meta = path.with_suffix(path.suffix + ".meta")
+    if not meta.is_file():
+        return None
+    m = re.search(r"guid: ([0-9a-f]{32})", meta.read_text())
+    return m.group(1) if m else None
+
+
+def _enabled_scenes(project: Path) -> list[Path]:
+    path = project / "ProjectSettings" / "EditorBuildSettings.asset"
+    if not path.is_file():
+        return []
+    text = path.read_text()
+    entries = re.findall(
+        r"  - enabled: 1\n    path: ([^\n]+)\n    guid: [^\n]+\n", text
+    )
+    return [project / p for p in entries]
+
+
+def _remove_dropped_components(project: Path) -> bool:
+    ok = True
+    for scene_rel, script_id, why in DROPPED_COMPONENTS:
+        scene = project / scene_rel
+        if not scene.is_file():
+            _log(f"missing scene {scene_rel}; cannot remove {script_id}")
+            ok = False
+            continue
+        text = scene.read_text(encoding="utf-8", errors="replace")
+        removed = 0
+        while True:
+            m = re.search(
+                r"--- !u!114 &(\d+)\nMonoBehaviour:\n(?:.*\n)*?(?=--- !u!|\Z)", text
+            )
+            if not m:
+                break
+            block = m.group(0)
+            if f"m_Script: {{fileID: {script_id}," not in block:
+                break
+            component_id = m.group(1)
+            go = re.search(r"m_GameObject: \{fileID: (\d+)\}", block)
+            if not go:
+                break
+            # Remove the component document.
+            text = text[: m.start()] + text[m.end():]
+            # ...and its entry in the owning GameObject's m_Component list.
+            needle = f"  - component: {{fileID: {component_id}}}\n"
+            if needle not in text:
+                _log(f"{scene_rel}: component {component_id} has no m_Component entry")
+                ok = False
+                break
+            text = text.replace(needle, "", 1)
+            removed += 1
+        if removed == 0:
+            _log(f"{scene_rel}: no component with script {script_id} found ({why})")
+            ok = False
+        else:
+            scene.write_text(text)
+            _log(f"{scene_rel}: removed {removed} component(s) with script {script_id} ({why})")
+    return ok
+
+
+def _break_cycles(project: Path) -> bool:
+    ok = True
+    for rule in SCENE_REFERENCE_FIELDS:
+        asset = project / rule["asset"]
+        field = rule["field"]
+        why = rule["why"]
+        if not asset.is_file():
+            _log(f"missing asset for scene-reference rule: {rule['asset']}")
+            ok = False
+            continue
+        text = asset.read_text(encoding="utf-8", errors="replace")
+        m = re.search(
+            r"^  " + re.escape(field) + r": \{fileID: \d+, guid: ([0-9a-f]{32}), type: 2\}$",
+            text,
+            re.M,
+        )
+        if not m:
+            if re.search(r"^  " + re.escape(field) + r": \{fileID: 0\}$", text, re.M):
+                continue   # already null; rule is idempotent
+            _log(f"{rule['asset']}: no {field} reference to null")
+            ok = False
+            continue
+        old_guid = m.group(1)
+        replacement = f"  {field}: {{fileID: 0}}"
+        text = text[: m.start()] + replacement + text[m.end():]
+        asset.write_text(text)
+        _log(f"{rule['asset']}: {field} scene reference {old_guid[:8]}… -> null ({why})")
+    return ok
+
+
+def _find_cycles(project: Path) -> list[str]:
+    """Any remaining asset -> scene reference whose scene references the asset again.
+
+    Kept as an exit criterion: a newly added scene that references an asset which points
+    back at it would reintroduce the build hang, and the fix has to be explicit here.
+    """
+    problems = []
+    scenes = _enabled_scenes(project)
+    if not scenes:
+        return problems
+
+    # guid -> .asset path (one pass over Assets/**/*.asset.meta).
+    assets: dict[str, Path] = {}
+    for meta in (project / "Assets").rglob("*.asset.meta"):
+        m = re.search(r"guid: ([0-9a-f]{32})", meta.read_text(errors="replace"))
+        if m:
+            assets[m.group(1)] = meta.with_suffix("")
+
+    for scene in scenes:
+        scene_guid = _meta_guid(scene)
+        if not scene_guid:
+            continue
+        scene_text = scene.read_text(encoding="utf-8", errors="replace")
+        for asset_guid in set(re.findall(r"guid: ([0-9a-f]{32}), type: 2\}", scene_text)):
+            asset = assets.get(asset_guid)
+            if asset is None or not asset.is_file():
+                continue
+            # Unity's own `LightingData.asset` is a scene sub-asset and legitimately lives
+            # beside (and refers to) its scene; it does not trigger the walker loop (the
+            # two-scene builds shipped it). Only gameplay assets matter here.
+            if asset.name == "LightingData.asset":
+                continue
+            if scene_guid in asset.read_text(encoding="utf-8", errors="replace"):
+                problems.append(
+                    f"{asset.relative_to(project)} references {scene.relative_to(project)}"
+                )
+    return problems
+
+
+def apply(project: Path) -> bool:
+    ok = _remove_dropped_components(project)
+    ok = _break_cycles(project) and ok
+    cycles = _find_cycles(project)
+    if cycles:
+        for problem in cycles:
+            _log(f"asset -> scene reference still present: {problem}")
+        ok = False
+    return ok

@@ -14,7 +14,7 @@ from . import code as code_mod
 from . import common as C
 from . import doctor as doctor_mod
 from . import package as package_mod
-from . import audio_rules, platform_setup, rip as rip_mod, shader_rules, texture_rules, yaml_rules
+from . import audio_rules, platform_setup, rip as rip_mod, scene_rules, shader_rules, texture_rules, yaml_rules
 
 STAGES = ("rip", "code", "link", "project", "build", "package")
 
@@ -77,22 +77,35 @@ def stage_project(**_) -> bool:
         return False
 
     out = C.project_dir()
-    cache = None
+    cache = C.work_dir() / f".library-cache-{C.target_version()}"
     if out.exists():
         # The Library/ import cache is worth tens of minutes (audio transcoding for the PSP2
-        # target is the slow part), so keep it across rebuilds.
+        # target is the slow part), so keep it across rebuilds. It is tens of GB; move it,
+        # never copy it.
         lib = out / "Library"
         if lib.is_dir():
-            cache = C.work_dir() / f".library-cache-{C.target_version()}"
             if cache.exists():
                 shutil.rmtree(cache)
             _log("project", f"preserving import cache -> {cache}")
             shutil.move(str(lib), str(cache))
         shutil.rmtree(out)
     _log("project", f"copying rip -> {out}")
+    # The rip carries a Library/ that AssetRipper's first editor pass populated; it is the
+    # baseline import state and the only thing that makes a first build finish in reasonable
+    # time (a completely cold import of the 16k-asset project can sit on a single asset for
+    # tens of minutes). When a *cached* Library exists it must replace this copy - putting it
+    # inside the copy nested one cache per rebuild (measured: 61 levels, 35 GB) and Unity never
+    # found it, so every build cold-imported anyway.
     shutil.copytree(rip, out)
-    if cache is not None and cache.is_dir():
+    if cache.is_dir():
+        shutil.rmtree(out / "Library", ignore_errors=True)
         shutil.move(str(cache), str(out / "Library"))
+        # Older pipeline builds nested the cache inside the rip's Library/ instead of replacing
+        # it (see above). If one of those trees is ever restored, drop the nested copies so they
+        # cannot grow again.
+        for nested in (out / "Library").glob(".library-cache-*"):
+            _log("project", f"removing nested import cache {nested.name} (old pipeline bug)")
+            shutil.rmtree(nested, ignore_errors=True)
         # The cached asset database can still list scripts that no longer exist (that showed
         # up as `error CS2001: Source file 'Assets/Editor/SpikeInspect.cs' could not be found`).
         # Dropping the compiled editor assemblies is cheap; the expensive part (imported
@@ -207,28 +220,45 @@ def stage_project(**_) -> bool:
 
     if not _trim_build_scenes(out):
         return False
+
+    # Scenes carry two leftovers of the AssetRipper export that break the build: components
+    # whose Rewired script was dropped, and an asset -> scene reference that makes Unity's
+    # dependency walker loop forever. See tools/ms/scene_rules.py.
+    if not scene_rules.apply(out):
+        _log("project", "scene/asset rules failed; the build would hang or ship dead components")
+        return False
     return True
 
 
-# The POC needs two scenes, not one: MainMenu's Start() reloads MainScene whenever no
-# GameController exists yet, and MainScene is the bootstrap that creates GameController,
-# GlobalScript and friends before loading MainMenu again additively. With MainScene left out of
-# the build settings the reload fails, MainMenu never leaves its intro state, and every
-# ButtonView/MouseEventHandler logs "… is null" forever (measured on device, 2026-11-13).
+# The POC needs its bootstrap pair (MainMenu + MainScene) plus the New Game scene chain.
+#
+# MainMenu's Start() reloads MainScene whenever no GameController exists yet, and MainScene is
+# the bootstrap that creates GameController, GlobalScript and friends before loading MainMenu
+# again additively. With MainScene left out of the build settings the reload fails, MainMenu
+# never leaves its intro state, and every ButtonView/MouseEventHandler logs "… is null" forever
+# (measured on device, 2026-11-13).
+#
+# New Game -> `GameController.LoadStartingArea()` -> `MountainPath_Intro`. That cutscene's last
+# node changes to `KeepersStronghold_Intro`, whose last node changes to `MountainPath_North1`, the
+# first playable area. Missing any link leaves the transition fade covering a black screen while
+# the intro BGM keeps playing (device run 18), so all three are kept together.
 _POC_SCENES = (
     "Assets/Scenes/MainMenu.unity",
     "Assets/Scenes/MainScene.unity",
+    "Assets/Scenes/Intro/MountainPath_Intro.unity",
+    "Assets/Scenes/Intro/KeepersStronghold_Intro.unity",
+    "Assets/Scenes/MountainPath/MountainPath_North1.unity",
 )
 
 
 def _trim_build_scenes(project: Path) -> bool:
     """Keep only the scenes the POC needs in the build.
 
-    The POC target is the title screen. Packing all 524 scenes costs tens of minutes per
-    build under Wine and produces a multi-gigabyte player for content that is explicitly out
-    of scope. `MS_SCENE_LIMIT` controls how many leading scenes are kept (default 2 =
-    MainMenu + MainScene); the POC scenes are kept even if the limit is lower. Set it to 0 to
-    build the full list.
+    Packing all 524 scenes costs tens of minutes per build under Wine and produces a
+    multi-gigabyte player for content that is explicitly out of scope. With `MS_SCENE_LIMIT`
+    unset the build contains exactly `_POC_SCENES` (bootstrap pair + New Game chain). Setting it
+    to N > 0 also keeps the first N scenes of the rip's list (useful for exploring another
+    area); 0 keeps the full list.
     """
     import os
     import re
@@ -250,19 +280,22 @@ def _trim_build_scenes(project: Path) -> bool:
         _log("project", f"build settings are missing a required POC scene: {', '.join(missing)}")
         return False
 
-    limit = int(os.environ.get("MS_SCENE_LIMIT", str(len(_POC_SCENES))))
-    if limit <= 0:
-        kept = list(paths)
+    limit_text = os.environ.get("MS_SCENE_LIMIT")
+    if limit_text is None:
+        keep = set(_POC_SCENES)
+    elif int(limit_text) <= 0:
+        keep = set(paths)
     else:
-        keep = set(paths[:limit]) | set(_POC_SCENES)
-        kept = [p for p in paths if p in keep]
+        keep = set(paths[:int(limit_text)]) | set(_POC_SCENES)
+    kept = [p for p in paths if p in keep]
 
     if kept != paths:
         kept_set = set(kept)
         new_text = text[:m.start(2)] + "".join(e for e, p in zip(entries, paths) if p in kept_set) + text[m.end(2):]
         path.write_text(new_text)
     _log("project", f"build scenes {len(paths)} -> {len(kept)}: {', '.join(kept)}"
-                    + ("" if limit > 0 else "; MS_SCENE_LIMIT=0 keeps all"))
+                    + ("; extra scenes via MS_SCENE_LIMIT" if limit_text is not None and int(limit_text) > 0
+                       else "; MS_SCENE_LIMIT=0 keeps all" if limit_text is not None else ""))
     return True
 
 
@@ -285,7 +318,7 @@ def stage_build(**_) -> bool:
         status.unlink()
 
     env = {"MS_WORKSPACE": str(C.workspace_root())}
-    for key in ("MS_SCRIPTING_BACKEND", "MS_LOG_FILE", "MS_WINE_PREFIX"):
+    for key in ("MS_SCRIPTING_BACKEND", "MS_LOG_FILE", "MS_BUILD_LOG_FILTER", "MS_WINE_PREFIX"):
         if os.environ.get(key):
             env[key] = os.environ[key]
 
