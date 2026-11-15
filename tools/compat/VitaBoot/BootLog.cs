@@ -471,22 +471,41 @@ namespace MS.Vita
             return null;
         }
 
+        private static Type _gameStateType;
+        private static UnityEngine.Object _gameStateManager;
+        private static System.Reflection.PropertyInfo _stateProperty;
+        private static System.Reflection.PropertyInfo _currentStateProperty;
+        private static System.Reflection.PropertyInfo _idProperty;
+        private static object _stateMachine;
+
         private static string GameStateName()
         {
             try
             {
-                Type type = FindType("GameStateManager");
-                if (type == null) return "<no-type>";
-                UnityEngine.Object manager = UnityEngine.Object.FindObjectOfType(type);
-                if (manager == null) return "<no-instance>";
-                var stateProperty = type.GetProperty("State", AnyMember);
-                object machine = stateProperty == null ? null : stateProperty.GetValue(manager, null);
-                if (machine == null) return "<no-machine>";
-                var currentProperty = machine.GetType().GetProperty("CurrentState", AnyMember);
-                object current = currentProperty == null ? null : currentProperty.GetValue(machine, null);
+                // Called at 10 Hz by the memory guard, so cache every reflection lookup: the
+                // type/manager/property search is what used to make this expensive.
+                if (_gameStateType == null) _gameStateType = FindType("GameStateManager");
+                if (_gameStateType == null) return "<no-type>";
+                if (_gameStateManager == null)
+                {
+                    _gameStateManager = UnityEngine.Object.FindObjectOfType(_gameStateType);
+                    _stateMachine = null;
+                }
+                if (_gameStateManager == null) return "<no-instance>";
+                if (_stateMachine == null)
+                {
+                    if (_stateProperty == null) _stateProperty = _gameStateType.GetProperty("State", AnyMember);
+                    _stateMachine = _stateProperty == null ? null : _stateProperty.GetValue(_gameStateManager, null);
+                    if (_stateMachine == null) return "<no-machine>";
+                }
+                if (_currentStateProperty == null)
+                {
+                    _currentStateProperty = _stateMachine.GetType().GetProperty("CurrentState", AnyMember);
+                }
+                object current = _currentStateProperty == null ? null : _currentStateProperty.GetValue(_stateMachine, null);
                 if (current == null) return "<no-state>";
-                var idProperty = current.GetType().GetProperty("ID", AnyMember);
-                object id = idProperty == null ? null : idProperty.GetValue(current, null);
+                if (_idProperty == null) _idProperty = current.GetType().GetProperty("ID", AnyMember);
+                object id = _idProperty == null ? null : _idProperty.GetValue(current, null);
                 return id == null ? "<no-id>" : id.ToString();
             }
             catch (Exception e)
