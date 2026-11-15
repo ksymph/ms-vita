@@ -20,6 +20,9 @@
 //       Replace `this.<field>` loads with a chain of property getters. Used to drop the
 //       asset -> scene reference in `NameMonstersAction.gameObject`, which makes Unity's build
 //       dependency walker loop forever.
+//   ret-concat <in.dll> <out.dll> --prefix <string> --method Type::Name [--method ...]
+//       Replace each instance `string Method(string)` body with `prefix + arg`. Used to route
+//       SaveGameManager's save paths to the Vita's writable data partition.
 //
 // Exit code 0 on success, 1 on error.
 using System.Text;
@@ -86,6 +89,8 @@ internal static class Program
                     return RedirectFieldGet(args.Skip(1).ToArray());
                 case "method-calls":
                     return MethodCalls(args.Skip(1).ToArray());
+                case "ret-concat":
+                    return RetConcat(args.Skip(1).ToArray());
                 case "guard":
                     return Guard(args.Skip(1).ToArray());
                 case "method-return":
@@ -2104,6 +2109,76 @@ internal static class Program
     /// implement, and the game constructs it *outside* its try/catch — so one settings load
     /// aborts ``GameController.Awake`` and the boot never reloads the main menu.
     /// </summary>
+    private static int RetConcat(string[] args)
+    {
+        if (args.Length < 4)
+        {
+            Console.Error.WriteLine(
+                "usage: msrewriter ret-concat <in.dll> <out.dll> --prefix <string> --method Type::Name [--method ...]");
+            return 1;
+        }
+
+        string inPath = args[0], outPath = args[1], prefix = null;
+        var methodSpecs = new List<string>();
+        for (int i = 2; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--prefix": prefix = args[++i]; break;
+                case "--method": methodSpecs.Add(args[++i]); break;
+                default:
+                    Console.Error.WriteLine($"ret-concat: unknown option {args[i]}");
+                    return 1;
+            }
+        }
+
+        if (prefix == null || methodSpecs.Count == 0)
+        {
+            Console.Error.WriteLine("ret-concat: need --prefix and at least one --method");
+            return 1;
+        }
+
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+        var concat = new MethodReference("Concat", module.TypeSystem.String, module.TypeSystem.String)
+        {
+            HasThis = false,
+        };
+        concat.Parameters.Add(new ParameterDefinition(module.TypeSystem.String));
+        concat.Parameters.Add(new ParameterDefinition(module.TypeSystem.String));
+
+        foreach (string spec in methodSpecs)
+        {
+            int split = spec.LastIndexOf("::", StringComparison.Ordinal);
+            var type = split < 0 ? null : module.GetType(spec[..split]);
+            var method = type?.Methods.FirstOrDefault(m =>
+                m.Name == spec[(split + 2)..] &&
+                m.HasBody &&
+                m.Parameters.Count == 1 &&
+                m.Parameters[0].ParameterType.FullName == "System.String" &&
+                m.ReturnType.FullName == "System.String");
+            if (method == null)
+            {
+                Console.Error.WriteLine(
+                    $"ret-concat: method not found or not (string) -> string: {spec}");
+                return 1;
+            }
+
+            var body = new MethodBody(method);
+            method.Body = body;
+            body.InitLocals = false;
+            var il = body.Instructions;
+            il.Add(Instruction.Create(OpCodes.Ldstr, prefix));
+            il.Add(Instruction.Create(method.HasThis ? OpCodes.Ldarg_1 : OpCodes.Ldarg_0));
+            il.Add(Instruction.Create(OpCodes.Call, concat));
+            il.Add(Instruction.Create(OpCodes.Ret));
+            Console.WriteLine($"ret-concat {spec} -> \"{prefix}\" + arg");
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        return 0;
+    }
+
     private static int MethodReturn(string[] args)
     {
         if (args.Length < 3)

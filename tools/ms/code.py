@@ -56,7 +56,7 @@ def build_rewriter() -> bool:
 
 
 def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
-    """Apply the three game-assembly edits the Vita POC needs, then verify each step.
+    """Apply the game-assembly edits the Vita POC needs, then verify each step.
 
     * ``PCSteamPlatform::Awake`` runs ``SteamAPI.RestartAppIfNecessary``, catches
       ``DllNotFoundException`` and calls ``Application.Quit()``. On Vita there is no
@@ -118,6 +118,22 @@ def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
         ]),
         ("video-options-save-off", [
             "method-return", "--method", "SaveGameManager::SaveVideoOptions",
+        ]),
+        # The PC save layout is `Environment.GetFolderPath(Personal)/My Games/...` (on PSP2 that
+        # resolves under the read-only /app0 image) with a relative fallback (the read-only CWD).
+        # Both fail on device: `InitSavegames exception: FileNotFoundException` then
+        # `Fallback Savegame exception: UnauthorizedAccessException`. Route every save path
+        # builder to the writable data partition instead. `DetectAndMoveLegacySaves` only exists
+        # to migrate PC saves and would mis-parse Vita "/" paths, so turn it off.
+        ("save-paths", [
+            "ret-concat", "--prefix", "ux0:data/MonsterSanctuary/saves/",
+            "--method", "SaveGameManager::GetSavegamePath",
+            "--method", "SaveGameManager::GetRelativeSavegamePath",
+            "--method", "SaveGameManager::GetFalllbackPath",
+            "--method", "SaveGameManager::GetBaseSavegamePath",
+        ]),
+        ("legacy-save-migration-off", [
+            "method-return", "--method", "SaveGameManager::DetectAndMoveLegacySaves",
         ]),
         ("rewired-drop", None),  # built below (variable argument list)
     ]
