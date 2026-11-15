@@ -131,6 +131,9 @@ def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
             "--method", "SaveGameManager::GetRelativeSavegamePath",
             "--method", "SaveGameManager::GetFalllbackPath",
             "--method", "SaveGameManager::GetBaseSavegamePath",
+            # Also bypass the timestamp selection: all three candidates are now the same path,
+            # and File.GetLastWriteTime is an unnecessary PSP2 risk on every save.
+            "--method", "SaveGameManager::GetSavegameReadPath",
         ]),
         ("legacy-save-migration-off", [
             "method-return", "--method", "SaveGameManager::DetectAndMoveLegacySaves",
