@@ -127,6 +127,16 @@ def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
         ("options-persist", [
             "options-persist",
         ]),
+        # The Vita panel is 960x544. A saved PC resolution (480x272) makes the whole game --
+        # and the engine splash, which is drawn while the first scene's Awake runs -- render in
+        # the bottom-left quarter. Force the resolution argument before the game's own clamp;
+        # the method still applies the fullscreen mode and refreshes PixelCamera2D.
+        ("resolution-floor", [
+            "force-resolution",
+            "--method", "OptionsManager::SetResolution",
+            "--width", "960",
+            "--height", "544",
+        ]),
         ("rewired-drop", None),  # built below (variable argument list)
     ]
 

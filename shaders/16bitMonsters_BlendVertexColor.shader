@@ -15,6 +15,7 @@ Shader "16bitMonsters/BlendVertexColor"
     Properties
     {
         _MainTex ("Base (RGB) Trans (A)", 2D) = "white" {}
+        _Color ("Tint", Color) = (1,1,1,1)
     }
 
     SubShader
@@ -43,6 +44,7 @@ Shader "16bitMonsters/BlendVertexColor"
 
             sampler2D _MainTex;
             float4 _MainTex_ST;
+            fixed4 _Color;
 
             struct appdata_t
             {
@@ -69,7 +71,7 @@ Shader "16bitMonsters/BlendVertexColor"
 
             fixed4 frag (v2f i) : SV_Target
             {
-                return tex2D(_MainTex, i.texcoord) * i.color;
+                return tex2D(_MainTex, i.texcoord) * i.color * _Color;
             }
             ENDCG
         }

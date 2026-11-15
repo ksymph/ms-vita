@@ -72,10 +72,38 @@ def _max_size() -> int:
         return 512
 
 
+def _detail_size() -> int:
+    """Cap for the sprite/monster/UI atlases that carry the game's visible detail."""
+    import os
+    try:
+        return int(os.environ.get("MS_TEXTURE_MAX_DETAIL", "1024") or 1024)
+    except ValueError:
+        return 1024
+
+
+# Full-screen background sheets stay at the base cap for the first graphics pass: they are
+# tiled and their detail is less visible than the characters, and those three 2048x2048 sheets
+# would add ~9 MB on their own. Raise them after device memory is measured.
+_BACKGROUND_TEXTURES = {"atlas0_2.png", "atlas0_8.png", "atlas0_20.png"}
+# Splash-only art. The engine draws these before the first scene; the POC does not need them
+# at detail resolution, and the Unity splash bug is tracked separately.
+_SPLASH_TEXTURES = {"MoiRaiLogo.png", "T17 Logo New.png", "LegalLines.png"}
+
+
+def _cap_for(png_name: str) -> int:
+    base = _max_size()
+    if png_name in _BACKGROUND_TEXTURES or png_name in _SPLASH_TEXTURES:
+        return base
+    if png_name.startswith("atlas0"):
+        return max(base, _detail_size())
+    return base
+
+
 def apply(project: Path) -> bool:
     """Force an uncompressed, size-capped texture format on every exported TextureImporter."""
     textures = 0
     skipped = 0
+    detailed = 0
     estimated = 0
 
     for meta in sorted((project / "Assets").rglob("*.png.meta")):
@@ -93,7 +121,10 @@ def apply(project: Path) -> bool:
             skipped += 1
             continue
         width, height = size
-        cap = _max_size()
+        png_name = meta.name[: -len(".meta")]
+        cap = _cap_for(png_name)
+        if cap > _max_size():
+            detailed += 1
         bytes_after = min(width, cap) * min(height, cap) * 4
         estimated += bytes_after
 
@@ -131,8 +162,9 @@ def apply(project: Path) -> bool:
 
         textures += 1
 
-    _log(f"PSP2 overrides written for {textures} texture(s): RGBA32, max {_max_size()}px, "
-         f"~{estimated / 1e6:.1f} MB uncompressed"
+    _log(f"PSP2 overrides written for {textures} texture(s): RGBA32, base max {_max_size()}px, "
+         f"detail max {_detail_size()}px on {detailed} atlas(es), ~{estimated / 1e6:.1f} MB "
+         "uncompressed"
          + (f", {skipped} skipped" if skipped else ""))
     if textures == 0:
         _log("no TextureImporter .meta files found; the player would ship desktop formats")
