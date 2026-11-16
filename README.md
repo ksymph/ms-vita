@@ -18,8 +18,8 @@ this package):
 - [`../docs/blueprint.md`](../docs/blueprint.md) — generalizable Unity → PS Vita playbook
 - [`../docs/vita-input-mapping.md`](../docs/vita-input-mapping.md) — measured Vita input table
 
-Status in one line: the VPK boots on hardware, reaches the title screen, and stick/D-pad + Cross
-work (`../log/frame-title.png`).
+Status in one line: the VPK boots on hardware, reaches the title screen, stick/D-pad + Cross
+work, and the menu now matches the PC build's colours and hover pulse (`../log/frame-title.png`).
 
 ## Layout
 
