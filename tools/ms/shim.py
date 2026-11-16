@@ -13,6 +13,7 @@ compiler at build time.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 from pathlib import Path
@@ -69,6 +70,8 @@ def reference_args() -> list[str]:
         # AudioSource lives here; the boot sink drives the BGM volume directly because the
         # PSP2 backend ignores AudioMixer.SetFloat.
         tools / "UnityEngine.AudioModule.dll",
+        # ParticleSystem lives here; the dev-only particle dump (MS-002) needs the type.
+        tools / "UnityEngine.ParticleSystemModule.dll",
     ]
     return [f"-r:{path}" for path in refs if path.is_file()]
 
@@ -76,6 +79,17 @@ def reference_args() -> list[str]:
 def sources(rel: str = SHIM_SRC_REL) -> list[Path]:
     root = C.repo_root() / rel
     return sorted(root.glob("*.cs"))
+
+
+def dev_diagnostics() -> bool:
+    """True when the compat assemblies should carry the MS_DEV_DIAG diagnostics.
+
+    `MS_DEV_BUILD=1` is the documented development-player switch; `MS_DEV_DIAG=1` turns on the
+    diagnostics alone (a release player with the dev probes, for a short investigation). Both are
+    off by default, so a normal build has no dev keys, no particle/asset dump, no scene warp and
+    none of their strings in `global-metadata.dat` (`package` checks for that).
+    """
+    return os.environ.get("MS_DEV_BUILD") == "1" or os.environ.get("MS_DEV_DIAG") == "1"
 
 
 def build_assembly(name: str, src_rel: str, out_dir: Path | None = None,
@@ -107,6 +121,8 @@ def build_assembly(name: str, src_rel: str, out_dir: Path | None = None,
         "-deterministic", "-warn:4", "-nowarn:67",
         f"-out:{target}",
     ] + refs + [str(p) for p in src]
+    if dev_diagnostics():
+        args.insert(args.index("-out:" + str(target)), "-define:MS_DEV_DIAG")
 
     cp = C.run_host(args, check=False, timeout=600)
     if cp.returncode != 0 or not target.is_file():
@@ -114,7 +130,8 @@ def build_assembly(name: str, src_rel: str, out_dir: Path | None = None,
         print((cp.stderr or "").strip()[-2000:])
         return None
 
-    print(f"[code] built {name} ({target.stat().st_size} B) from {len(src)} sources")
+    print(f"[code] built {name} ({target.stat().st_size} B) from {len(src)} sources"
+          + (", MS_DEV_DIAG on" if dev_diagnostics() else ""))
     return target
 
 

@@ -14,6 +14,8 @@ A VPK is a plain ZIP, so this stage works on any host.
 from __future__ import annotations
 
 import hashlib
+import os
+import re
 import shutil
 import struct
 import zipfile
@@ -24,6 +26,7 @@ from . import common as C
 SELF_MAGIC = b"SCE\0"
 TRIAL_FLAG_OFFSET = 0x80
 TRIAL_PNG = b"trial.png"
+DEV_MARKER = b"[dev] warp -> "
 
 
 def _find_self(player: Path) -> Path | None:
@@ -97,10 +100,16 @@ def make_vpk(player: Path, vpk: Path) -> tuple[int, str]:
     ``.suprx`` + ``pthread.suprx``). The Vita never opens it, and it is ~72 MB of dead weight
     in the VPK. ``Media/SymbolMap`` is the matching debug map. Keep both on disk for crash
     triage, but do not ship them.
+
+    The archive is **reproducible**: entries are sorted, every timestamp is pinned to
+    1980-01-01 (the zip epoch — file mtimes otherwise change on every repackage, which made an
+    identical player produce a different VPK hash), and the compression level is fixed. This is
+    what lets the baseline record a sha256 as "the build".
     """
     vpk.parent.mkdir(parents=True, exist_ok=True)
     if vpk.exists():
         vpk.unlink()
+    fixed = (1980, 1, 1, 0, 0, 0)
     with zipfile.ZipFile(vpk, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         for path in sorted(player.rglob("*")):
             if not path.is_file():
@@ -108,9 +117,45 @@ def make_vpk(player: Path, vpk: Path) -> tuple[int, str]:
             rel = path.relative_to(player).as_posix()
             if rel.startswith("SymbolFiles/") or rel == "Media/SymbolMap":
                 continue
-            zf.write(path, rel)
+            info = zipfile.ZipInfo(rel, date_time=fixed)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.create_system = 3                      # Unix, so the mode below is honoured
+            info.external_attr = 0o100644 << 16
+            with open(path, "rb") as src, zf.open(info, "w") as dst:
+                shutil.copyfileobj(src, dst, 1 << 20)
     digest = hashlib.sha256(vpk.read_bytes()).hexdigest()
     return vpk.stat().st_size, digest
+
+
+def scene_manifest(project: Path | None = None) -> list[str]:
+    """The packed scene paths, read back from the built project's EditorBuildSettings."""
+    path = Path(project or C.project_dir()) / "ProjectSettings" / "EditorBuildSettings.asset"
+    if not path.is_file():
+        return []
+    text = path.read_text(errors="replace")
+    scenes: list[str] = []
+    for match in re.finditer(r"  - enabled: (\d+)\n    path: ([^\n]+)\n", text):
+        if match.group(1) != "0":
+            scenes.append(match.group(2))
+    return scenes
+
+
+def write_scene_manifest(player: Path, project: Path | None = None) -> list[str]:
+    """Publish the packed scene list next to Media/ so a dev build can warp without a save.
+
+    Unity has no runtime API for the build-settings scene list, and the dev overlay is compiled
+    out of release players, so a small text file is the cheapest honest source. `project` already
+    gates this list; this only copies it into the player.
+    """
+    scenes = scene_manifest(project)
+    if not scenes:
+        return []
+    media = player / "Media"
+    if not media.is_dir():
+        return []
+    lines = ["# packed scenes (EditorBuildSettings order) — written by `package`"] + scenes
+    (media / "scenes.txt").write_text("\n".join(lines) + "\n")
+    return scenes
 
 
 def verify_player(player: Path) -> list[C.Check]:
@@ -138,7 +183,11 @@ def verify_player(player: Path) -> list[C.Check]:
     checks.append(C.Check("sce_module", (player / "sce_module").is_dir()))
     checks.append(C.Check("Media", (player / "Media").is_dir() or (player / "Media").is_file()))
 
-    # The POC's own evidence requirement: the boot log sink must survive the linker. It is
+    scenes = scene_manifest_of_player(player)
+    checks.append(C.Check("packed scene manifest", bool(scenes),
+                          f"{len(scenes)} scene(s)" if scenes else "missing Media/scenes.txt"))
+
+    # The port's own evidence requirement: the boot log sink must survive the linker. It is
     # preserved only because Rewired_Core references it, so a metadata check catches a silent
     # regression that would otherwise be invisible until someone goes looking for log.txt.
     metadata = player / "Media" / "Metadata" / "global-metadata.dat"
@@ -150,9 +199,36 @@ def verify_player(player: Path) -> list[C.Check]:
         checks.append(C.Check("Rewired shim compiled in", b"shim initialised" in blob,
                               "found 'shim initialised'" if b"shim initialised" in blob
                               else "MISSING - Rewired_Core shim not in the player"))
+        # The frame-time ring is expected in every build (MS-002): the perf line is the evidence
+        # the performance gate depends on, so its absence is a regression, not a style choice.
+        checks.append(C.Check("perf ring compiled in", b"perf: n=" in blob,
+                              "found 'perf: n='" if b"perf: n=" in blob
+                              else "MISSING - PerfProbe not in the player"))
+        # Dev-only diagnostics (MS-002) must never ship: the scene warp is a button chord that
+        # teleports the player, and the particle/asset dumps walk every loaded object. IL2CPP
+        # stores literals in global-metadata as UTF-8; check UTF-16 too in case the layout changes.
+        dev_requested = os.environ.get("MS_DEV_BUILD") == "1" or os.environ.get("MS_DEV_DIAG") == "1"
+        dev_present = DEV_MARKER in blob or DEV_MARKER.decode("ascii").encode("utf-16-le") in blob
+        checks.append(C.Check(
+            "dev diagnostics absent",
+            not dev_present or dev_requested,
+            "dev player (allowed via MS_DEV_BUILD/MS_DEV_DIAG)" if dev_present
+            else "release player, no dev probes"))
     else:
         checks.append(C.Check("global-metadata.dat", False, f"missing {metadata}"))
     return checks
+
+
+def scene_manifest_of_player(player: Path) -> list[str]:
+    path = player / "Media" / "scenes.txt"
+    if not path.is_file():
+        return []
+    out = []
+    for line in path.read_text(errors="replace").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            out.append(line)
+    return out
 
 
 def run(player: Path | None = None, vpk: Path | None = None, *, keep_watermark: bool = False) -> bool:
@@ -169,6 +245,8 @@ def run(player: Path | None = None, vpk: Path | None = None, *, keep_watermark: 
         # binary, so only the VPK is rebuilt (handy when only packaging rules change).
         if (player / "eboot.bin").is_file():
             print(f"[package] no .self left; reusing {player / 'eboot.bin'}")
+            scenes = write_scene_manifest(player)
+            print(f"[package] Media/scenes.txt: {len(scenes)} packed scene(s)")
             size, digest = make_vpk(player, vpk)
             print(f"[package] {vpk} ({size:,} B) sha256={digest[:16]}…")
             return C.report(verify_player(player))
@@ -182,6 +260,9 @@ def run(player: Path | None = None, vpk: Path | None = None, *, keep_watermark: 
              else "; no trial.png reference found"))
     if self_path.name != "eboot.bin":
         self_path.unlink()
+
+    scenes = write_scene_manifest(player)
+    print(f"[package] Media/scenes.txt: {len(scenes)} packed scene(s)")
 
     size, digest = make_vpk(player, vpk)
     print(f"[package] {vpk} ({size:,} B) sha256={digest[:16]}…")

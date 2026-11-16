@@ -297,6 +297,8 @@ def run(*, force: bool = False) -> bool:
         "target": C.target_version(),
         "renames": C.ASSEMBLY_RENAMES,
         "rewired_shim": "tools/compat/RewiredShim -> Rewired_Core.dll (1.0.0.0)",
+        "diagnostics": "MS_DEV_DIAG on (dev probes compiled in)" if shim.dev_diagnostics()
+                       else "release (perf ring only)",
         "rewired_dropped": list(C.VENDORED_REWIRED_PREFIXES) + list(C.VENDORED_REWIRED_TYPES),
         "stubs": {f"{C.REWIRED_WINDOWS}.dll": "Main.GetPlatformInitializer() -> null"},
         "inputs": {p.name: sha256(p) for p in sorted(src.glob("*.dll"))},

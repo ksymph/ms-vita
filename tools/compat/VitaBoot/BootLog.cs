@@ -226,6 +226,7 @@ namespace MS.Vita
         private const int ProbeRows = 16;
 
         private float _next;
+        private float _perfNext;
         private int _frames;
         private bool _probeStarted;
         private static BootHeartbeat _instance;
@@ -302,6 +303,10 @@ namespace MS.Vita
                 BootLog.Log("scene[" + name + "] settled probe failed: " + e.GetType().Name);
             }
             Frame("scene-" + Sanitize(name), ProbeCols, ProbeRows);
+#if MS_DEV_DIAG
+            // Dev only: what particles survived the transition and what this scene keeps resident.
+            DevDiag.OnSceneSettled(name);
+#endif
             // Unity only unloads assets referenced by the previous scene on a Single-mode load;
             // additive scene changes (this game always loads levels additively) keep them
             // resident. The title/intro atlases are several MB.
@@ -331,6 +336,7 @@ namespace MS.Vita
                 long before = GC.GetTotalMemory(false);
                 GC.Collect();
                 long after = GC.GetTotalMemory(false);
+                PerfProbe.LastCollect = Time.realtimeSinceStartup;
                 if (before - after >= 256 * 1024)
                 {
                     BootLog.Log("memory: collect (" + why + ") " + (before / (1024 * 1024)) + "MB -> " +
@@ -368,6 +374,7 @@ namespace MS.Vita
             catch (Exception)
             {
             }
+            PerfProbe.LastUnload = Time.realtimeSinceStartup;
             BootLog.Log("memory: unloaded (" + why + ") alloc=" + before + "MB -> " +
                         MemoryAllocatedMb() + "MB");
             _unloading = false;
@@ -478,7 +485,7 @@ namespace MS.Vita
         private static System.Reflection.PropertyInfo _idProperty;
         private static object _stateMachine;
 
-        private static string GameStateName()
+        internal static string GameStateName()
         {
             try
             {
@@ -563,11 +570,19 @@ namespace MS.Vita
         {
             _frames++;
 
+            // One float store + one compare per frame, no allocation (MS-002). The periodic
+            // `perf:`/slow-frame lines are emitted from the heartbeat block below.
+            PerfProbe.Frame();
+
             if (!_probeStarted)
             {
                 _probeStarted = true;
                 StartCoroutine(Probe());
             }
+
+#if MS_DEV_DIAG
+            DevDiag.Tick();
+#endif
 
             // Replace the game's AudioMixer crossfade (the PSP2 backend does not apply the
             // mixer volume parameters, so the old BGM kept playing over the new one) and
@@ -580,6 +595,14 @@ namespace MS.Vita
             if (!due) return;
             _next = Time.unscaledTime + (float)IntervalSeconds;
             BootLog.FlushPending();
+            string state = GameStateName();
+            // The `alive` line is frame-scheduled above (~1-3 s); the perf window is strictly
+            // 5 s so its p50/p95/p99 describe a fixed span of time whatever the frame rate.
+            if (Time.unscaledTime >= _perfNext)
+            {
+                _perfNext = Time.unscaledTime + (float)IntervalSeconds;
+                PerfProbe.Window(state);
+            }
             BootLog.Log("alive frame=" + Time.frameCount + " updates=" + _frames +
                         " t=" + Time.unscaledTime.ToString("0.0") + "s" +
                         " real=" + Time.realtimeSinceStartup.ToString("0.0") + "s" +
