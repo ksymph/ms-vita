@@ -56,7 +56,7 @@ def build_rewriter() -> bool:
 
 
 def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
-    """Apply the game-assembly edits the Vita POC needs, then verify each step.
+    """Apply the game-assembly edits the Vita port needs, then verify each step.
 
     * ``PCSteamPlatform::Awake`` runs ``SteamAPI.RestartAppIfNecessary``, catches
       ``DllNotFoundException`` and calls ``Application.Quit()``. On Vita there is no
@@ -68,7 +68,7 @@ def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
       ``UnityEngine.MonoBehaviour``.
     * the vendored Rewired integration types are removed (see ``C.VENDORED_REWIRED_TYPES``).
       Nothing outside that folder references them (checked with ``msrewriter refs-to``), and the
-      POC builds only ``MainMenu.unity``, which has no Rewired components.
+      game never activates a vendored ``Rewired.InputManager`` component: the shim owns input.
     """
     if not game_assembly.is_file():
         print(f"[code] missing {game_assembly}")
@@ -278,7 +278,7 @@ def run(*, force: bool = False) -> bool:
     # The vendored Rewired integration inside Assembly-CSharp (input manager, controller
     # templates, user-data stores, UnityUI module) exists to drive the real Rewired. Keeping it
     # would force the shim to reproduce every virtual and interface those types override, so it
-    # is dropped. The POC builds only the title scene, which uses none of them.
+    # is dropped; the game's scenes contain no active vendored Rewired component.
     if not _patch_game_assembly(out / "Assembly-CSharp.dll", out):
         return False
 

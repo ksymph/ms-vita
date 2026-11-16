@@ -93,7 +93,7 @@ REWIRED_WINDOWS = "Rewired_Windows"
 # virtuals or implements its interfaces, which would force the shim to reproduce them.
 #
 # Nothing outside this folder references the dropped types (checked with `msrewriter refs-to`),
-# and the POC builds only MainMenu.unity, which contains no Rewired components. GameController
+# and no game scene activates a vendored Rewired component. GameController
 # still declares `public InputManager InputManager`, so `code` retypes that field first.
 VENDORED_REWIRED_PREFIXES = (
     "Rewired.Integration.UnityUI.",

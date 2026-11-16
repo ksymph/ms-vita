@@ -177,7 +177,7 @@ def stage_project(**_) -> bool:
         shutil.copy2(boot, plugins / "MS.Vita.Boot.dll")
         _log("project", "installed MS.Vita.Boot.dll (log sink -> ux0:data/MonsterSanctuary/log.txt)")
     else:
-        _log("project", "warning: MS.Vita.Boot.dll missing; the POC log will not be written")
+        _log("project", "warning: MS.Vita.Boot.dll missing; log.txt will not be written")
 
     # Editor-side build script (C# 4 compatible).
     src = C.repo_root() / "tools" / "unity" / "BuildPSP2.cs"
@@ -238,7 +238,7 @@ def stage_project(**_) -> bool:
     return True
 
 
-# The POC needs its bootstrap pair (MainMenu + MainScene) plus the New Game scene chain.
+# The build needs its bootstrap pair (MainMenu + MainScene) plus the New Game scene chain.
 #
 # MainMenu's Start() reloads MainScene whenever no GameController exists yet, and MainScene is
 # the bootstrap that creates GameController, GlobalScript and friends before loading MainMenu
@@ -266,7 +266,7 @@ _POC_SCENES = (
 
 
 def _trim_build_scenes(project: Path) -> bool:
-    """Keep only the scenes the POC needs in the build.
+    """Keep only the scenes the build needs today.
 
     Packing all 524 scenes costs tens of minutes per build under Wine and produces a
     multi-gigabyte player for content that is explicitly out of scope. With `MS_SCENE_LIMIT`
@@ -291,7 +291,7 @@ def _trim_build_scenes(project: Path) -> bool:
 
     missing = [s for s in _POC_SCENES if s not in paths]
     if missing:
-        _log("project", f"build settings are missing a required POC scene: {', '.join(missing)}")
+        _log("project", f"build settings are missing a required scene: {', '.join(missing)}")
         return False
 
     limit_text = os.environ.get("MS_SCENE_LIMIT")
