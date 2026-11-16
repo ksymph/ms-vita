@@ -1,7 +1,7 @@
-"""Stage dispatch: rip -> code -> link -> project -> build -> package.
+"""Stage dispatch: doctor/setup -> rip -> code -> project -> build -> package.
 
-The six stages of the upstream model are kept, so each one can be reasoned about and
-compared (input hash, output hash, evidence) in isolation.
+Each stage is kept separate so it can be reasoned about and compared (input hash, output hash,
+evidence) in isolation. `link` is a legacy no-op; IL2CPP linking happens in `build`.
 """
 
 from __future__ import annotations
@@ -63,7 +63,8 @@ def stage_code(force: bool = False, **_) -> bool:
 
 
 def stage_link(**_) -> bool:
-    _log("link", "IL2CPP/linker stage is deferred; the POC targets the Mono AOT backend")
+    _log("link", "legacy no-op: IL2CPP linking happens inside the `build` stage; "
+                 "the Mono AOT backend is not supported")
     return False
 
 

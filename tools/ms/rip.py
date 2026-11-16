@@ -132,6 +132,17 @@ def _is_builtin_guid(guid: str) -> bool:
     return guid.startswith("0000000000000000")
 
 
+# AssetRipper cannot resolve exactly one script GUID in this game: `MainScene`'s `EventSystem`
+# uses a UGUI `StandaloneInputModule` from the `com.unity.ugui` package, which the PC build does
+# not ship as a plugin, so there is no `.meta` to export. The game's own menus are tk2d and never
+# use that EventSystem, and `project` (scene_rules) removes the component. This is the *expected*
+# state of a correct export (docs/build-process.md §4); any other unresolved GUID is a new export
+# problem and fails the stage.
+KNOWN_MISSING_GUIDS = {
+    "f5f67c52d1564df4a8936ccd202a3bd8": "UGUI EventSystem script on MainScene (package not exported)",
+}
+
+
 def verify(proj: Path | None = None) -> bool:
     proj = Path(proj or C.rip_project_dir())
     if not proj.is_dir():
@@ -197,9 +208,14 @@ def verify(proj: Path | None = None) -> bool:
             total_refs += 1
             if guid not in guid_index and not _is_builtin_guid(guid):
                 unresolved[guid] += 1
-    checks.append(C.Check("GUID references resolve", not unresolved,
-                          f"{total_refs - sum(unresolved.values())}/{total_refs} resolved"
-                          + ("" if not unresolved else f", {len(unresolved)} missing: {list(unresolved)[:3]}")))
+    unexpected = {g: n for g, n in unresolved.items() if g not in KNOWN_MISSING_GUIDS}
+    allowed = sorted(g for g in unresolved if g in KNOWN_MISSING_GUIDS)
+    detail = f"{total_refs - sum(unresolved.values())}/{total_refs} resolved"
+    if allowed:
+        detail += f", known exception: {', '.join(allowed)} ({KNOWN_MISSING_GUIDS[allowed[0]].split(' (')[0]})"
+    if unexpected:
+        detail += f", UNEXPECTED {len(unexpected)}: {list(unexpected)[:3]}"
+    checks.append(C.Check("GUID references resolve", not unexpected, detail))
 
     # tk2d: collection data must reference real atlas materials and textures.
     tk2d_ok, tk2d_detail = _check_tk2d(assets, guid_index)

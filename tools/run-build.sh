@@ -9,7 +9,7 @@
 #       > .../artifacts/unity-build-runner.stdout 2>&1 < /dev/null & disown'
 #
 # Environment:
-#   MS_SCRIPTING_BACKEND  Mono2x (default) or IL2CPP
+#   MS_SCRIPTING_BACKEND  IL2CPP (default, supported) or Mono2x (crashes under Wine)
 #   MS_LOG_FILE           path for Unity's editor log; unset/empty -> NUL (recommended)
 #   MS_SCENE_LIMIT        not read here; it is applied by the `project` stage
 set -u
@@ -37,7 +37,7 @@ rm -f "$PROJECT_DIR/Temp/UnityLockfile"
 
 export MS_BUILD_OUTPUT="$OUT"
 export MS_BUILD_STATUS="$STATUS"
-export MS_SCRIPTING_BACKEND="${MS_SCRIPTING_BACKEND:-Mono2x}"
+export MS_SCRIPTING_BACKEND="${MS_SCRIPTING_BACKEND:-IL2CPP}"
 
 # Unity writes one log line per object it reads while packing scenes, with a stack trace.
 # That reached 1.3 GB and 5.2 GB on this project and the logging dominated wall time, so the

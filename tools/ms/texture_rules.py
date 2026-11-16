@@ -1,29 +1,22 @@
 """Texture import rules for the `project` stage.
 
-The rip's ``.meta`` files leave ``platformSettings`` at ``Automatic``, and Unity 2018.2 resolves
-"automatic" for the PSP2 target to **BC7** — a desktop format the Vita's PowerVR SGX543 cannot
-sample. Every sprite and text atlas then samples as black/transparent while the game runs
-perfectly: the menu is invisible, and only the handful of textures that stayed ``RGBA32`` (particle
-sheets, the generated ``Font Texture``, ``GlowyStar``) still draw, which is exactly the small
-"burning" patch that appeared on device.
+The rip's ``.meta`` files leave ``platformSettings`` at ``Automatic``, and this PSP2 backend
+resolves "automatic" to **DXT5** — a desktop format the Vita's PowerVR SGX543 cannot sample.
+Older exports also shipped **BC7**. Every sprite and text atlas then samples as
+black/transparent while the game runs perfectly: the menu is invisible, and only the handful of
+textures that stayed ``RGBA32`` (particle sheets, the generated ``Font Texture``, ``GlowyStar``)
+still draw, which is exactly the small "burning" patch that appeared on device.
 
-Measured in the built player (UnityPy, 2026-11-14): ``sharedassets0.assets`` 62 × BC7 + 8 × RGBA32,
-``sharedassets1.assets`` 3 × BC7 + 4 × RGBA32, ``globalgamemanagers.assets`` 3 × BC7.
+Measured in the built player (UnityPy): the first export packed 62 × BC7 + 8 × RGBA32, and a
+PVRTC test packed 51 × DXT5 + 19 × RGBA32, while ``GetAutomaticFormat("PSP2")`` reports ``DXT5``.
+An explicit ``PVRTC_RGBA4`` override is accepted by the importer but converted to DXT5 by the
+player build, so **only uncompressed formats survive**. RGBA4444 (format 13) also survives and
+halves the bytes; it is used for the large sprite/monster atlases, which the device pass showed
+render correctly. Backgrounds stay RGBA32 because native 2048² RGBA4444 backgrounds rendered
+black and intermittently hung the additive MainMenu load.
 
-The conclusion is *uncompressed only* for this backend: an explicit ``PVRTC_RGBA4`` override is
-accepted by the importer (the editor reads it back as ``format=PVRTC_RGBA4 (33)``) but the PSP2
-player build converts it to **DXT5**, i.e. straight back to an unsamplable format. Verified by
-building once with PVRTC: the packed player then contained 51 × DXT5 + 19 × RGBA32, while
-``GetAutomaticFormat("PSP2")`` reports ``DXT5`` for this backend. Only uncompressed formats survive
-that path, so memory has to come from size instead of compression:
-
-* every texture → ``RGBA32``, uncompressed
-* ``maxTextureSize`` capped (``MS_TEXTURE_MAX``, default **512**) because all 103 PNGs at full size
-  are 221.9 MB, at 1024 they are 94.0 MB and at 512 they are **33.4 MB** — and the Vita gives an
-  app roughly 223 MB in total, with ~56 MB already used by the scene.""
-
-The override is written as an explicit ``buildTarget: PSP2`` entry so the choice does not depend on
-the editor's "automatic" table again; the existing ``DefaultTexturePlatform`` entry is kept for
+The override is written as an explicit ``buildTarget: PSP2`` entry so the choice does not depend
+on the editor's "automatic" table again; the existing ``DefaultTexturePlatform`` entry is kept for
 every other platform.
 """
 

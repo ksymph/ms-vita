@@ -34,7 +34,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--force", action="store_true", help="re-export even if the output exists")
     p.add_argument("--dry-run", action="store_true", help="print what would run, change nothing")
     p.add_argument("--backend", choices=["Mono2x", "IL2CPP"], default=None,
-                   help="PSP2 scripting backend for the build stage (default: Mono2x)")
+                   help="PSP2 scripting backend for the build stage (default: IL2CPP)")
     args = p.parse_args(argv)
 
     if args.dry_run:

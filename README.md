@@ -1,30 +1,33 @@
-# Monster Sanctuary → PS Vita (POC)
+# Monster Sanctuary → PS Vita
 
-A proof-of-concept port of the owned PC build of **Monster Sanctuary 2.2.2.1** (Unity
-2018.4.30f1, Mono) to the **PlayStation Vita**, producing one bootable VPK that reaches the
-title screen and accepts D-pad/left-stick + Cross input.
+A port of the owned PC build of **Monster Sanctuary 2.2.2.1** (Unity 2018.4.30f1, Mono) to the
+**PlayStation Vita** using Unity’s PS Vita build support. The VPK boots on retail hardware, renders
+the title and gameplay, accepts Vita input, plays HEVAG audio, round-trips saves/options, and passes
+an 8-minute soak.
 
-Scope is deliberately tiny: all 524 scenes, save integrity, audio fidelity, framerate tuning,
-LiveArea polish and online play are out of scope.
+The project is moving from the proof of concept to **1.0**: all game scenes, console-complete
+UI/input/touch/LiveArea, presentation fixes, and stable performance/memory. The plan and release
+gate are in [`../docs/roadmap.md`](../docs/roadmap.md); current state in
+[`../docs/status.md`](../docs/status.md).
 
 ## Documentation
 
 The docs live at the workspace root, outside this repository (they describe the workspace, not just
 this package):
 
-- [`../docs/build-process.md`](../docs/build-process.md) — how this port is built, stage by stage,
-  with current restrictions and the improvement roadmap
-- [`../docs/notes.md`](../docs/notes.md) — current state, next steps, decisions, device-run timeline
+- [`../docs/README.md`](../docs/README.md) — the index and conventions
+- [`../docs/status.md`](../docs/status.md) — current truth, known issues, baseline
+- [`../docs/roadmap.md`](../docs/roadmap.md) — 1.0 milestones and release gate
+- [`../docs/tasks/1.0.md`](../docs/tasks/1.0.md) — task cards
+- [`../docs/build-process.md`](../docs/build-process.md) — stages, host, packaging, knobs
+- [`../docs/port-rules.md`](../docs/port-rules.md) — the patch catalogue
+- [`../docs/testing.md`](../docs/testing.md) — device-run protocol and regression suite
 - [`../docs/blueprint.md`](../docs/blueprint.md) — generalizable Unity → PS Vita playbook
-- [`../docs/vita-input-mapping.md`](../docs/vita-input-mapping.md) — measured Vita input table
-
-Status in one line: the VPK boots on hardware, reaches the title screen, stick/D-pad + Cross
-work, and the menu now matches the PC build's colours and hover pulse (`../log/frame-title.png`).
 
 ## Layout
 
 ```text
-build.py                 # CLI: doctor, setup, rip, code, link, project, build, package
+build.py                 # CLI: doctor, setup, rip, code, project, build, package
 tools/ms/
   common.py              # pinned versions/hashes, paths, host + Wine mechanics
   doctor.py              # environment checks (fails loudly, tells you what to run)
@@ -32,28 +35,28 @@ tools/ms/
   pe_stubs.py            # generated PE stubs for those workarounds
   rip.py                 # AssetRipper 2.0 HTTP driver + rip verification
   code.py                # Cecil rewrites, shim install, reference gates
-  pipeline.py            # stage dispatch
+  pipeline.py            # stage dispatch, scene list
   yaml_rules.py          # quote ' #' scalars Unity would truncate
   texture_rules.py       # force Vita-samplable texture formats
-  shader_rules.py        # install hand-authored shaders, remap built-ins
+  shader_rules.py        # install authored shaders, remap built-ins
+  audio_rules.py         # HEVAG import overrides, preload/streaming
+  scene_rules.py         # dropped components, asset→scene cycles
   shim.py                # build the Rewired shim and the boot log sink
   package.py             # .self -> eboot.bin (trial flag) -> VPK
-tools/rewriter/          # Mono.Cecil tool: rename/stub/drop/guard/method-return/resolve
+tools/rewriter/          # Mono.Cecil tool: rename/stub/drop/guard/method ops/resolve
 tools/compat/            # RewiredShim (Rewired_Core replacement), VitaBoot (log sink)
 tools/unity/BuildPSP2.cs # editor-side PSP2 build entry point (C# 4)
 ```
 
 Generated output lives **outside** this repo, in the staging workspace: `work/` (rips,
-generated projects), `builds/` (players, VPKs), `artifacts/` (logs).
+generated projects), `builds/` (players, VPKs), `artifacts/` (logs), `log/` (device dumps).
 
 ## Host model
-
-The stages are split by what each one actually needs:
 
 | Stage | Runs on |
 |---|---|
 | `rip`, `code`, `project`, `package` | Linux native |
-| `link`, `build` | Linux host via **Wine** (`~/.wine-unity2018`) |
+| `build` | Linux host via **Wine** (`~/.wine-unity2018`) |
 
 Inside the OpenCode Flatpak sandbox, host commands are relayed automatically with
 `flatpak-spawn --host`; on the host itself they run directly.
@@ -61,33 +64,34 @@ Inside the OpenCode Flatpak sandbox, host commands are relayed automatically wit
 ## Usage
 
 ```bash
-python3 build.py doctor          # verify game, Wine prefix, SDK, stubs, disk
-python3 build.py setup           # (re)inject the two Wine stubs, idempotently
+python3 build.py doctor          # verify game, Wine prefix, SDK, stubs, HEVAG encoder, disk
+python3 build.py setup           # (re)inject the Wine stubs, idempotently
 python3 build.py rip             # AssetRipper export at TargetVersion=2018.2.19f1
-python3 build.py code            # rename assemblies (Cecil) + Rewired stub + hash manifest
-python3 build.py project         # assemble the buildable project
-python3 build.py package         # eboot.bin + trial-flag patch + VPK
-
+python3 build.py code            # rename assemblies + Rewired shim + IL patches + manifest
+python3 build.py project         # assemble the buildable project and apply asset rules
 tools/build-host.sh              # build the PSP2 player (detached on the host)
 tail -f ../artifacts/unity-build-status.txt
+python3 build.py package         # eboot.bin + trial-flag patch + VPK
 ```
 
-`build-host.sh` exists because `flatpak-spawn` children are reaped when the agent's shell exits:
-a build started from the sandbox dies mid-flight and poisons the next run. Start builds through
-the wrapper, never with a bare `python3 build.py build` inside the sandbox.
+`build-host.sh` exists because `flatpak-spawn` children are reaped when the agent’s shell exits: a
+build started from the sandbox dies mid-flight and poisons the next run. Start builds through the
+wrapper, never with a bare `python3 build.py build` inside the sandbox.
 
-The editor log is discarded (`NUL`) by default: Unity 2018.2 writes one warning *per object* it
-reads while packing scenes, which reached 1.3 GB and 5.2 GB and dominated wall time. Progress
-comes from `artifacts/unity-build-status.txt`; set `MS_LOG_FILE=...` only when diagnosing.
+The editor log is discarded (`NUL`) by default: Unity 2018.2 writes one warning *per object* while
+packing scenes. Progress comes from `artifacts/unity-build-status.txt`; set
+`MS_BUILD_LOG_FILTER=1` for phase lines, or `MS_LOG_FILE=...` for the raw log.
 
 Environment overrides: `MS_GAME`, `MS_WORKSPACE`, `MS_WINE_PREFIX`, `MS_TARGET`, `MS_WORK`,
-`MS_BUILDS`, `MS_ARTIFACTS`, `MS_SCENE_LIMIT` (default 2 scenes: `MainMenu` + `MainScene`),
-`MS_SCRIPTING_BACKEND` (`IL2CPP` is the supported one), `MS_TEXTURE_MAX` (default 512),
-`MS_LOG_FILE`, `MS_DEV_BUILD`, `MS_GUARD_INIT`, `MS_GUARD_COMPONENTS`.
+`MS_BUILDS`, `MS_ARTIFACTS`, `MS_SCENE_LIMIT` (unset = the seven `_POC_SCENES`; `0` = all 524),
+`MS_SCRIPTING_BACKEND` (`IL2CPP` is supported), `MS_TEXTURE_MAX` (512),
+`MS_TEXTURE_MAX_DETAIL` (2048), `MS_TEXTURE_MAX_BACKGROUND` (1024), `MS_AUDIO_STREAM_KB` (512),
+`MS_LOG_FILE`, `MS_BUILD_LOG_FILTER`, `MS_DEV_BUILD`, `MS_GUARD_INIT`, `MS_GUARD_COMPONENTS`.
+The full table is in [`../docs/build-process.md`](../docs/build-process.md#9-environment-variables-and-knobs).
 
 ## Licences
 
 The pipeline code here is original. It follows the architecture of
-[`xob0t/crow-country-vita`](https://github.com/xob0t/crow-country-vita) (MIT), which is
-**not** vendored in this repository. Game data, the Sony SDK, Unity installers, rips, players
-and VPKs are never committed.
+[`xob0t/crow-country-vita`](https://github.com/xob0t/crow-country-vita) (MIT), which is **not**
+vendored in this repository. Game data, the Sony SDK, Unity installers, rips, players and VPKs are
+never committed.
