@@ -151,30 +151,15 @@ def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
             "--from", "0.85", "--to", "0.9",
             "--from", "0.75", "--to", "0.85",
         ]),
-        # SelectionView pulses GlowingColor -> Color.gray (0.5). With normal menu text now
-        # 0.75, the 0.5 end dips darker than normal and the hover target can stick dark. Lift
-        # the pulse end to 0.8 so the pulse runs 1.0 -> 0.8, above normal, and returns near it.
-        ("selection-pulse", [
-            "replace-gray",
-            "--method", "SelectionView::StartTweenOnMonster",
-            "--value", "0.8",
-        ]),
-        # MenuListItem's normal branch uses Color.gray (0.5) for info text, icons, base
-        # elements and the background. Lift that one branch to 0.8; the disabled branches use
-        # explicit 0.3/0.15/0.2 Color constructors and are darkened below.
-        ("menu-normal", [
-            "replace-gray",
-            "--method", "MenuListItem::UpdateColor",
-            "--value", "0.8",
-        ]),
-        ("menu-disabled", [
-            "replace-float",
-            "--method", "MenuListItem::UpdateColor",
-            "--from", "0.3", "--to", "0.2",
-            "--from", "0.15", "--to", "0.1",
-            "--from", "0.2", "--to", "0.15",
-            "--from", "0.35", "--to", "0.25",
-        ]),
+        # PC runtime dump (BepInEx, 2026-11-16): SelectionView/MenuList GlowingColor is
+        # 0.75 and the pulse end is Color.gray (0.5). MenuListItem's normal branch is
+        # Color.gray (0.5); disabled/locked branches are 0.3/0.15/0.2/0.35. Leave all of
+        # those authored values alone: the normal colour must stay exactly Color.gray so
+        # UpdateColorForElement disables ColorTweenOverwriter, as it does on PC. The old
+        # 0.8/1.0 ladder made normal items "not grey", which added overwriters and caused
+        # the first-open and return-from-menu stickiness.
+        # The title logo (TitleAnimation) is still lifted below; the user accepted its
+        # current pulse, and it is a deliberate presentation change.
         ("rewired-drop", None),  # built below (variable argument list)
     ]
 
