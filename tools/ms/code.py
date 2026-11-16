@@ -160,6 +160,16 @@ def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
         # the first-open and return-from-menu stickiness.
         # The title logo (TitleAnimation) is still lifted below; the user accepted its
         # current pulse, and it is a deliberate presentation change.
+        # The PC dump shows MenuListItem.UpdateColor writes data.color, but the mesh
+        # colours are still the previous value in the same call; tk2d queues the mesh
+        # update. On Vita that queue can outlive the menu transition and leave the old
+        # (dark) colour on screen. Flush the tk2d queue whenever a text colour is set;
+        # this is a renderer refresh, not a colour change.
+        ("text-commit", [
+            "append-call",
+            "--method", "tk2dTextMesh::set_color",
+            "--call", "tk2dTextMesh::Commit",
+        ]),
         ("rewired-drop", None),  # built below (variable argument list)
     ]
 
