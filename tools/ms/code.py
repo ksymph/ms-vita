@@ -127,6 +127,30 @@ def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
         ("options-persist", [
             "options-persist",
         ]),
+        # Brightness policy: the prefab 0.5 default is repaired to white in `project`, but the
+        # player/follower are also set to GameDefines.Gray (0.5) at runtime. Lift only those
+        # normal-state endpoints; menu/disabled/overlay effects keep their authored colours.
+        ("player-bright", [
+            "replace-field",
+            "--method", "GameController::OnSceneLoaded",
+            "--method", "PlayerController::StartTeleport",
+            "--method", "PlayerController::FinishTeleporting",
+            "--method", "PlayerController::Clear",
+            "--method", "PlayerFollower::EndGhostform",
+            "--method", "PlayerFollower::SetVisible",
+            "--from", "GameDefines::Gray",
+            "--to", "GameDefines::White",
+        ]),
+        # The title logo's ColorTween deliberately pulses grey (0.56 -> 0.46). Keep the pulse
+        # but move it to a bright range so it still animates without being dim.
+        ("title-bright", [
+            "replace-float",
+            "--method", "TitleAnimation::Start",
+            "--from", "0.56", "--to", "0.95",
+            "--from", "0.46", "--to", "0.85",
+            "--from", "0.85", "--to", "0.95",
+            "--from", "0.75", "--to", "0.9",
+        ]),
         ("rewired-drop", None),  # built below (variable argument list)
     ]
 

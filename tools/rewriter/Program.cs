@@ -93,6 +93,10 @@ internal static class Program
                     return RetConcat(args.Skip(1).ToArray());
                 case "options-persist":
                     return OptionsPersist(args.Skip(1).ToArray());
+                case "replace-field":
+                    return ReplaceField(args.Skip(1).ToArray());
+                case "replace-float":
+                    return ReplaceFloat(args.Skip(1).ToArray());
                 case "guard":
                     return Guard(args.Skip(1).ToArray());
                 case "method-return":
@@ -2278,6 +2282,156 @@ internal static class Program
         il.Add(Instruction.Create(OpCodes.Ldc_I4_1));
         il.Add(Instruction.Create(OpCodes.Ret));
         Console.WriteLine($"options-persist {method.Name} -> BinaryFormatter {fileName}");
+    }
+
+    /// <summary>
+    /// Replace one static field load with another in the named methods. Used to lift the
+    /// player/follower normal colour from GameDefines.Gray (0.5) to GameDefines.White while
+    /// leaving menu/disabled/overlay effects on their authored colours.
+    /// </summary>
+    private static int ReplaceField(string[] args)
+    {
+        if (args.Length < 4)
+        {
+            Console.Error.WriteLine(
+                "usage: msrewriter replace-field <in.dll> <out.dll> --method Type::Name [--method ...] --from Type::Field --to Type::Field");
+            return 1;
+        }
+
+        string inPath = args[0], outPath = args[1], fromSpec = null, toSpec = null;
+        var methodSpecs = new List<string>();
+        for (int i = 2; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--method": methodSpecs.Add(args[++i]); break;
+                case "--from": fromSpec = args[++i]; break;
+                case "--to": toSpec = args[++i]; break;
+                default:
+                    Console.Error.WriteLine($"replace-field: unknown option {args[i]}");
+                    return 1;
+            }
+        }
+        if (fromSpec == null || toSpec == null || methodSpecs.Count == 0)
+        {
+            Console.Error.WriteLine("replace-field: need --from, --to and at least one --method");
+            return 1;
+        }
+
+        static (string type, string field) Split(string spec)
+        {
+            int split = spec.LastIndexOf("::", StringComparison.Ordinal);
+            if (split < 0) throw new ArgumentException($"expected Type::Field: {spec}");
+            return (spec[..split], spec[(split + 2)..]);
+        }
+
+        var (fromType, fromName) = Split(fromSpec);
+        var (toType, toName) = Split(toSpec);
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+        var target = module.GetType(toType)?.Fields.FirstOrDefault(f => f.Name == toName);
+        if (target == null)
+        {
+            Console.Error.WriteLine($"replace-field: target field not found: {toSpec}");
+            return 1;
+        }
+
+        int total = 0;
+        foreach (string spec in methodSpecs)
+        {
+            int split = spec.LastIndexOf("::", StringComparison.Ordinal);
+            var type = split < 0 ? null : module.GetType(spec[..split]);
+            var method = type?.Methods.FirstOrDefault(m => m.Name == spec[(split + 2)..] && m.HasBody);
+            if (method == null)
+            {
+                Console.Error.WriteLine($"replace-field: method not found: {spec}");
+                return 1;
+            }
+            int count = 0;
+            foreach (var instruction in method.Body.Instructions)
+            {
+                if (instruction.OpCode != OpCodes.Ldsfld) continue;
+                if (instruction.Operand is not FieldReference field) continue;
+                if (field.DeclaringType.FullName != fromType || field.Name != fromName) continue;
+                instruction.Operand = target;
+                count++;
+            }
+            total += count;
+            Console.WriteLine($"replace-field {spec}: {count} {fromName} -> {toName}");
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        Console.WriteLine($"replace-field total {total}");
+        return 0;
+    }
+
+    /// <summary>
+    /// Replace float constants in one method. Used for the title logo's grey pulse (0.46-0.56)
+    /// so it keeps pulsing but around a bright value.
+    /// </summary>
+    private static int ReplaceFloat(string[] args)
+    {
+        if (args.Length < 3)
+        {
+            Console.Error.WriteLine(
+                "usage: msrewriter replace-float <in.dll> <out.dll> --method Type::Name --from N --to N [--from N --to N ...]");
+            return 1;
+        }
+
+        string inPath = args[0], outPath = args[1], spec = null;
+        var pairs = new List<(float from, float to)>();
+        float? pending = null;
+        for (int i = 2; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--method": spec = args[++i]; break;
+                case "--from": pending = float.Parse(args[++i], System.Globalization.CultureInfo.InvariantCulture); break;
+                case "--to":
+                    if (pending == null) { Console.Error.WriteLine("replace-float: --to without --from"); return 1; }
+                    pairs.Add((pending.Value, float.Parse(args[++i], System.Globalization.CultureInfo.InvariantCulture)));
+                    pending = null;
+                    break;
+                default:
+                    Console.Error.WriteLine($"replace-float: unknown option {args[i]}");
+                    return 1;
+            }
+        }
+        if (spec == null || pairs.Count == 0 || pending != null)
+        {
+            Console.Error.WriteLine("replace-float: need --method and complete --from/--to pairs");
+            return 1;
+        }
+
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+        int split = spec.LastIndexOf("::", StringComparison.Ordinal);
+        var type = split < 0 ? null : module.GetType(spec[..split]);
+        var method = type?.Methods.FirstOrDefault(m => m.Name == spec[(split + 2)..] && m.HasBody);
+        if (method == null)
+        {
+            Console.Error.WriteLine($"replace-float: method not found: {spec}");
+            return 1;
+        }
+
+        int total = 0;
+        foreach (var instruction in method.Body.Instructions)
+        {
+            if (instruction.OpCode != OpCodes.Ldc_R4 || instruction.Operand is not float value) continue;
+            foreach (var (from, to) in pairs)
+            {
+                if (Math.Abs(value - from) < 0.0001f)
+                {
+                    instruction.Operand = to;
+                    total++;
+                    break;
+                }
+            }
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        Console.WriteLine($"replace-float {spec}: {total} constant(s)");
+        return 0;
     }
 
     private static int RetConcat(string[] args)

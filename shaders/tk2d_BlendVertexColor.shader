@@ -64,7 +64,7 @@ Shader "tk2d/BlendVertexColor"
                 v2f o;
                 o.vertex = UnityObjectToClipPos(v.vertex);
                 o.texcoord = TRANSFORM_TEX(v.texcoord, _MainTex);
-                o.color = fixed4(1, 1, 1, v.color.a);
+                o.color = v.color;
                 return o;
             }
 
