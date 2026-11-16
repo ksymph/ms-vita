@@ -127,39 +127,10 @@ def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
         ("options-persist", [
             "options-persist",
         ]),
-        # Brightness policy: the prefab 0.5 default is repaired to white in `project`, but the
-        # player/follower are also set to GameDefines.Gray (0.5) at runtime. Lift only those
-        # normal-state endpoints; menu/disabled/overlay effects keep their authored colours.
-        ("player-bright", [
-            "replace-field",
-            "--method", "GameController::OnSceneLoaded",
-            "--method", "PlayerController::StartTeleport",
-            "--method", "PlayerController::FinishTeleporting",
-            "--method", "PlayerController::Clear",
-            "--method", "PlayerFollower::EndGhostform",
-            "--method", "PlayerFollower::SetVisible",
-            "--from", "GameDefines::Gray",
-            "--to", "GameDefines::White",
-        ]),
-        # The title logo's ColorTween deliberately pulses grey (0.56 -> 0.46). Keep the pulse
-        # but move it to a bright range so it still animates without being dim.
-        ("title-bright", [
-            "replace-float",
-            "--method", "TitleAnimation::Start",
-            "--from", "0.56", "--to", "0.85",
-            "--from", "0.46", "--to", "1.0",
-            "--from", "0.85", "--to", "0.9",
-            "--from", "0.75", "--to", "0.85",
-        ]),
-        # PC runtime dump (BepInEx, 2026-11-16): SelectionView/MenuList GlowingColor is
-        # 0.75 and the pulse end is Color.gray (0.5). MenuListItem's normal branch is
-        # Color.gray (0.5); disabled/locked branches are 0.3/0.15/0.2/0.35. Leave all of
-        # those authored values alone: the normal colour must stay exactly Color.gray so
-        # UpdateColorForElement disables ColorTweenOverwriter, as it does on PC. The old
-        # 0.8/1.0 ladder made normal items "not grey", which added overwriters and caused
-        # the first-open and return-from-menu stickiness.
-        # The title logo (TitleAnimation) is still lifted below; the user accepted its
-        # current pulse, and it is a deliberate presentation change.
+        # PC runtime dump (BepInEx, 2026-11-16): the authored menu tints are 0.5/0.75/
+        # 0.3/0.15/0.35 and the shipped shader applies the missing 2x vertex transfer.
+        # Leave the game colours alone; the shaders now carry the transfer, so the old
+        # player/title/menu brightness compensations are gone.
         # The PC dump shows MenuListItem.UpdateColor writes data.color, but the mesh
         # colours are still the previous value in the same call; tk2d queues the mesh
         # update. On Vita that queue can outlive the menu transition and leave the old
