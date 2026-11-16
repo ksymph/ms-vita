@@ -97,6 +97,8 @@ internal static class Program
                     return ReplaceField(args.Skip(1).ToArray());
                 case "replace-float":
                     return ReplaceFloat(args.Skip(1).ToArray());
+                case "replace-gray":
+                    return ReplaceGray(args.Skip(1).ToArray());
                 case "guard":
                     return Guard(args.Skip(1).ToArray());
                 case "method-return":
@@ -2431,6 +2433,98 @@ internal static class Program
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
         module.Write(outPath);
         Console.WriteLine($"replace-float {spec}: {total} constant(s)");
+        return 0;
+    }
+
+    /// <summary>
+    /// Replace Color.gray (the selection pulse's dark end) with new Color(value,value,value,1)
+    /// in one method. Used to lift the SelectionView pulse above the normal menu-item colour.
+    /// </summary>
+    private static int ReplaceGray(string[] args)
+    {
+        string inPath = args.Length > 0 ? args[0] : null;
+        string outPath = args.Length > 1 ? args[1] : null;
+        string spec = null;
+        float value = 0.8f;
+        if (inPath == null || outPath == null)
+        {
+            Console.Error.WriteLine("usage: msrewriter replace-gray <in.dll> <out.dll> --method Type::Name --value N");
+            return 1;
+        }
+        for (int i = 2; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--method": spec = args[++i]; break;
+                case "--value": value = float.Parse(args[++i], System.Globalization.CultureInfo.InvariantCulture); break;
+                default:
+                    Console.Error.WriteLine($"replace-gray: unknown option {args[i]}");
+                    return 1;
+            }
+        }
+        if (spec == null)
+        {
+            Console.Error.WriteLine("replace-gray: need --method");
+            return 1;
+        }
+
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+        int split = spec.LastIndexOf("::", StringComparison.Ordinal);
+        var type = split < 0 ? null : module.GetType(spec[..split]);
+        var method = type?.Methods.FirstOrDefault(m => m.Name == spec[(split + 2)..] && m.HasBody);
+        if (method == null)
+        {
+            Console.Error.WriteLine($"replace-gray: method not found: {spec}");
+            return 1;
+        }
+
+        MethodReference colorCtor = method.Body.Instructions
+            .Select(i => i.Operand).OfType<MethodReference>()
+            .FirstOrDefault(m => m.Name == ".ctor" && m.DeclaringType.FullName == "UnityEngine.Color");
+        if (colorCtor == null)
+        {
+            foreach (var candidate in module.GetTypes())
+            {
+                foreach (var candidateMethod in candidate.Methods)
+                {
+                    if (!candidateMethod.HasBody) continue;
+                    colorCtor = candidateMethod.Body.Instructions
+                        .Select(i => i.Operand).OfType<MethodReference>()
+                        .FirstOrDefault(m => m.Name == ".ctor" && m.DeclaringType.FullName == "UnityEngine.Color");
+                    if (colorCtor != null) break;
+                }
+                if (colorCtor != null) break;
+            }
+        }
+        if (colorCtor == null)
+        {
+            Console.Error.WriteLine("replace-gray: UnityEngine.Color constructor not found");
+            return 1;
+        }
+
+        var il = method.Body.GetILProcessor();
+        int replaced = 0;
+        foreach (var instruction in method.Body.Instructions.ToList())
+        {
+            if (instruction.OpCode != OpCodes.Call || instruction.Operand is not MethodReference getter) continue;
+            if (getter.Name != "get_gray" || getter.DeclaringType.FullName != "UnityEngine.Color") continue;
+
+            var emitted = new[]
+            {
+                Instruction.Create(OpCodes.Ldc_R4, value),
+                Instruction.Create(OpCodes.Ldc_R4, value),
+                Instruction.Create(OpCodes.Ldc_R4, value),
+                Instruction.Create(OpCodes.Ldc_R4, 1f),
+                Instruction.Create(OpCodes.Newobj, colorCtor),
+            };
+            il.Replace(instruction, emitted[0]);
+            for (int i = 1; i < emitted.Length; i++) il.InsertAfter(emitted[i - 1], emitted[i]);
+            replaced++;
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        Console.WriteLine($"replace-gray {spec}: {replaced} Color.gray -> Color({value})");
         return 0;
     }
 

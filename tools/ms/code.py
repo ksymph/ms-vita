@@ -147,9 +147,17 @@ def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
             "replace-float",
             "--method", "TitleAnimation::Start",
             "--from", "0.56", "--to", "0.95",
-            "--from", "0.46", "--to", "0.85",
+            "--from", "0.46", "--to", "0.6",
             "--from", "0.85", "--to", "0.95",
             "--from", "0.75", "--to", "0.9",
+        ]),
+        # SelectionView pulses GlowingColor -> Color.gray (0.5). With normal menu text now
+        # 0.75, the 0.5 end dips darker than normal and the hover target can stick dark. Lift
+        # the pulse end to 0.8 so the pulse runs 1.0 -> 0.8, above normal, and returns near it.
+        ("selection-pulse", [
+            "replace-gray",
+            "--method", "SelectionView::StartTweenOnMonster",
+            "--value", "0.8",
         ]),
         ("rewired-drop", None),  # built below (variable argument list)
     ]

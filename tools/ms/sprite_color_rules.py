@@ -21,13 +21,24 @@ _REPLACEMENTS = (
     # serialized sprite/text defaults (AssetRipper's tk2d default)
     ("_color: {r: 0.5, g: 0.5, b: 0.5, a: 1}",
      "_color: {r: 1, g: 1, b: 1, a: 1}"),
+    ("_color: {r: 0.5019608, g: 0.5019608, b: 0.5019608, a: 1}",
+     "_color: {r: 1, g: 1, b: 1, a: 1}"),
     ("_color2: {r: 0.5, g: 0.5, b: 0.5, a: 1}",
+     "_color2: {r: 1, g: 1, b: 1, a: 1}"),
+    ("_color2: {r: 0.5019608, g: 0.5019608, b: 0.5019608, a: 1}",
      "_color2: {r: 1, g: 1, b: 1, a: 1}"),
     ("color: {r: 0.5, g: 0.5, b: 0.5, a: 1}",
      "color: {r: 1, g: 1, b: 1, a: 1}"),
-    # MenuListItem multiplies its text colour by this and then by 2; 0.5 made it 0.5 grey
+    ("color: {r: 0.5019608, g: 0.5019608, b: 0.5019608, a: 1}",
+     "color: {r: 1, g: 1, b: 1, a: 1}"),
+    # MenuListItem multiplies its text colour by this and then by 2. 0.75 puts normal text
+    # just under the selection pulse's 0.8 minimum, so hovering visibly brightens and returning
+    # does not leave a dark item.
     ("TextColorOverride: {r: 0.5, g: 0.5, b: 0.5, a: 1}",
-     "TextColorOverride: {r: 1, g: 1, b: 1, a: 1}"),
+     "TextColorOverride: {r: 0.75, g: 0.75, b: 0.75, a: 1}"),
+    # SelectionView's bright pulse starts here.
+    ("GlowingColor: {r: 0.75, g: 0.75, b: 0.75, a: 1}",
+     "GlowingColor: {r: 1, g: 1, b: 1, a: 1}"),
 )
 
 
