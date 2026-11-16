@@ -38,19 +38,30 @@ namespace MS.Vita
         private static bool _chordLatch;
         private static bool _fileWarpDone;
         private static bool _warped;
+        private static int _warpFrame;
         private static string _fileTarget;
         private static bool _fileRead;
+        private static int _dumpNext;
+        private static int _lastKeys = -1;
 
-        /// <summary>Per frame: key chords and the one-shot file warp. Cheap (two Input reads).</summary>
+        /// <summary>Per frame: key chords, the file triggers and the one-shot file warp.</summary>
         public static void Tick()
         {
             LoadScenes();
             FileWarp();
+            FileDump();
+            KeyEdges();
 
-            bool chord = Input.GetKey(KeyCode.Joystick1Button4) &&
-                         Input.GetKey(KeyCode.Joystick1Button5);
-            bool next = chord && Input.GetKey(KeyCode.Joystick1Button6);   // L+R+Select
-            bool dump = chord && Input.GetKey(KeyCode.Joystick1Button7);   // L+R+Start
+            // A warp parks the game in PreparingChangeScene/ChangingScene for a second or two.
+            // Re-arm after ~4 s so the next chord warps to the next scene instead of being eaten
+            // by the first one (found by inspection before run 45; the first build re-armed never).
+            if (_warped && Time.frameCount - _warpFrame > 240) _warped = false;
+
+            bool left = Input.GetKey(KeyCode.Joystick1Button4);
+            bool right = Input.GetKey(KeyCode.Joystick1Button5);
+            bool select = Input.GetKey(KeyCode.Joystick1Button6);
+            bool start = Input.GetKey(KeyCode.Joystick1Button7);
+            bool chord = left && right;
             if (!chord)
             {
                 _chordLatch = false;
@@ -58,16 +69,63 @@ namespace MS.Vita
             }
             if (_chordLatch) return;   // one action per press
             _chordLatch = true;
-            if (dump)
+            if (start)
             {
                 DumpSceneList();
                 DumpParticles("key L+R+Start");
                 DumpAssets("key L+R+Start");
             }
-            else if (next)
+            else if (select)
             {
                 Cycle(1);
             }
+        }
+
+        /// <summary>
+        /// Rising/falling edges of L/R/Select/Start. One line per press proves that
+        /// `Input.GetKey(KeyCode.Joystick1Button…)` sees the pad at all — without that evidence a
+        /// silent chord is ambiguous between "not pressed" and "not readable".
+        /// </summary>
+        private static void KeyEdges()
+        {
+            int mask = (Input.GetKey(KeyCode.Joystick1Button4) ? 1 : 0) |
+                       (Input.GetKey(KeyCode.Joystick1Button5) ? 2 : 0) |
+                       (Input.GetKey(KeyCode.Joystick1Button6) ? 4 : 0) |
+                       (Input.GetKey(KeyCode.Joystick1Button7) ? 8 : 0);
+            if (mask == _lastKeys) return;
+            _lastKeys = mask;
+            if (mask == 0) return;
+            BootLog.Log("[dev] keys L=" + ((mask & 1) != 0 ? 1 : 0) +
+                        " R=" + ((mask & 2) != 0 ? 1 : 0) +
+                        " Select=" + ((mask & 4) != 0 ? 1 : 0) +
+                        " Start=" + ((mask & 8) != 0 ? 1 : 0));
+        }
+
+        /// <summary>
+        /// Drop `dump.txt` into ux0:data/MonsterSanctuary and the next tick dumps once, then
+        /// deletes the file. Repeatable: create it again for another dump (60-frame cooldown).
+        /// </summary>
+        private static void FileDump()
+        {
+            if (Time.frameCount < _dumpNext) return;
+            if (Time.frameCount % 30 != 0) return;
+            string path = Path.Combine(DataDirectory, "dump.txt");
+            try
+            {
+                if (!File.Exists(path)) return;
+                File.Delete(path);
+            }
+            catch (Exception e)
+            {
+                _dumpNext = int.MaxValue;   // cannot consume it: do not dump every tick
+                BootLog.Log("[dev] dump.txt could not be consumed: " + e.GetType().Name);
+                return;
+            }
+            _dumpNext = Time.frameCount + 60;
+            BootLog.Log("[dev] dump.txt consumed");
+            DumpSceneList();
+            DumpParticles("dump.txt");
+            DumpAssets("dump.txt");
         }
 
         /// <summary>Called ~2 s after every additively loaded gameplay scene.</summary>
@@ -139,7 +197,14 @@ namespace MS.Vita
             return 0;
         }
 
-        /// <summary>Warp once to the scene named in warp.txt, as soon as the game is playable.</summary>
+        /// <summary>
+        /// Warp once to a scene selected by a file, as soon as the game is playable.
+        ///
+        /// Two ways, because editing a file's *contents* on a Vita is awkward:
+        ///   ux0:data/MonsterSanctuary/warp.txt          first line = scene name or 1-based index
+        ///   ux0:data/MonsterSanctuary/warp-<SceneName>  an empty file whose *name* is the target
+        ///                                              (VitaShell: New → File, type the name)
+        /// </summary>
         private static void FileWarp()
         {
             if (_fileWarpDone) return;
@@ -157,10 +222,22 @@ namespace MS.Vita
                             if (line.Length > 0 && !line.StartsWith("#")) { _fileTarget = line; break; }
                         }
                     }
+                    if (_fileTarget == null)
+                    {
+                        string[] markers = Directory.GetFiles(DataDirectory, "warp-*");
+                        if (markers != null && markers.Length > 0)
+                        {
+                            string marker = Path.GetFileName(markers[0]);
+                            _fileTarget = marker.Substring("warp-".Length);
+                            if (_fileTarget.EndsWith(".txt"))
+                                _fileTarget = _fileTarget.Substring(0, _fileTarget.Length - 4);
+                        }
+                    }
+                    if (_fileTarget != null) BootLog.Log("[dev] warp file target='" + _fileTarget + "'");
                 }
                 catch (Exception e)
                 {
-                    BootLog.Log("[dev] warp.txt read failed: " + e.GetType().Name);
+                    BootLog.Log("[dev] warp file read failed: " + e.GetType().Name);
                 }
             }
             string target = _fileTarget;
@@ -219,6 +296,7 @@ namespace MS.Vita
                 if (method == null) { BootLog.Log("[dev] warp: no StartSceneChange"); return; }
 
                 _warped = true;
+                _warpFrame = Time.frameCount;
                 BootLog.Log("[dev] warp -> '" + scene + "' (" + (_index + 1) + "/" + _scenes.Length +
                             ") from state=" + state);
                 method.Invoke(controller, new object[] { scene, new Vector2(0f, 0f), toStart, 0.4f, "", false });
@@ -238,46 +316,70 @@ namespace MS.Vita
         {
             try
             {
-                ParticleSystem[] systems = UnityEngine.Object.FindObjectsOfType<ParticleSystem>();
+                // `FindObjectsOfType` skips inactive objects, `FindObjectsOfTypeAll` also returns
+                // prefab assets. The interesting set for a leak is: every instantiated scene
+                // object, active or not. Run 45 logged count=0 in North1/North2 and that was
+                // ambiguous without the resident count.
+                ParticleSystem[] active = UnityEngine.Object.FindObjectsOfType<ParticleSystem>();
+                ParticleSystem[] all = Resources.FindObjectsOfTypeAll<ParticleSystem>();
+                var resident = new List<ParticleSystem>(all.Length);
+                for (int i = 0; i < all.Length; i++)
+                {
+                    ParticleSystem ps = all[i];
+                    if (ps == null) continue;
+                    if (!ps.gameObject.scene.IsValid()) continue;   // prefab/asset, not a scene object
+                    resident.Add(ps);
+                }
+
                 int playing = 0;
                 int particles = 0;
-                for (int i = 0; i < systems.Length; i++)
+                for (int i = 0; i < resident.Count; i++)
                 {
-                    if (systems[i].isPlaying) playing++;
-                    particles += systems[i].particleCount;
+                    if (resident[i].isPlaying) playing++;
+                    particles += resident[i].particleCount;
                 }
-                BootLog.Log("[dev] particles why='" + why + "' count=" + systems.Length +
-                            " playing=" + playing + " live=" + particles);
+                BootLog.Log("[dev] particles why='" + why + "' active=" + active.Length +
+                            " resident=" + resident.Count + " playing=" + playing +
+                            " live=" + particles);
 
                 int shown = 0;
-                for (int i = 0; i < systems.Length && shown < MaxParticleLines; i++)
+                // Active systems first, then inactive ones that still hold particles (the leak
+                // shape MS-202 is looking for).
+                for (int i = 0; i < resident.Count && shown < MaxParticleLines; i++)
                 {
-                    ParticleSystem ps = systems[i];
-                    if (!ps.isPlaying && ps.particleCount == 0) continue;
-                    Vector3 position = ps.transform.position;
-                    ParticleSystem.MainModule main = ps.main;
-                    Renderer renderer = ps.GetComponent<Renderer>();
-                    BootLog.Log("[dev]   p" + shown + " '" + ps.name + "'" +
-                                " pos=" + position.x.ToString("0.0") + "," + position.y.ToString("0.0") +
-                                "," + position.z.ToString("0.0") +
-                                " sim=" + main.simulationSpace +
-                                " playing=" + ps.isPlaying +
-                                " n=" + ps.particleCount +
-                                " layer=" + ps.gameObject.layer +
-                                " order=" + (renderer == null ? 0 : renderer.sortingOrder) +
-                                " active=" + ps.gameObject.activeInHierarchy +
-                                " parent=" + ParentChain(ps.transform));
+                    ParticleSystem ps = resident[i];
+                    bool isActive = ps.gameObject.activeInHierarchy;
+                    if (!isActive && ps.particleCount == 0) continue;
+                    if (isActive && !ps.isPlaying && ps.particleCount == 0) continue;
+                    PrintParticle(shown, ps, isActive);
                     shown++;
                 }
-                if (systems.Length > shown && shown == MaxParticleLines)
+                if (resident.Count > shown && shown == MaxParticleLines)
                 {
-                    BootLog.Log("[dev]   … " + (systems.Length - shown) + " more particle systems");
+                    BootLog.Log("[dev]   … " + (resident.Count - shown) + " more particle systems");
                 }
             }
             catch (Exception e)
             {
                 BootLog.Log("[dev] particle dump failed: " + e.GetType().Name + ": " + e.Message);
             }
+        }
+
+        private static void PrintParticle(int index, ParticleSystem ps, bool isActive)
+        {
+            Vector3 position = ps.transform.position;
+            ParticleSystem.MainModule main = ps.main;
+            Renderer renderer = ps.GetComponent<Renderer>();
+            BootLog.Log("[dev]   p" + index + " '" + ps.name + "'" +
+                        " pos=" + position.x.ToString("0.0") + "," + position.y.ToString("0.0") +
+                        "," + position.z.ToString("0.0") +
+                        " sim=" + main.simulationSpace +
+                        " playing=" + ps.isPlaying +
+                        " n=" + ps.particleCount +
+                        " layer=" + ps.gameObject.layer +
+                        " order=" + (renderer == null ? 0 : renderer.sortingOrder) +
+                        " active=" + isActive +
+                        " parent=" + ParentChain(ps.transform));
         }
 
         private static string ParentChain(Transform transform)
@@ -308,13 +410,15 @@ namespace MS.Vita
         {
             try
             {
-                BootLog.Log("[dev] assets why='" + why + "' total " + Totals());
+                _estimated = false;
+                BootLog.Log("[dev] assets why='" + why + "' total " + Totals() + EstimatedSuffix());
                 for (int s = 0; s < UnityEngine.SceneManagement.SceneManager.sceneCount; s++)
                 {
                     UnityEngine.SceneManagement.Scene scene =
                         UnityEngine.SceneManagement.SceneManager.GetSceneAt(s);
                     if (!scene.IsValid() || !scene.isLoaded) continue;
-                    BootLog.Log("[dev] assets scene='" + scene.name + "' " + SceneAssets(scene));
+                    BootLog.Log("[dev] assets scene='" + scene.name + "' " + SceneAssets(scene) +
+                                EstimatedSuffix());
                 }
             }
             catch (Exception e)
@@ -390,12 +494,60 @@ namespace MS.Vita
         {
             try
             {
-                return UnityEngine.Profiling.Profiler.GetRuntimeMemorySizeLong(asset);
+                long size = UnityEngine.Profiling.Profiler.GetRuntimeMemorySizeLong(asset);
+                if (size > 0) return size;
             }
             catch (Exception)
             {
-                return 0;
             }
+            // The PSP2 release player reports 0 from the profiler (run 45: every size was 0.0MB
+            // while the counts were correct). Estimate from the asset's own metadata instead, and
+            // mark the whole line so nobody reads an estimate as a measurement.
+            _estimated = true;
+            return Estimate(asset);
+        }
+
+        private static long Estimate(UnityEngine.Object asset)
+        {
+            try
+            {
+                Texture2D texture = asset as Texture2D;
+                if (texture != null)
+                    return (long)texture.width * texture.height * BytesPerPixel(texture.format);
+
+                AudioClip clip = asset as AudioClip;
+                if (clip != null)
+                    return (long)clip.samples * clip.channels * 2;   // decoded 16-bit PCM
+
+                Mesh mesh = asset as Mesh;
+                if (mesh != null)
+                    return (long)mesh.vertexCount * 24L;   // position/normal/uv + indices
+
+            }
+            catch (Exception)
+            {
+            }
+            return 0;
+        }
+
+        private static int BytesPerPixel(TextureFormat format)
+        {
+            switch (format)
+            {
+                case TextureFormat.Alpha8: return 1;
+                case TextureFormat.RGB24: return 3;
+                case TextureFormat.RGBA4444:
+                case TextureFormat.ARGB4444:
+                case TextureFormat.RGB565: return 2;
+                default: return 4;   // RGBA32/ARGB32/BGRA32/compressed-atlas equivalents
+            }
+        }
+
+        private static bool _estimated;
+
+        private static string EstimatedSuffix()
+        {
+            return _estimated ? " (estimated)" : "";
         }
 
         private static string Mb(long bytes)
