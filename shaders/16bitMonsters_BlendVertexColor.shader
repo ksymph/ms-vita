@@ -72,7 +72,7 @@ Shader "16bitMonsters/BlendVertexColor"
             fixed4 frag (v2f i) : SV_Target
             {
                 fixed4 c = tex2D(_MainTex, i.texcoord) * i.color * _Color;
-                return c;
+                return fixed4(c.rgb * c.a, c.a);
             }
             ENDCG
         }
