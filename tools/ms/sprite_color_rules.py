@@ -17,8 +17,18 @@ from pathlib import Path
 
 # Only the exact serialized default; intentional greys (0.376, 0.502, alpha/gradient variants)
 # and the runtime GameDefines.Gray states are left alone.
-_DEFAULT_GREY = "_color: {r: 0.5, g: 0.5, b: 0.5, a: 1}"
-_WHITE = "_color: {r: 1, g: 1, b: 1, a: 1}"
+_REPLACEMENTS = (
+    # serialized sprite/text defaults (AssetRipper's tk2d default)
+    ("_color: {r: 0.5, g: 0.5, b: 0.5, a: 1}",
+     "_color: {r: 1, g: 1, b: 1, a: 1}"),
+    ("_color2: {r: 0.5, g: 0.5, b: 0.5, a: 1}",
+     "_color2: {r: 1, g: 1, b: 1, a: 1}"),
+    ("color: {r: 0.5, g: 0.5, b: 0.5, a: 1}",
+     "color: {r: 1, g: 1, b: 1, a: 1}"),
+    # MenuListItem multiplies its text colour by this and then by 2; 0.5 made it 0.5 grey
+    ("TextColorOverride: {r: 0.5, g: 0.5, b: 0.5, a: 1}",
+     "TextColorOverride: {r: 1, g: 1, b: 1, a: 1}"),
+)
 
 
 def _log(message: str) -> None:
@@ -35,11 +45,15 @@ def apply(project: Path) -> bool:
             text = path.read_text(encoding="utf-8", errors="surrogateescape")
         except OSError:
             continue
-        count = text.count(_DEFAULT_GREY)
+        count = 0
+        for old, new in _REPLACEMENTS:
+            hits = text.count(old)
+            if hits:
+                text = text.replace(old, new)
+                count += hits
         if not count:
             continue
-        path.write_text(text.replace(_DEFAULT_GREY, _WHITE),
-                        encoding="utf-8", errors="surrogateescape")
+        path.write_text(text, encoding="utf-8", errors="surrogateescape")
         changed += count
         files += 1
 
