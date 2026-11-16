@@ -70,7 +70,8 @@ Shader "tk2d/BlendVertexColor"
 
             fixed4 frag (v2f i) : SV_Target
             {
-                return tex2D(_MainTex, i.texcoord) * i.color * _Color;
+                fixed4 c = tex2D(_MainTex, i.texcoord) * i.color * _Color;
+                return fixed4(c.rgb * c.a, c.a);
             }
             ENDCG
         }

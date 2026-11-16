@@ -30,8 +30,10 @@ The shipped blend state is **premultiplied**:
 | `16bitMonsters/AdditiveVertexColor` | `One OneMinusSrcColor` |
 
 The sources originally used `SrcAlpha OneMinusSrcAlpha` / `SrcAlpha One`; that double-multiplied
-atlas alpha on semi-transparent pixels and made trees/UI/soft sprites dim while opaque ground
-looked normal. The current sources match the shipped `Shader` state.
+atlas alpha on semi-transparent pixels. The current sources match the shipped `Shader` state and
+premultiply the fragment (`c.rgb * c.a`) so transparent texels do not leak RGB as coloured
+squares. The remaining dimness was separate: AssetRipper wrote a 0.5 grey `_color` default on
+12,970 tk2d sprites; `tools/ms/sprite_color_rules.py` repairs only that default to white.
 
 Usage in `MainMenu`: `16bitMonsters/BlendVertexColor` ×112 renderers,
 `tk2d/BlendVertexColor` ×9, `Legacy Shaders/Particles/Alpha Blended` ×1.

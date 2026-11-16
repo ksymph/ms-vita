@@ -14,7 +14,7 @@ from . import code as code_mod
 from . import common as C
 from . import doctor as doctor_mod
 from . import package as package_mod
-from . import audio_rules, platform_setup, rip as rip_mod, scene_rules, shader_rules, texture_rules, yaml_rules
+from . import audio_rules, platform_setup, rip as rip_mod, scene_rules, shader_rules, sprite_color_rules, texture_rules, yaml_rules
 
 STAGES = ("rip", "code", "link", "project", "build", "package")
 
@@ -196,6 +196,13 @@ def stage_project(**_) -> bool:
     # truncate at the comment marker (duplicate loca key -> GameController.Awake throws).
     if not yaml_rules.fix_plain_scalars_with_hash(out):
         _log("project", "asset text still contains scalars Unity would truncate")
+        return False
+
+    # AssetRipper wrote 0.5 grey as the default _color on most tk2d sprite components; the
+    # runtime sets grey/white explicitly for disabled/light states, so the prefab default is
+    # white. This is the device-visible "trees/UI/sprites dim, ground normal" fix.
+    if not sprite_color_rules.apply(out):
+        _log("project", "no grey sprite defaults found; check the export changed shape")
         return False
 
     # Texture rules: Unity resolves "automatic" to BC7 for PSP2, which the Vita cannot sample,
