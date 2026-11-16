@@ -1,14 +1,17 @@
-// tk2d/BlendVertexColor — hand-authored replacement for 2D Toolkit's sprite shader.
+// tk2d/BlendVertexColor — recovered from the PC build.
 //
-// tk2d is vendored into MS.Vita.Game.dll and is the game's whole UI/text/sprite framework.
-// Its stock sprite shader is an unlit, alpha-blended, vertex-coloured draw: the tint lives in
-// the mesh vertex colours, and the atlas page arrives as _MainTex.
+// Source: PC `sharedassets0.assets`, shader `tk2d/BlendVertexColor` (exported
+// asset name `blendvertexcolor`). The recovered DXBC is deliberately simpler
+// than the 16bitMonsters shaders:
 //
-// The shipped asset pins the contract: one property _MainTex, one subshader, one pass,
-// IgnoreProjector=true, Queue=Transparent (materials carry m_CustomRenderQueue: 3000),
-// Cull Off, Lighting Off, ZTest LEqual. Output = texture * vertex colour.
+//   vs_4_0: o.color = v.color;
+//   ps_4_0: c = tex * tint; out = (c.rgb * c.a, c.a);
 //
-// Kept SGX543-safe: no lighting, no fog, no keywords, fixed-precision arithmetic.
+// There is no 2x transfer and no 0.5/highlight curve here. The 2x is specific
+// to 16bitMonsters, which is what the menu text/background and selection
+// arrows use; applying it to tk2d sprites was an over-correction.
+//
+// SGX543-safe: unlit, no keywords, no fog, fixed-precision arithmetic.
 Shader "tk2d/BlendVertexColor"
 {
     Properties
@@ -64,7 +67,7 @@ Shader "tk2d/BlendVertexColor"
                 v2f o;
                 o.vertex = UnityObjectToClipPos(v.vertex);
                 o.texcoord = TRANSFORM_TEX(v.texcoord, _MainTex);
-                o.color = fixed4(v.color.rgb * 2.0, v.color.a);
+                o.color = v.color;
                 return o;
             }
 

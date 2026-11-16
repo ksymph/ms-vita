@@ -1,11 +1,13 @@
 """Sprite-colour repair for the `project` stage.
 
 The PC runtime dump (2026-11-16) shows the serialized tk2d tints are not an AssetRipper
-default: menu sprites really are 0.5, and the shipped shader applies the missing 2x
+default: menu sprites really are 0.5, and the recovered PC shader applies the missing
 transfer (normal menu text/background 0.5 renders as #FE/#FF). The old rule rewrote those
 0.5 values to white, which doubled the brightness once the shader transfer was corrected.
 
-Keep the authored serialized colours. The 2x transfer lives in the authored shaders.
+Keep the authored serialized colours. The transfer lives in the authored shaders; it is
+not a plain 2x but the PC fragment's `min(tint, 0.5) * 2` base plus the `max(tint - 0.5, 0)`
+highlight blend toward white.
 """
 
 from __future__ import annotations
@@ -18,5 +20,5 @@ def _log(message: str) -> None:
 
 
 def apply(project: Path) -> bool:
-    _log("authored tk2d tints kept; shader applies the PC 2x vertex transfer")
+    _log("authored tk2d tints kept; shader applies the PC base/highlight transfer")
     return True

@@ -1,10 +1,12 @@
-// 16bitMonsters/AdditiveVertexColor — hand-authored replacement for the shipped shader.
+// 16bitMonsters/AdditiveVertexColor — recovered from the PC build.
 //
-// Same contract as 16bitMonsters/BlendVertexColor (one _MainTex, one pass, Transparent,
-// Cull Off, Lighting Off, ZTest LEqual, vertex colour multiplied in); the only difference is
-// additive blending: SrcAlpha One.
+// The vertex and fragment programs are identical to
+// 16bitMonsters/BlendVertexColor; only the blend state differs:
+// One OneMinusSrcColor. The fragment writes premultiplied colour with the
+// same 0.5 base / 0.5 highlight curve, so additive effects keep the PC
+// response.
 //
-// Kept SGX543-safe: no lighting, no fog, no keywords, fixed-precision arithmetic.
+// SGX543-safe: unlit, no keywords, no fog, fixed-precision arithmetic.
 Shader "16bitMonsters/AdditiveVertexColor"
 {
     Properties
@@ -60,14 +62,20 @@ Shader "16bitMonsters/AdditiveVertexColor"
                 v2f o;
                 o.vertex = UnityObjectToClipPos(v.vertex);
                 o.texcoord = TRANSFORM_TEX(v.texcoord, _MainTex);
-                o.color = fixed4(v.color.rgb * 2.0, v.color.a);
+                o.color = v.color;
                 return o;
             }
 
             fixed4 frag (v2f i) : SV_Target
             {
-                fixed4 c = tex2D(_MainTex, i.texcoord) * i.color * _Color;
-                return fixed4(c.rgb * c.a, c.a);
+                fixed4 c = tex2D(_MainTex, i.texcoord) * _Color;
+                fixed3 tint = i.color.rgb;
+                fixed3 low = min(tint, fixed3(0.5, 0.5, 0.5));
+                fixed3 high = max(tint - fixed3(0.5, 0.5, 0.5), fixed3(0.0, 0.0, 0.0));
+                fixed3 base = low * (2.0 * c.rgb);
+                fixed3 rgb = base + high * (2.0 * (1.0 - base));
+                fixed a = c.a * i.color.a;
+                return fixed4(rgb * a, a);
             }
             ENDCG
         }

@@ -1,15 +1,46 @@
-# Shaders — hand-authored, not decompiled
+# Shaders — recovered from the PC build
 
-**Decision (2026-11-13):** recreate the three custom shaders from scratch. Do **not** attempt
-to decompile them. AssetRipper Free exports dummy bodies and decompilation is a Premium
-feature, but there is nothing here worth decompiling: the game data pins the entire contract,
-and each shader is one texture, one pass, vertex-coloured.
+**Status (2026-11-16):** the three custom shaders are no longer approximations. Their compiled
+DXBC was recovered from the PC `sharedassets0.assets` with AssetRipper 1.3.5 (the last build
+that exposes the compressed shader blob) and disassembled with 3Dmigoto's
+`cmd_Decompiler.exe -d`. The sources in this directory implement the exact vertex/fragment
+programs.
 
-**Status (2026-11-13): implemented and verified.** The sources in this directory are installed
-by `tools/ms/shader_rules.py` from the `project` stage, and a real PSP2 build now reports
-**zero** `Shader error` lines.
+## Recovered programs
 
-## Facts extracted from the shipped build (UnityPy)
+`16bitMonsters/BlendVertexColor` and `16bitMonsters/AdditiveVertexColor` share the same
+vertex and fragment code; only the blend state differs.
+
+```hlsl
+// vertex
+o.color = v.color;
+
+// fragment
+base      = 2 * min(vertex.rgb, 0.5) * tex.rgb;
+highlight = 2 * max(vertex.rgb - 0.5, 0);
+rgb       = base + highlight * (1 - base);
+alpha     = tex.a * vertex.a;
+out       = (rgb * alpha, alpha);
+```
+
+This is the important part: the 2x transfer applies only below 0.5. At 0.5 the output is the
+texture; at 0.75 it is `0.5 + 0.5*tex`, so a dark button texture brightens while a white font
+glyph stays white. A plain 2x clamps both endpoints to white and removes the hover pulse.
+
+`tk2d/BlendVertexColor` is simpler:
+
+```hlsl
+// vertex
+o.color = v.color;
+
+// fragment
+c   = tex * vertex;
+out = (c.rgb * c.a, c.a);
+```
+
+There is no 2x transfer and no 0.5/highlight curve in tk2d.
+
+## Facts extracted from the shipped build
 
 | Shader | Properties | Subshaders / passes | Tags |
 |---|---|---|---|
@@ -18,7 +49,7 @@ by `tools/ms/shader_rules.py` from the `project` stage, and a real PSP2 build no
 | `tk2d/BlendVertexColor` | `_MainTex ("Base (RGB) Trans (A)")` | 1 / 1 | `IgnoreProjector=true`, `Queue=Transparent` |
 
 All three: `Cull Off`, `Lighting Off`, `ZTest LEqual`, no fog, no keywords, only `_MainTex`
-(plus the optional `_Color` tint). Materials using them carry `m_CustomRenderQueue: 3000`
+(plus our optional `_Color` tint). Materials using them carry `m_CustomRenderQueue: 3000`
 (Transparent).
 
 The shipped blend state is **premultiplied**:
@@ -29,25 +60,15 @@ The shipped blend state is **premultiplied**:
 | `tk2d/BlendVertexColor` | `One OneMinusSrcAlpha` |
 | `16bitMonsters/AdditiveVertexColor` | `One OneMinusSrcColor` |
 
-The sources originally used `SrcAlpha OneMinusSrcAlpha` / `SrcAlpha One`; that double-multiplied
-atlas alpha on semi-transparent pixels. The current sources match the shipped `Shader` state and
-premultiply the fragment (`c.rgb * c.a`) so transparent texels do not leak RGB as coloured
-squares. The remaining dimness was separate: AssetRipper wrote a 0.5 grey `_color` default on
-12,970 tk2d sprites; `tools/ms/sprite_color_rules.py` repairs only that default to white.
+The recovered fragments premultiply before that blend. Without it, transparent texels leak
+their RGB as coloured squares.
+
+`_Color ("Tint", Color) = (1,1,1,1)` is a **Vita-only** extension for material fades: the PC
+shader has only `_MainTex`, but the game logs the missing `_Color` property otherwise. White is
+the default, so the recovered PC result is unchanged.
 
 Usage in `MainMenu`: `16bitMonsters/BlendVertexColor` ×112 renderers,
 `tk2d/BlendVertexColor` ×9, `Legacy Shaders/Particles/Alpha Blended` ×1.
-
-The only difference between the two `16bitMonsters` variants is the blend:
-
-| Shader | Blend |
-|---|---|
-| `BlendVertexColor` | `One OneMinusSrcAlpha` |
-| `AdditiveVertexColor` | `One OneMinusSrcColor` |
-
-`tk2d/BlendVertexColor` is tk2d's stock sprite shader and has the same shape (alpha blended,
-vertex colour multiplied). The only runtime `Shader.Find` in the game's managed code is
-`tk2d/BlendVertexColor` (verified by scanning the assemblies for shader-name strings).
 
 ## The sources
 
@@ -57,9 +78,9 @@ vertex colour multiplied). The only runtime `Shader.Find` in the game's managed 
 | `16bitMonsters_AdditiveVertexColor.shader` | `Assets/Shader/16bitMonsters_AdditiveVertexColor.shader` |
 | `tk2d_BlendVertexColor.shader` | `Assets/Resources/blendvertexcolor.shader` |
 
-Each is ~70 lines: one `_MainTex`, one `CGPROGRAM` pass, `fixed` arithmetic,
-`UnityObjectToClipPos` + `TRANSFORM_TEX`, output `tex2D(_MainTex, uv) * vertexColour`,
-`Fallback Off`. SGX543-safe: no lighting, no fog, no `multi_compile`, no keywords.
+Each is one `_MainTex`, one `CGPROGRAM` pass, `fixed` arithmetic,
+`UnityObjectToClipPos` + `TRANSFORM_TEX`, and `Fallback Off`. SGX543-safe: no lighting, no fog,
+no `multi_compile`, no keywords.
 
 ## Engine shaders: the stubs are deleted, not rewritten
 

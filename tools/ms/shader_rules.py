@@ -6,8 +6,10 @@ to compile for ``psp2`` and the materials render with the error shader.
 
 Two kinds of shader have to be dealt with differently:
 
-* the three game-specific shaders are hand-authored (``ms-vita/shaders/``); the shipped asset
-  pins their contract, so decompiling them is neither possible with the free tool nor necessary;
+* the three game-specific shaders are authored in ``ms-vita/shaders/``. Their PC vertex and
+  fragment math was recovered with AssetRipper 1.3.5 (the last build with shader
+  decompilation) plus DXBC disassembly; the current free AssetRipper still emits dummy
+  bodies, so these sources stay checked in rather than generated;
 * the three ``Legacy Shaders/Particles/*`` stubs are Unity *built-ins* that AssetRipper shadowed
   with dummy copies. In Unity 2018.2 the engine names them ``Particles/*`` (the ``Legacy
   Shaders/`` prefix was dropped), so the fix is to re-point the handful of materials that use

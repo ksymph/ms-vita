@@ -1,15 +1,24 @@
-// 16bitMonsters/BlendVertexColor — hand-authored replacement for the shipped shader.
+// 16bitMonsters/BlendVertexColor — recovered from the PC build, not approximated.
 //
-// The original was not exported by AssetRipper Free (dummy bodies only) and is not worth
-// decompiling: the shipped asset pins the whole contract.
-//   * one property, _MainTex ("Base (RGB) Trans (A)")
-//   * one subshader, one pass
-//   * IgnoreProjector=true, Queue=Transparent (materials carry m_CustomRenderQueue: 3000)
-//   * Cull Off, Lighting Off, ZTest LEqual
-//   * vertex colour multiplied into the texture
-// The only difference from AdditiveVertexColor is the blend mode.
+// Source: PC Monster Sanctuary 2.2.2.1 `sharedassets0.assets`, shader
+// `16bitMonsters/BlendVertexColor`. The shader asset was extracted with AssetRipper
+// 1.3.5 (the last build with shader decompilation), its compressed shader blob was
+// LZ4-decompressed, and the two DXBC programs were disassembled:
 //
-// Kept SGX543-safe: no lighting, no fog, no keywords, fixed-precision arithmetic.
+//   vs_4_0: o.color = v.color;
+//   ps_4_0: base = 2 * min(tint, 0.5) * tex;
+//           highlight = 2 * max(tint - 0.5, 0);
+//           rgb = base + highlight * (1 - base);
+//           alpha = tex.a * tint.a;
+//           out = rgb * alpha, alpha
+//
+// The `max`/`min` pair is the whole reason the hover pulse exists: values <= 0.5
+// are a normal 2x tint, while values > 0.5 use the upper 0.5 range to blend the
+// texture toward white. A plain `vertex.rgb * 2` clamps both 0.5 and 0.75 to
+// white, which is why the menu lost its pulse. This is the PC math, including
+// its 8-bit clipping behaviour.
+//
+// SGX543-safe: unlit, no keywords, no fog, fixed-precision arithmetic.
 Shader "16bitMonsters/BlendVertexColor"
 {
     Properties
@@ -65,14 +74,20 @@ Shader "16bitMonsters/BlendVertexColor"
                 v2f o;
                 o.vertex = UnityObjectToClipPos(v.vertex);
                 o.texcoord = TRANSFORM_TEX(v.texcoord, _MainTex);
-                o.color = fixed4(v.color.rgb * 2.0, v.color.a);
+                o.color = v.color;
                 return o;
             }
 
             fixed4 frag (v2f i) : SV_Target
             {
-                fixed4 c = tex2D(_MainTex, i.texcoord) * i.color * _Color;
-                return fixed4(c.rgb * c.a, c.a);
+                fixed4 c = tex2D(_MainTex, i.texcoord) * _Color;
+                fixed3 tint = i.color.rgb;
+                fixed3 low = min(tint, fixed3(0.5, 0.5, 0.5));
+                fixed3 high = max(tint - fixed3(0.5, 0.5, 0.5), fixed3(0.0, 0.0, 0.0));
+                fixed3 base = low * (2.0 * c.rgb);
+                fixed3 rgb = base + high * (2.0 * (1.0 - base));
+                fixed a = c.a * i.color.a;
+                return fixed4(rgb * a, a);
             }
             ENDCG
         }
