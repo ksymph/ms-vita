@@ -99,6 +99,8 @@ internal static class Program
                     return ReplaceFloat(args.Skip(1).ToArray());
                 case "replace-gray":
                     return ReplaceGray(args.Skip(1).ToArray());
+                case "append-call":
+                    return AppendCall(args.Skip(1).ToArray());
                 case "guard":
                     return Guard(args.Skip(1).ToArray());
                 case "method-return":
@@ -2478,9 +2480,13 @@ internal static class Program
             return 1;
         }
 
+        // Use the three-float Color constructor (alpha defaults to 1). The methods also
+        // contain a four-float constructor; matching on arity is essential, otherwise the
+        // emitted stack has one value too few for the constructor.
         MethodReference colorCtor = method.Body.Instructions
             .Select(i => i.Operand).OfType<MethodReference>()
-            .FirstOrDefault(m => m.Name == ".ctor" && m.DeclaringType.FullName == "UnityEngine.Color");
+            .FirstOrDefault(m => m.Name == ".ctor" && m.DeclaringType.FullName == "UnityEngine.Color"
+                                 && m.Parameters.Count == 3);
         if (colorCtor == null)
         {
             foreach (var candidate in module.GetTypes())
@@ -2490,7 +2496,8 @@ internal static class Program
                     if (!candidateMethod.HasBody) continue;
                     colorCtor = candidateMethod.Body.Instructions
                         .Select(i => i.Operand).OfType<MethodReference>()
-                        .FirstOrDefault(m => m.Name == ".ctor" && m.DeclaringType.FullName == "UnityEngine.Color");
+                        .FirstOrDefault(m => m.Name == ".ctor" && m.DeclaringType.FullName == "UnityEngine.Color"
+                                             && m.Parameters.Count == 3);
                     if (colorCtor != null) break;
                 }
                 if (colorCtor != null) break;
@@ -2509,12 +2516,12 @@ internal static class Program
             if (instruction.OpCode != OpCodes.Call || instruction.Operand is not MethodReference getter) continue;
             if (getter.Name != "get_gray" || getter.DeclaringType.FullName != "UnityEngine.Color") continue;
 
+            // The constructor found in the original body is Color(float,float,float); alpha is 1.
             var emitted = new[]
             {
                 Instruction.Create(OpCodes.Ldc_R4, value),
                 Instruction.Create(OpCodes.Ldc_R4, value),
                 Instruction.Create(OpCodes.Ldc_R4, value),
-                Instruction.Create(OpCodes.Ldc_R4, 1f),
                 Instruction.Create(OpCodes.Newobj, colorCtor),
             };
             il.Replace(instruction, emitted[0]);
@@ -2525,6 +2532,72 @@ internal static class Program
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
         module.Write(outPath);
         Console.WriteLine($"replace-gray {spec}: {replaced} Color.gray -> Color({value})");
+        return 0;
+    }
+
+    /// <summary>
+    /// Append `this.Call()` just before the final ret of a method. Used on
+    /// MenuListItem::set_IsSelected so the normal colour is re-applied whenever the selection
+    /// changes; otherwise the old item can keep the selection tween's end colour.
+    /// </summary>
+    private static int AppendCall(string[] args)
+    {
+        if (args.Length < 4)
+        {
+            Console.Error.WriteLine(
+                "usage: msrewriter append-call <in.dll> <out.dll> --method Type::Name --call Type::Name");
+            return 1;
+        }
+
+        string inPath = args[0], outPath = args[1], methodSpec = null, callSpec = null;
+        for (int i = 2; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--method": methodSpec = args[++i]; break;
+                case "--call": callSpec = args[++i]; break;
+                default:
+                    Console.Error.WriteLine($"append-call: unknown option {args[i]}");
+                    return 1;
+            }
+        }
+        if (methodSpec == null || callSpec == null)
+        {
+            Console.Error.WriteLine("append-call: need --method and --call");
+            return 1;
+        }
+
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+        static (TypeDefinition type, string name) FindType(ModuleDefinition mod, string spec)
+        {
+            int split = spec.LastIndexOf("::", StringComparison.Ordinal);
+            if (split < 0) throw new ArgumentException($"expected Type::Method: {spec}");
+            return (mod.GetType(spec[..split]), spec[(split + 2)..]);
+        }
+
+        var (type, methodName) = FindType(module, methodSpec);
+        var method = type?.Methods.FirstOrDefault(m => m.Name == methodName && m.HasBody);
+        var (callType, callName) = FindType(module, callSpec);
+        var call = callType?.Methods.FirstOrDefault(m => m.Name == callName && m.Parameters.Count == 0);
+        if (method == null || call == null)
+        {
+            Console.Error.WriteLine($"append-call: method/call not found ({methodSpec}, {callSpec})");
+            return 1;
+        }
+
+        var ret = method.Body.Instructions.LastOrDefault(i => i.OpCode == OpCodes.Ret);
+        if (ret == null)
+        {
+            Console.Error.WriteLine($"append-call: {methodSpec} has no ret");
+            return 1;
+        }
+        var il = method.Body.GetILProcessor();
+        il.InsertBefore(ret, Instruction.Create(OpCodes.Ldarg_0));
+        il.InsertBefore(ret, Instruction.Create(call.IsVirtual ? OpCodes.Callvirt : OpCodes.Call, call));
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        Console.WriteLine($"append-call {methodSpec} += {callSpec}");
         return 0;
     }
 

@@ -146,10 +146,10 @@ def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
         ("title-bright", [
             "replace-float",
             "--method", "TitleAnimation::Start",
-            "--from", "0.56", "--to", "0.95",
-            "--from", "0.46", "--to", "0.6",
-            "--from", "0.85", "--to", "0.95",
-            "--from", "0.75", "--to", "0.9",
+            "--from", "0.56", "--to", "0.85",
+            "--from", "0.46", "--to", "1.0",
+            "--from", "0.85", "--to", "0.9",
+            "--from", "0.75", "--to", "0.85",
         ]),
         # SelectionView pulses GlowingColor -> Color.gray (0.5). With normal menu text now
         # 0.75, the 0.5 end dips darker than normal and the hover target can stick dark. Lift
@@ -158,6 +158,22 @@ def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
             "replace-gray",
             "--method", "SelectionView::StartTweenOnMonster",
             "--value", "0.8",
+        ]),
+        # MenuListItem's normal branch uses Color.gray (0.5) for info text, icons, base
+        # elements and the background. Lift that one branch to 0.8; the disabled branches use
+        # explicit 0.3/0.15/0.2 Color constructors and are darkened below.
+        ("menu-normal", [
+            "replace-gray",
+            "--method", "MenuListItem::UpdateColor",
+            "--value", "0.8",
+        ]),
+        ("menu-disabled", [
+            "replace-float",
+            "--method", "MenuListItem::UpdateColor",
+            "--from", "0.3", "--to", "0.2",
+            "--from", "0.15", "--to", "0.1",
+            "--from", "0.2", "--to", "0.15",
+            "--from", "0.35", "--to", "0.25",
         ]),
         ("rewired-drop", None),  # built below (variable argument list)
     ]
