@@ -60,7 +60,7 @@ Shader "16bitMonsters/AdditiveVertexColor"
                 v2f o;
                 o.vertex = UnityObjectToClipPos(v.vertex);
                 o.texcoord = TRANSFORM_TEX(v.texcoord, _MainTex);
-                o.color = v.color;
+                o.color = fixed4(1, 1, 1, v.color.a);
                 return o;
             }
 
