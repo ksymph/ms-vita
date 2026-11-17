@@ -109,6 +109,8 @@ internal static class Program
                     return SkipOptionRows(args.Skip(1).ToArray());
                 case "inject-pinvoke":
                     return InjectPInvoke(args.Skip(1).ToArray());
+                case "inject-exit-bridge":
+                    return InjectExitBridge(args.Skip(1).ToArray());
                 case "replace-int-const":
                     return ReplaceIntConst(args.Skip(1).ToArray());
                 case "redirect-call":
@@ -2866,6 +2868,141 @@ internal static class Program
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
         module.Write(outPath);
         Console.WriteLine($"inject-pinvoke {typeName}::{methodName}(int) -> {library}!{entry}");
+        return 0;
+    }
+
+    /// <summary>
+    /// inject-exit-bridge — add the native exit (MS-105) with diagnostics.
+    ///
+    /// Run 49 showed the injected `__Internal` call was reached (the process died at the press)
+    /// but the Vita reported it as a crash and wrote no dump. This bridge logs around a harmless
+    /// kernel call and around `sceKernelExitProcess`, so the next run says which call faults:
+    ///
+    ///   [Log] [exit] kernel import ok        <- sceKernelGetProcessTimeLow returned
+    ///   [Log] [exit] exit returned           <- sceKernelExitProcess returned instead of exiting
+    ///
+    /// Both P/Invokes use `__Internal`: a library name is a runtime module load (run 48 failed with
+    /// `DllNotFoundException: 'SceKernel'`), while `__Internal` links against libSceKernel_stub.a.
+    /// The game assembly is used because a cross-assembly call into MS.Vita.Boot crashed the 2018.2
+    /// IL2CPP converter.
+    /// </summary>
+    private static int InjectExitBridge(string[] args)
+    {
+        if (args.Length < 4)
+        {
+            Console.Error.WriteLine("usage: msrewriter inject-exit-bridge <in.dll> <out.dll> --type NS.Type");
+            return 1;
+        }
+        string inPath = args[0], outPath = args[1], typeName = null;
+        for (int i = 2; i < args.Length; i++)
+        {
+            if (args[i] == "--type") typeName = args[++i];
+            else
+            {
+                Console.Error.WriteLine($"inject-exit-bridge: unknown option {args[i]}");
+                return 1;
+            }
+        }
+        typeName ??= "MS.Vita.Native";
+
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+        if (module.GetType(typeName) != null)
+        {
+            Console.Error.WriteLine($"inject-exit-bridge: {typeName} already exists");
+            return 1;
+        }
+
+        // Reuse the game's own Debug.Log(object) reference: it is already scoped to
+        // UnityEngine.CoreModule, so the bridge needs no new AssemblyRef.
+        MethodReference debugLog = null;
+        foreach (var scanType in module.GetTypes())
+        {
+            foreach (var method in scanType.Methods)
+            {
+                if (!method.HasBody) continue;
+                foreach (var instruction in method.Body.Instructions)
+                {
+                    if (instruction.OpCode != OpCodes.Call && instruction.OpCode != OpCodes.Callvirt) continue;
+                    if (instruction.Operand is MethodReference callee &&
+                        callee.Name == "Log" &&
+                        callee.DeclaringType.FullName == "UnityEngine.Debug" &&
+                        callee.Parameters.Count == 1)
+                    {
+                        debugLog = callee;
+                        break;
+                    }
+                }
+                if (debugLog != null) break;
+            }
+            if (debugLog != null) break;
+        }
+        if (debugLog == null)
+        {
+            Console.Error.WriteLine("inject-exit-bridge: no UnityEngine.Debug.Log(object) call site found");
+            return 1;
+        }
+
+        int dot = typeName.LastIndexOf('.');
+        string ns = dot < 0 ? "" : typeName[..dot];
+        string name = dot < 0 ? typeName : typeName[(dot + 1)..];
+        var type = new TypeDefinition(ns, name,
+            TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed |
+            TypeAttributes.BeforeFieldInit, module.TypeSystem.Object);
+        module.Types.Add(type);
+
+        var moduleRef = module.ModuleReferences.FirstOrDefault(m => m.Name == "__Internal");
+        if (moduleRef == null)
+        {
+            moduleRef = new ModuleReference("__Internal");
+            module.ModuleReferences.Add(moduleRef);
+        }
+
+        MethodDefinition Pinvoke(string methodName, string entryPoint, TypeReference returnType,
+                                 int intParams)
+        {
+            var pinvoke = new MethodDefinition(methodName,
+                MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.PInvokeImpl,
+                returnType);
+            if (intParams > 0)
+            {
+                pinvoke.Parameters.Add(new ParameterDefinition("status", ParameterAttributes.None,
+                                                              module.TypeSystem.Int32));
+            }
+            pinvoke.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvCdecl, entryPoint, moduleRef);
+            pinvoke.ImplAttributes |= MethodImplAttributes.PreserveSig;
+            type.Methods.Add(pinvoke);
+            return pinvoke;
+        }
+
+        var getTick = Pinvoke("GetProcessTimeLow", "sceKernelGetProcessTimeLow",
+                              module.TypeSystem.UInt32, 0);
+        var exitProcess = Pinvoke("ExitProcess", "sceKernelExitProcess", module.TypeSystem.Void, 1);
+
+        var bridge = new MethodDefinition("ExitToLivearea",
+            MethodAttributes.Public | MethodAttributes.Static, module.TypeSystem.Void);
+        bridge.Body.InitLocals = false;
+        var il = bridge.Body.Instructions;
+        var methodRef = new MethodReference("Log", module.TypeSystem.Void, debugLog.DeclaringType)
+        {
+            HasThis = false,
+        };
+        methodRef.Parameters.Add(new ParameterDefinition("message", ParameterAttributes.None,
+                                                        module.TypeSystem.Object));
+
+        il.Add(Instruction.Create(OpCodes.Call, getTick));
+        il.Add(Instruction.Create(OpCodes.Pop));
+        il.Add(Instruction.Create(OpCodes.Ldstr, "[exit] kernel import ok"));
+        il.Add(Instruction.Create(OpCodes.Call, methodRef));
+        il.Add(Instruction.Create(OpCodes.Ldc_I4_0));
+        il.Add(Instruction.Create(OpCodes.Call, exitProcess));
+        il.Add(Instruction.Create(OpCodes.Ldstr, "[exit] exit returned"));
+        il.Add(Instruction.Create(OpCodes.Call, methodRef));
+        il.Add(Instruction.Create(OpCodes.Ret));
+        type.Methods.Add(bridge);
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        Console.WriteLine($"inject-exit-bridge {typeName}::ExitToLivearea (logs; calls sceKernelExitProcess)");
         return 0;
     }
 

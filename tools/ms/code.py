@@ -157,23 +157,20 @@ def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
         # a call from game IL into the separately-built compat assembly crashed the 2018.2 IL2CPP
         # converter (AccessViolationException in ConvertAssemblies, reproducible with the
         # P/Invoke removed, so it is the cross-assembly call and not the DllImport).
-        ("native-exit-pinvoke", [
-            "inject-pinvoke",
+        # Run 49: the call was reached and the process died, but the Vita reported a crash and
+        # wrote no dump. The bridge logs around a harmless kernel call and around the exit so the
+        # next device run says which call is at fault. `__Internal` links against
+        # libSceKernel_stub.a; a library name would be a runtime module load (run 48:
+        # DllNotFoundException 'SceKernel').
+        ("native-exit-bridge", [
+            "inject-exit-bridge",
             "--type", "MS.Vita.Native",
-            "--method", "ExitProcess",
-            # `__Internal` makes IL2CPP emit a link-time call; a library name such as "SceKernel"
-            # becomes a runtime dlopen, which fails on the Vita (run 48: DllNotFoundException).
-            # libSceKernel_stub.a is already in the IL2CPP module's link line and exports
-            # sceKernelExitProcess.
-            "--library", "__Internal",
-            "--entry", "sceKernelExitProcess",
         ]),
         ("native-exit", [
             "redirect-call",
             "--method", "MainMenu::OnItemSelected",
             "--call", "UnityEngine.Application::Quit",
-            "--to", "MS.Vita.Native::ExitProcess",
-            "--push-int", "0",
+            "--to", "MS.Vita.Native::ExitToLivearea",
         ]),
         # PC runtime dump (BepInEx, 2026-11-16): the authored menu tints are 0.5/0.75/
         # 0.3/0.15/0.35 and the shipped shader applies the missing 2x vertex transfer.
