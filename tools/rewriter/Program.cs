@@ -105,6 +105,16 @@ internal static class Program
                     return Guard(args.Skip(1).ToArray());
                 case "method-return":
                     return MethodReturn(args.Skip(1).ToArray());
+                case "skip-option-rows":
+                    return SkipOptionRows(args.Skip(1).ToArray());
+                case "options-vsync":
+                    return OptionsVSync(args.Skip(1).ToArray());
+                case "inject-pinvoke":
+                    return InjectPInvoke(args.Skip(1).ToArray());
+                case "fps-uncapped":
+                    return FpsUncapped(args.Skip(1).ToArray());
+                case "redirect-call":
+                    return RedirectCall(args.Skip(1).ToArray());
                 default:
                     Console.Error.WriteLine($"unknown command {args[0]}");
                     return 1;
@@ -2668,6 +2678,467 @@ internal static class Program
 
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
         module.Write(outPath);
+        return 0;
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Options menu (MS-103) and call redirection (MS-105)
+    // ----------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// skip-option-rows — make `OptionsMenu`'s row builders ignore named rows.
+    ///
+    /// The rows are added by `AddOption("Controller Icons", …)`, `AddOption("FPS Cap", …)` and
+    /// `AddInputLine("Keyboard", …)`. Removing the call sites with a backward stack walk is
+    /// fragile (the builders branch), but skipping *inside* the builder is exact: the early return
+    /// happens before `optionCounter++`/`optionNames.Add`, so every later row keeps its index and
+    /// the `Captions.Lists[0][optionCounter-1]` lookups still point at the row just added.
+    ///
+    ///     skip-option-rows <in> <out> --method Type::Name --row "Text" --row "Other" [--method …]
+    /// </summary>
+    private static int SkipOptionRows(string[] args)
+    {
+        if (args.Length < 5)
+        {
+            Console.Error.WriteLine("usage: msrewriter skip-option-rows <in.dll> <out.dll> "
+                                    + "--method Type::Name --row \"Text\" [--row …] [--method …]");
+            return 1;
+        }
+
+        string inPath = args[0], outPath = args[1];
+        var plan = new List<(string Method, List<string> Rows)>();
+        List<string>? current = null;
+        for (int i = 2; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--method":
+                    current = new List<string>();
+                    plan.Add((args[++i], current));
+                    break;
+                case "--row":
+                    if (current == null)
+                    {
+                        Console.Error.WriteLine("skip-option-rows: --row before --method");
+                        return 1;
+                    }
+                    current.Add(args[++i]);
+                    break;
+                default:
+                    Console.Error.WriteLine($"skip-option-rows: unknown option {args[i]}");
+                    return 1;
+            }
+        }
+        if (plan.Count == 0 || plan.Any(p => p.Rows.Count == 0))
+        {
+            Console.Error.WriteLine("skip-option-rows: every --method needs at least one --row");
+            return 1;
+        }
+
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+        var stringType = module.TypeSystem.String;
+        var equality = new MethodReference("op_Equality", module.TypeSystem.Boolean, stringType)
+        {
+            HasThis = false,
+        };
+        equality.Parameters.Add(new ParameterDefinition(stringType));
+        equality.Parameters.Add(new ParameterDefinition(stringType));
+
+        foreach (var (methodSpec, rows) in plan)
+        {
+            int split = methodSpec.LastIndexOf("::", StringComparison.Ordinal);
+            var type = split < 0 ? null : module.GetType(methodSpec[..split]);
+            var method = type?.Methods.FirstOrDefault(m => m.Name == methodSpec[(split + 2)..]);
+            if (method == null || !method.HasBody)
+            {
+                Console.Error.WriteLine($"skip-option-rows: method not found: {methodSpec}");
+                return 1;
+            }
+            if (method.Parameters.Count < 1 || method.Parameters[0].ParameterType.MetadataType != MetadataType.String)
+            {
+                Console.Error.WriteLine($"skip-option-rows: {methodSpec} does not start with a string parameter");
+                return 1;
+            }
+
+            var il = method.Body.GetILProcessor();
+            var first = method.Body.Instructions[0];
+            var returnBlock = new List<Instruction>();
+            if (method.ReturnType.MetadataType != MetadataType.Void)
+            {
+                returnBlock.Add(Instruction.Create(OpCodes.Ldnull));
+            }
+            returnBlock.Add(Instruction.Create(OpCodes.Ret));
+
+            var inserted = new List<Instruction>();
+            foreach (string row in rows)
+            {
+                inserted.Add(Instruction.Create(OpCodes.Ldarg_1));
+                inserted.Add(Instruction.Create(OpCodes.Ldstr, row));
+                inserted.Add(Instruction.Create(OpCodes.Call, equality));
+                inserted.Add(Instruction.Create(OpCodes.Brtrue, returnBlock[0]));
+            }
+            inserted.Add(Instruction.Create(OpCodes.Br, first));
+            inserted.AddRange(returnBlock);
+
+            foreach (var instruction in inserted)
+            {
+                il.InsertBefore(first, instruction);
+            }
+            Console.WriteLine($"skip-option-rows {methodSpec}: skips {string.Join(", ", rows.Select(r => $"'{r}'"))}");
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        return 0;
+    }
+
+    /// <summary>
+    /// inject-pinvoke — add a static P/Invoke method to the game assembly.
+    ///
+    /// MS-105 needs `sceKernelExitProcess`, but a call from game IL into the compat assembly
+    /// crashed the 2018.2 IL2CPP converter (`AccessViolationException` in ConvertAssemblies) even
+    /// with the P/Invoke removed, so the call is kept inside the game assembly instead: no
+    /// AssemblyRef is added, and IL2CPP emits the P/Invoke wrapper for the module it already
+    /// converts. The method is static, takes one `int`, and returns `void` for the C signature
+    /// `SceInt32 sceKernelExitProcess(SceInt32)`.
+    ///
+    ///     inject-pinvoke <in> <out> --type MS.Vita.Native --method ExitProcess
+    ///                    --library SceKernel --entry sceKernelExitProcess --int-arg 0
+    /// </summary>
+    private static int InjectPInvoke(string[] args)
+    {
+        if (args.Length < 6)
+        {
+            Console.Error.WriteLine("usage: msrewriter inject-pinvoke <in.dll> <out.dll> "
+                                    + "--type NS.Type --method Name --library Lib --entry Entry");
+            return 1;
+        }
+        string inPath = args[0], outPath = args[1];
+        string typeName = null, methodName = null, library = null, entry = null;
+        for (int i = 2; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--type": typeName = args[++i]; break;
+                case "--method": methodName = args[++i]; break;
+                case "--library": library = args[++i]; break;
+                case "--entry": entry = args[++i]; break;
+                default:
+                    Console.Error.WriteLine($"inject-pinvoke: unknown option {args[i]}");
+                    return 1;
+            }
+        }
+        if (typeName == null || methodName == null || library == null || entry == null)
+        {
+            Console.Error.WriteLine("inject-pinvoke: need --type, --method, --library and --entry");
+            return 1;
+        }
+
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+        if (module.GetType(typeName) != null)
+        {
+            Console.Error.WriteLine($"inject-pinvoke: {typeName} already exists");
+            return 1;
+        }
+
+        int dot = typeName.LastIndexOf('.');
+        string ns = dot < 0 ? "" : typeName[..dot];
+        string name = dot < 0 ? typeName : typeName[(dot + 1)..];
+        var type = new TypeDefinition(ns, name,
+            TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed |
+            TypeAttributes.BeforeFieldInit, module.TypeSystem.Object);
+        module.Types.Add(type);
+
+        var moduleRef = module.ModuleReferences.FirstOrDefault(m => m.Name == library);
+        if (moduleRef == null)
+        {
+            moduleRef = new ModuleReference(library);
+            module.ModuleReferences.Add(moduleRef);
+        }
+
+        var method = new MethodDefinition(methodName,
+            MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.PInvokeImpl,
+            module.TypeSystem.Void);
+        method.Parameters.Add(new ParameterDefinition("status", ParameterAttributes.None,
+                                                     module.TypeSystem.Int32));
+        method.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvCdecl, entry, moduleRef);
+        method.ImplAttributes |= MethodImplAttributes.PreserveSig;
+        type.Methods.Add(method);
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        Console.WriteLine($"inject-pinvoke {typeName}::{methodName}(int) -> {library}!{entry}");
+        return 0;
+    }
+
+    /// <summary>
+    /// fps-uncapped — make `OptionsManager::SetFPSCap` a no-op that always applies -1.
+    ///
+    /// The FPS Cap row is gone (MS-103), so the only way a cap can still arrive is an old
+    /// `VideoSettings.bin` restored by `ApplyVideoSettings`. The Vita player should run uncapped
+    /// until `MS-404` measures a cap it wants; when that happens, change this op and the row
+    /// together, in one place.
+    /// </summary>
+    private static int FpsUncapped(string[] args)
+    {
+        if (args.Length < 4)
+        {
+            Console.Error.WriteLine("usage: msrewriter fps-uncapped <in.dll> <out.dll> --method Type::Name");
+            return 1;
+        }
+        string inPath = args[0], outPath = args[1], methodSpec = null;
+        for (int i = 2; i < args.Length; i++)
+        {
+            if (args[i] == "--method") methodSpec = args[++i];
+            else
+            {
+                Console.Error.WriteLine($"fps-uncapped: unknown option {args[i]}");
+                return 1;
+            }
+        }
+        methodSpec ??= "OptionsManager::SetFPSCap";
+
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+        int split = methodSpec.LastIndexOf("::", StringComparison.Ordinal);
+        var type = split < 0 ? null : module.GetType(methodSpec[..split]);
+        var method = type?.Methods.FirstOrDefault(m => m.Name == methodSpec[(split + 2)..]);
+        if (method == null || !method.HasBody || method.Parameters.Count != 1)
+        {
+            Console.Error.WriteLine($"fps-uncapped: {methodSpec} not found or not 1-parameter");
+            return 1;
+        }
+
+        // Reuse the game's own reference to Application.set_targetFrameRate; building one by hand
+        // would have to guess the CoreModule scope.
+        MethodReference setTarget = method.Body.Instructions
+            .Select(i => i.Operand as MethodReference)
+            .FirstOrDefault(m => m != null && m.Name == "set_targetFrameRate");
+        FieldReference fpsField = method.Body.Instructions
+            .Select(i => i.Operand as FieldReference)
+            .FirstOrDefault(f => f != null && f.Name == "FPSCap");
+        if (setTarget == null || fpsField == null)
+        {
+            Console.Error.WriteLine($"fps-uncapped: {methodSpec} no longer calls set_targetFrameRate/FPSCap");
+            return 1;
+        }
+
+        var body = new MethodBody(method);
+        method.Body = body;
+        body.InitLocals = false;
+        var il = body.Instructions;
+        il.Add(Instruction.Create(OpCodes.Ldc_I4_M1));
+        il.Add(Instruction.Create(OpCodes.Call, setTarget));
+        il.Add(Instruction.Create(OpCodes.Ldarg_0));
+        il.Add(Instruction.Create(OpCodes.Ldc_I4_M1));
+        il.Add(Instruction.Create(OpCodes.Stfld, fpsField));
+        il.Add(Instruction.Create(OpCodes.Ret));
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        Console.WriteLine($"fps-uncapped {methodSpec}: always targetFrameRate=-1, FPSCap=-1");
+        return 0;
+    }
+
+    /// <summary>
+    /// options-vsync — reduce `OptionsMenu::SetVSync` to the OptionsManager call.
+    ///
+    /// The original also does `Captions.Lists[0][4].SetDisabled(vSync)`, i.e. it disables the
+    /// FPS Cap row — index 4 of the video page. With that row skipped (MS-103) the index is out of
+    /// range and opening the Video page throws. The manager call is the whole behaviour that still
+    /// means anything.
+    /// </summary>
+    private static int OptionsVSync(string[] args)
+    {
+        if (args.Length < 4)
+        {
+            Console.Error.WriteLine("usage: msrewriter options-vsync <in.dll> <out.dll> --method Type::Name");
+            return 1;
+        }
+        string inPath = args[0], outPath = args[1], methodSpec = null;
+        for (int i = 2; i < args.Length; i++)
+        {
+            if (args[i] == "--method") methodSpec = args[++i];
+            else
+            {
+                Console.Error.WriteLine($"options-vsync: unknown option {args[i]}");
+                return 1;
+            }
+        }
+        methodSpec ??= "OptionsMenu::SetVSync";
+
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+        int split = methodSpec.LastIndexOf("::", StringComparison.Ordinal);
+        var type = split < 0 ? null : module.GetType(methodSpec[..split]);
+        var method = type?.Methods.FirstOrDefault(m => m.Name == methodSpec[(split + 2)..]);
+        var optionsType = module.GetType("OptionsManager");
+        var getInstance = optionsType?.Methods.FirstOrDefault(
+            m => m.Name == "get_Instance" && m.IsStatic && m.Parameters.Count == 0);
+        var setVSync = optionsType?.Methods.FirstOrDefault(
+            m => m.Name == "SetVSync" && m.Parameters.Count == 1);
+        if (method == null || getInstance == null || setVSync == null)
+        {
+            Console.Error.WriteLine($"options-vsync: could not resolve {methodSpec} or OptionsManager members");
+            return 1;
+        }
+
+        var body = new MethodBody(method);
+        method.Body = body;
+        body.InitLocals = false;
+        body.Instructions.Add(Instruction.Create(OpCodes.Call, getInstance));
+        body.Instructions.Add(Instruction.Create(OpCodes.Ldarg_1));
+        body.Instructions.Add(Instruction.Create(OpCodes.Callvirt, setVSync));
+        body.Instructions.Add(Instruction.Create(OpCodes.Ret));
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        Console.WriteLine($"options-vsync {methodSpec}: body -> OptionsManager.Instance.SetVSync(vSync)");
+        return 0;
+    }
+
+    /// <summary>
+    /// redirect-call — point every call to one method at another, e.g. `Application.Quit()` at the
+    /// native exit (MS-105).
+    ///
+    /// The replacement is resolved from the helper assembly and referenced by hand against this
+    /// module's mscorlib, the same way `options-persist` does it: importing the helper's own
+    /// MethodDefinition would drag its 2.0.0.0 mscorlib reference into a 4.0.0.0 assembly.
+    ///
+    ///     redirect-call <in> <out> [--method Type::Name] --call Type::Name
+    ///                   --to Type::Name [--helper MS.Vita.Boot.dll]
+    /// </summary>
+    private static int RedirectCall(string[] args)
+    {
+        if (args.Length < 6)
+        {
+            Console.Error.WriteLine("usage: msrewriter redirect-call <in.dll> <out.dll> "
+                                    + "[--method Type::Name] --call Type::Name --to Type::Name "
+                                    + "[--helper MS.Vita.Boot.dll]");
+            return 1;
+        }
+        string inPath = args[0], outPath = args[1], scope = null, callSpec = null, toSpec = null, helperPath = null;
+        int? pushInt = null;
+        for (int i = 2; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--method": scope = args[++i]; break;
+                case "--call": callSpec = args[++i]; break;
+                case "--to": toSpec = args[++i]; break;
+                case "--helper": helperPath = args[++i]; break;
+                case "--push-int": pushInt = int.Parse(args[++i]); break;
+                default:
+                    Console.Error.WriteLine($"redirect-call: unknown option {args[i]}");
+                    return 1;
+            }
+        }
+        if (callSpec == null || toSpec == null)
+        {
+            Console.Error.WriteLine("redirect-call: need --call and --to");
+            return 1;
+        }
+        static (string Type, string Name) Split(string spec, string what)
+        {
+            int split = spec.LastIndexOf("::", StringComparison.Ordinal);
+            if (split < 0) throw new ArgumentException($"{what} must be Type::Name: {spec}");
+            return (spec[..split], spec[(split + 2)..]);
+        }
+
+        var (callTypeName, callName) = Split(callSpec, "--call");
+        var (toTypeName, toName) = Split(toSpec, "--to");
+
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+
+        // A target that already exists in this module needs no AssemblyRef at all. MS-105 uses
+        // this: the P/Invoke is injected into the game assembly, because a call from game IL into
+        // the separately-built compat assembly crashed the 2018.2 IL2CPP converter.
+        int wantParams = pushInt.HasValue ? 1 : 0;
+        MethodReference methodRef;
+        var localType = module.GetType(toTypeName);
+        if (localType != null)
+        {
+            var localMethod = localType.Methods.FirstOrDefault(
+                m => m.Name == toName && m.IsStatic && m.Parameters.Count == wantParams);
+            if (localMethod == null)
+            {
+                Console.Error.WriteLine($"redirect-call: {toSpec} is not a static {wantParams}-param method "
+                                        + "in this assembly");
+                return 1;
+            }
+            if (wantParams == 1 && localMethod.Parameters[0].ParameterType.MetadataType != MetadataType.Int32)
+            {
+                Console.Error.WriteLine("redirect-call: --push-int target parameter must be int");
+                return 1;
+            }
+            methodRef = localMethod;
+        }
+        else
+        {
+            helperPath ??= Path.Combine(
+                Path.GetDirectoryName(Path.GetFullPath(inPath))!, "MS.Vita.Boot.dll");
+            if (!File.Exists(helperPath))
+            {
+                Console.Error.WriteLine($"redirect-call: helper assembly not found: {helperPath}");
+                return 1;
+            }
+            using var helper = ModuleDefinition.ReadModule(helperPath, new ReaderParameters { InMemory = true });
+            var helperType = helper.GetType(toTypeName);
+            var helperMethod = helperType?.Methods.FirstOrDefault(
+                m => m.Name == toName && m.IsStatic && m.Parameters.Count == 0);
+            if (helperMethod == null)
+            {
+                Console.Error.WriteLine($"redirect-call: {toSpec} not found in {helperPath} (static, 0 params)");
+                return 1;
+            }
+
+            var helperAssembly = new AssemblyNameReference(
+                helper.Assembly.Name.Name, helper.Assembly.Name.Version);
+            if (!module.AssemblyReferences.Any(a => a.Name == helperAssembly.Name))
+            {
+                module.AssemblyReferences.Add(helperAssembly);
+            }
+            int dot = toTypeName.LastIndexOf('.');
+            var typeRef = dot < 0
+                ? new TypeReference("", toTypeName, module, helperAssembly)
+                : new TypeReference(toTypeName[..dot], toTypeName[(dot + 1)..], module, helperAssembly);
+            methodRef = new MethodReference(toName, module.TypeSystem.Void, typeRef) { HasThis = false };
+        }
+
+        int sites = 0;
+        foreach (var type in module.GetTypes())
+        {
+            foreach (var method in type.Methods)
+            {
+                if (scope != null && $"{type.FullName}::{method.Name}" != scope) continue;
+                if (!method.HasBody) continue;
+                var il = method.Body.GetILProcessor();
+                foreach (var instruction in method.Body.Instructions.ToList())
+                {
+                    if (instruction.OpCode != OpCodes.Call && instruction.OpCode != OpCodes.Callvirt) continue;
+                    if (instruction.Operand is not MethodReference target) continue;
+                    if (target.Name != callName) continue;
+                    if (target.DeclaringType.Name != callTypeName &&
+                        target.DeclaringType.FullName != callTypeName) continue;
+                    if (pushInt.HasValue)
+                    {
+                        il.InsertBefore(instruction, Instruction.Create(OpCodes.Ldc_I4, pushInt.Value));
+                    }
+                    il.Replace(instruction, Instruction.Create(OpCodes.Call, methodRef));
+                    sites++;
+                    Console.WriteLine($"redirect-call {type.FullName}::{method.Name}: "
+                                        + $"{callSpec} -> {toSpec}");
+                }
+            }
+        }
+        if (sites == 0)
+        {
+            Console.Error.WriteLine($"redirect-call: no call to {callSpec} found"
+                                    + (scope == null ? "" : $" in {scope}"));
+            return 1;
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        Console.WriteLine($"redirect-call: {sites} site(s) {callSpec} -> {toSpec}");
         return 0;
     }
 

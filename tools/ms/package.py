@@ -204,6 +204,16 @@ def verify_player(player: Path) -> list[C.Check]:
         checks.append(C.Check("perf ring compiled in", b"perf: n=" in blob,
                               "found 'perf: n='" if b"perf: n=" in blob
                               else "MISSING - PerfProbe not in the player"))
+        # MS-105: the game's Application.Quit() calls are redirected to this bridge; if the class
+        # is linked away or the redirect regresses, Exit silently does nothing again.
+        # A P/Invoke entry point is not a metadata string: it lives in the generated native
+        # module. Search the module that ships (SymbolFiles/ is excluded from the VPK).
+        module_path = player / "Media" / "Modules" / "il2CppAssemblies.suprx"
+        module_blob = module_path.read_bytes() if module_path.is_file() else b""
+        checks.append(C.Check("native exit compiled in", b"sceKernelExitProcess" in module_blob,
+                              "found 'sceKernelExitProcess' in il2CppAssemblies.suprx"
+                              if b"sceKernelExitProcess" in module_blob
+                              else "MISSING - MS.Vita.Native.ExitProcess not in the player"))
         # Dev-only diagnostics (MS-002) must never ship: the scene warp is a button chord that
         # teleports the player, and the particle/asset dumps walk every loaded object. IL2CPP
         # stores literals in global-metadata as UTF-8; check UTF-16 too in case the layout changes.

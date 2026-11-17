@@ -84,6 +84,7 @@ namespace MS.Vita
                 banner.AppendLine("system     : " + SystemInfo.systemMemorySize + " MB, " + SystemInfo.processorType);
                 banner.AppendLine("graphics   : " + SystemInfo.graphicsDeviceName + " (" + SystemInfo.graphicsDeviceVersion + ")");
                 banner.AppendLine("screen     : " + Screen.width + "x" + Screen.height + " @" + Screen.currentResolution.refreshRate);
+                banner.AppendLine("resolutions: " + ResolutionList());
                 banner.AppendLine("persistent : " + Application.persistentDataPath);
                 banner.AppendLine("data path  : " + Application.dataPath);
                 banner.AppendLine("--- log ---");
@@ -104,6 +105,33 @@ namespace MS.Vita
         public static void Log(string message)
         {
             Write("[boot] " + message + Environment.NewLine);
+        }
+
+        /// <summary>
+        /// The player's `Screen.resolutions` list, once at boot. The options Resolution row only
+        /// applies a size that appears here (`ApplyVideoSettings` matches width/height first), so
+        /// an empty list would make the row a no-op on this platform — MS-103 needs that answer
+        /// from the device, not from the PC.
+        /// </summary>
+        private static string ResolutionList()
+        {
+            try
+            {
+                Resolution[] resolutions = Screen.resolutions;
+                if (resolutions == null || resolutions.Length == 0) return "none (Resolution row is a no-op)";
+                StringBuilder sb = new StringBuilder("n=" + resolutions.Length);
+                for (int i = 0; i < resolutions.Length && i < 6; i++)
+                {
+                    sb.Append(" ").Append(resolutions[i].width).Append("x").Append(resolutions[i].height)
+                      .Append("@").Append(resolutions[i].refreshRate);
+                }
+                if (resolutions.Length > 6) sb.Append(" …");
+                return sb.ToString();
+            }
+            catch (Exception e)
+            {
+                return "probe failed: " + e.GetType().Name;
+            }
         }
 
         private static string _pending;

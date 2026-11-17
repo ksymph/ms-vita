@@ -127,6 +127,54 @@ def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
         ("options-persist", [
             "options-persist",
         ]),
+        # MS-103: the options menu is built at runtime, so the PC-only rows are skipped inside the
+        # builders instead of removing call sites (the builders branch; a backward stack walk would
+        # be fragile). Skipping before optionCounter++/optionNames.Add keeps every later row's
+        # index, so the Captions.Lists[0][optionCounter-1] lookups still match.
+        ("options-rows", [
+            "skip-option-rows",
+            "--method", "OptionsMenu::AddOption",
+            "--row", "Controller Icons",
+            "--row", "Screen Mode",
+            "--row", "FPS Cap",
+            "--method", "OptionsMenu::AddInputLine",
+            "--row", "Keyboard",
+        ]),
+        # SetVSync also disabled the FPS Cap row at Captions.Lists[0][4]; with that row gone the
+        # index is out of range and the Video page would throw. Keep the manager call only.
+        ("options-vsync", [
+            "options-vsync",
+            "--method", "OptionsMenu::SetVSync",
+        ]),
+        # An old VideoSettings.bin must not re-impose an FPS cap the UI no longer offers. The
+        # player runs uncapped; MS-404 owns any future cap and must change this op with the row.
+        ("options-fps-uncapped", [
+            "fps-uncapped",
+            "--method", "OptionsManager::SetFPSCap",
+        ]),
+        # MS-105: Application.Quit() is a no-op in this player, so the main-menu Exit locks the
+        # menu and stays. Redirect only that call site: SteamManager catches the missing
+        # steam_api64 at every boot and calls Application.Quit() there, and the no-op is what lets
+        # the game continue. Redirecting every Quit would make the app exit on boot.
+        #
+        # The P/Invoke is injected into the game assembly rather than called from MS.Vita.Boot:
+        # a call from game IL into the separately-built compat assembly crashed the 2018.2 IL2CPP
+        # converter (AccessViolationException in ConvertAssemblies, reproducible with the
+        # P/Invoke removed, so it is the cross-assembly call and not the DllImport).
+        ("native-exit-pinvoke", [
+            "inject-pinvoke",
+            "--type", "MS.Vita.Native",
+            "--method", "ExitProcess",
+            "--library", "SceKernel",
+            "--entry", "sceKernelExitProcess",
+        ]),
+        ("native-exit", [
+            "redirect-call",
+            "--method", "MainMenu::OnItemSelected",
+            "--call", "UnityEngine.Application::Quit",
+            "--to", "MS.Vita.Native::ExitProcess",
+            "--push-int", "0",
+        ]),
         # PC runtime dump (BepInEx, 2026-11-16): the authored menu tints are 0.5/0.75/
         # 0.3/0.15/0.35 and the shipped shader applies the missing 2x vertex transfer.
         # Leave the game colours alone; the shaders now carry the transfer, so the old
@@ -165,8 +213,11 @@ def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
                 args += ["--name", dropped]
         cp = C.run_host(["dotnet", str(_rewriter_dll()), args[0], str(current), str(staged)]
                         + args[1:], check=False, timeout=300)
-        line = (cp.stdout or "").strip().splitlines()
-        print(f"[code] {line[0] if line else '(no output)'}")
+        lines = [l for l in (cp.stdout or "").strip().splitlines() if l.strip()]
+        for line in lines[:10]:
+            print(f"[code] {line}")
+        if not lines:
+            print("[code] (no output)")
         if cp.returncode != 0 or not staged.is_file():
             print((cp.stderr or "").strip())
             return False
