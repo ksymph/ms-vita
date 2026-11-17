@@ -50,7 +50,7 @@ namespace Rewired
             ActionElementMap map = target.elementMap;
             if (map == null) return 0;
 
-            string name = ShimInput.TemplateElementName(map.actionId);
+            string name = ShimInput.TemplateNameForMap(map);
             if (string.IsNullOrEmpty(name)) return 0;
 
             results.Add(new ControllerTemplateElementTarget(new VitaControllerTemplateElement(name)));

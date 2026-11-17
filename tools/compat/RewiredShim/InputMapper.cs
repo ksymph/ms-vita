@@ -1,8 +1,17 @@
 // InputMapper and the input-action/behaviour types.
 //
-// The game's options screen drives Rewired's interactive rebinding through InputMapper. The POC
-// does not remap anything, so Start() reports "not started" and the events never fire; callers
-// keep their generated code path but nothing blocks.
+// The options screen opens its "Press Key" popup, locks the menu and waits for InputMappedEvent
+// or StoppedEvent (OptionsMenu.OnInputMapped/OnInputStopped). The state machine below is driven
+// from ShimInput.Tick, which runs once per frame on the main thread.
+//
+//   Start     stores the action, range and the slot to replace, and arms the timeout
+//   Pump      samples the pad for a new press: Circle cancels, any other button assigns,
+//             and Options.timeout (5 s, set by OptionsMenu.Awake) cancels on its own
+//   assign    writes the key into the map slot and raises InputMappedEvent
+//
+// Conflicts are never raised. The game itself configures Rewired's answer as "Add"
+// (defaultActionWhenConflictFound = 2) and already has two actions on Cross (Confirm and Jump),
+// so a second action on the same button is normal.
 
 using System;
 using System.Collections.Generic;
@@ -28,6 +37,22 @@ namespace Rewired
         private static InputMapper _default;
         private static bool _stopPending;
 
+        private const int CancelButton = 1;   // Circle: the console's back button
+
+        private sealed class ActiveRebind
+        {
+            internal string actionName;
+            internal AxisRange range;
+            internal ControllerMap map;
+            internal ActionElementMap replace;
+            internal float startTime;
+            internal float timeout;
+        }
+
+        private ActiveRebind _active;
+        private readonly bool[] _wasDown = new bool[20];
+        private readonly bool[] _down = new bool[20];
+
         public static InputMapper Default
         {
             get
@@ -46,21 +71,110 @@ namespace Rewired
 
         public bool Start(Context context)
         {
-            ShimInput.Log("InputMapper.Start ignored (rebinding is out of POC scope)");
-            // The options screen shows its "press a key" popup after Start() regardless of the
-            // return value. Queue a stopped event so the popup closes on the next input tick
-            // instead of locking the menu forever.
-            _stopPending = true;
+            if (context == null || string.IsNullOrEmpty(context.actionName))
+            {
+                // Nothing to bind: report "not started" and let the caller close its popup.
+                _stopPending = true;
+                return false;
+            }
+
+            _active = new ActiveRebind
+            {
+                actionName = context.actionName,
+                range = context.actionRange,
+                map = context.controllerMap ?? ShimMaps.Keyboard,
+                replace = context.actionElementMapToReplace,
+                startTime = Time.unscaledTime,
+                timeout = _options.timeout > 0f ? _options.timeout : 5f,
+            };
+            ShimInput.Log("rebind started: " + context.actionName + " " + context.actionRange);
             return true;
         }
 
-        /// <summary>Called once per frame from ShimInput.Tick.</summary>
+        /// <summary>Called once per frame from ShimInput.Tick, before the input cache rotates.</summary>
         internal static void PumpEvents()
         {
-            if (!_stopPending) return;
-            _stopPending = false;
             InputMapper mapper = _default;
-            if (mapper != null) mapper.RaiseStopped();
+            if (mapper != null) mapper.Pump();
+        }
+
+        private void Pump()
+        {
+            // Sampled on every frame, even without an active rebind: the press that opens the
+            // popup must be recorded as "already down" so it cannot become the new binding.
+            for (int i = 0; i < _down.Length; i++) _down[i] = ShimInput.PadButtonDown(i);
+
+            if (_active == null)
+            {
+                if (_stopPending)
+                {
+                    _stopPending = false;
+                    Remember();
+                    RaiseStopped();
+                    return;
+                }
+                Remember();
+                return;
+            }
+
+            if (Time.unscaledTime - _active.startTime > _active.timeout)
+            {
+                Remember();
+                Stop("timeout");
+                return;
+            }
+
+            for (int i = 0; i < _down.Length; i++)
+            {
+                if (!_down[i] || _wasDown[i]) continue;
+
+                Remember();
+                if (i == CancelButton) Stop("cancel");
+                else Assign(i);
+                return;
+            }
+
+            Remember();
+        }
+
+        private void Remember()
+        {
+            for (int i = 0; i < _wasDown.Length; i++) _wasDown[i] = _down[i];
+        }
+
+        private void Stop(string why)
+        {
+            ShimInput.Log("rebind stopped: " + why);
+            _active = null;
+            RaiseStopped();
+        }
+
+        private void Assign(int button)
+        {
+            ActiveRebind active = _active;
+            _active = null;
+            if (active == null) return;
+
+            ControllerMap map = active.map ?? ShimMaps.Keyboard;
+            ActionElementMap slot = active.replace;
+            if (slot == null || slot.actionName != active.actionName) slot = map.GetSlot(active.actionName, active.range);
+            if (slot == null)
+            {
+                // Should not happen: every line has two slots. Keep the popup usable anyway.
+                ShimInput.Log("rebind: no slot for " + active.actionName);
+                RaiseStopped();
+                return;
+            }
+
+            KeyCode key = ShimInput.B(button);
+            slot.keyCode = key;
+            slot.elementIdentifierName = ShimInput.PadName(button);
+            slot.axisRange = active.range;
+            slot.enabled = true;
+
+            ShimInput.Log("rebind " + active.actionName + " " + active.range + " -> " + ShimInput.PadName(button));
+            Action<InputMappedEventData> handler = InputMappedEvent;
+            if (handler != null) handler(new InputMappedEventData());
         }
 
         private void RaiseStopped()

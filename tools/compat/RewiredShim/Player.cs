@@ -133,7 +133,9 @@ namespace Rewired
 
                 public ActionElementMap GetFirstElementMapWithAction(Controller controller, string actionName, bool skipDisabledMaps)
                 {
-                    return ActionElementMap.ForAction(controller, actionName);
+                    // The real slot, not a synthetic one: ButtonView draws its glyph from the
+                    // binding, so a rebound action has to show the new button.
+                    return ShimMaps.Keyboard.GetFirstElementMapWithAction(actionName);
                 }
 
                 public ControllerMap GetMap(ControllerType controllerType, int controllerId, int categoryId, int layoutId)
@@ -146,10 +148,12 @@ namespace Rewired
                             return map;
                         }
                     }
-                    // Keep the synthetic map so repeated calls from the options screen see the
-                    // same element-map ids (GetElementMap is used when a binding is selected).
+                    // Keep one map per (type, category, layout) so repeated calls from the options
+                    // screen see the same element-map ids: OnOptionsSelected resolves the selected
+                    // id through GetElementMap. The keyboard map is also the binding table, so it
+                    // is a process-wide singleton.
                     ControllerMap created = ControllerMap.Create(controllerType, categoryId, layoutId);
-                    _maps.Add(created);
+                    if (!_maps.Contains(created)) _maps.Add(created);
                     return created;
                 }
 
@@ -202,9 +206,13 @@ namespace Rewired
 
                 public void LoadDefaultMaps(ControllerType controllerType)
                 {
-                    // The shim has no serialized default maps; input comes from the pad/keys
-                    // directly, so this stays a no-op rather than fabricating bindings that the
-                    // options menu would then show as remappable.
+                    // The options screen's "Defaults" button. Reset the binding table as well as
+                    // the map, or the old bindings would keep driving input while the screen shows
+                    // the defaults.
+                    if (controllerType != ControllerType.Keyboard) return;
+                    ShimMaps.ResetToDefaults();
+                    ClearMaps(ControllerType.Keyboard, false);
+                    _maps.Add(ShimMaps.Keyboard);
                 }
             }
         }

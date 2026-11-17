@@ -31,28 +31,15 @@ namespace Rewired
         //   Right stick: X = Axis4 (right +), Y = Axis5 (down +)
         //   Front/rear touch: no events through UnityEngine.Input in this build.
         // The full table, and how to re-measure it, is in docs/vita-input-mapping.md.
-        private static readonly KeyCode[][] JoystickButtons =
-        {
-            new[] { B(0) },                 // Confirm  — Cross
-            new[] { B(1) },                 // Cancel   — Circle
-            new[] { B(0) },                 // Jump     — Cross (the game's "A" action)
-            new[] { B(2) },                 // Interact — Square
-            new[] { B(7) },                 // Menu     — Start
-            new[] { B(5) },                 // RightMonster — R
-            new[] { B(4) },                 // LeftMonster  — L
-            new[] { B(3) },                 // BuffInfo — Triangle
-            new[] { B(6) },                 // Map      — Select
-            new KeyCode[0]                  // ToggleDirectKeyboardInput is a PC-only action
-        };
-
-        private static readonly KeyCode[][] KeyboardButtons =
-        {
-            new[] { KeyCode.Return, KeyCode.KeypadEnter, KeyCode.Space }, // Confirm
-            new[] { KeyCode.Escape, KeyCode.Backspace },                  // Cancel
-            new KeyCode[0], new KeyCode[0], new KeyCode[0],
-            new KeyCode[0], new KeyCode[0], new KeyCode[0],
-            new KeyCode[0], new KeyCode[0]
-        };
+        // The pad bindings now live in the keyboard map (Maps.cs) so the options screen can edit
+        // them. Two keyboard keys are kept as a PC-parity fallback for the only two actions the
+        // PC build also accepts from the keyboard; the Vita has no keyboard, so they never fire.
+        private static readonly Dictionary<string, KeyCode[]> KeyboardFallback =
+            new Dictionary<string, KeyCode[]>(StringComparer.Ordinal)
+            {
+                { "Confirm", new[] { KeyCode.Return, KeyCode.KeypadEnter, KeyCode.Space } },
+                { "Cancel", new[] { KeyCode.Escape, KeyCode.Backspace } },
+            };
 
         // D-pad directions, so the discrete buttons and the hat axis can feed the same stick
         // actions the game reads as axes.
@@ -135,49 +122,54 @@ namespace Rewired
         /// <summary>
         /// Descriptive element name for the game's glyph lookup. ButtonView maps this string
         /// through its PlayStation dictionary, so it must match the keys exactly. A null result
-        /// means the action has no glyph (the caller falls back to ButtonNeutral).
+        /// means the bound element has no glyph (the caller falls back to ButtonNeutral).
+        ///
+        /// It is derived from the map slot, not from the action: after rebinding Confirm to
+        /// Circle the glyph has to move with the binding.
         /// </summary>
-        internal static string TemplateElementName(int actionId)
+        internal static string TemplateNameForMap(ActionElementMap slot)
         {
-            switch (ActionName(actionId))
+            if (slot == null) return null;
+            int button = PadButtonIndex(slot.keyCode);
+            return button < 0 ? null : TemplateNameForPadButton(button);
+        }
+
+        private static string TemplateNameForPadButton(int button)
+        {
+            switch (button)
             {
-                case "Confirm":
-                case "Jump": return "Action Bottom Row 1";
-                case "Cancel": return "Action Bottom Row 2";
-                case "Interact": return "Action Top Row 1";
-                case "BuffInfo": return "Action Top Row 2";
-                case "LeftMonster": return "Left Shoulder 1";
-                case "RightMonster": return "Right Shoulder 1";
-                case "Map": return "Center 1";
-                case "Menu": return "Center 2";
+                case 0: return "Action Bottom Row 1";
+                case 1: return "Action Bottom Row 2";
+                case 2: return "Action Top Row 1";
+                case 3: return "Action Top Row 2";
+                case 4: return "Left Shoulder 1";
+                case 5: return "Right Shoulder 1";
+                case 6: return "Center 1";
+                case 7: return "Center 2";
                 default: return null;
             }
         }
 
-        /// <summary>Readable key name for the rebinding UI ("Cross", "Return", ...).</summary>
-        internal static string DisplayName(string action)
+        /// <summary>Readable name for a bound key ("Cross", "L1", ...); empty for KeyCode.None.</summary>
+        internal static string KeyLabel(KeyCode key)
         {
-            if (action == "Vertical" || action == "Horizontal") return "Stick";
+            int button = PadButtonIndex(key);
+            if (button >= 0) return PadName(button);
+            return key == KeyCode.None ? string.Empty : key.ToString();
+        }
 
-            int index = Array.IndexOf(ActionNames, action);
-            if (index < 0) return action;
-
-            KeyCode[] buttons = JoystickButtons[index];
-            if (buttons.Length > 0)
-            {
-                int padButton = buttons[0] - KeyCode.Joystick1Button0;
-                if (padButton >= 0 && padButton < 20) return PadName(padButton);
-            }
-
-            KeyCode[] keys = KeyboardButtons[index];
-            return keys.Length > 0 ? keys[0].ToString() : action;
+        /// <summary>Index 0..19 for a Joystick1Button key, or -1.</summary>
+        internal static int PadButtonIndex(KeyCode key)
+        {
+            int index = key - KeyCode.Joystick1Button0;
+            return index >= 0 && index < 20 ? index : -1;
         }
 
         /// <summary>
         /// Vita button name used by the options input list. The glyph path uses the same
         /// PlayStation identity, so the text and the icon now agree.
         /// </summary>
-        private static string PadName(int button)
+        internal static string PadName(int button)
         {
             switch (button)
             {
@@ -233,18 +225,32 @@ namespace Rewired
                 return 0f;
             }
 
-            KeyCode[] joystick = JoystickButtons[index];
-            for (int i = 0; i < joystick.Length; i++)
-            {
-                if (SafeKey(joystick[i])) return 1f;
-            }
+            // The map is the binding table: the options screen edits these slots, so reading it
+            // here is what makes a rebind affect gameplay immediately.
+            if (MapKeyDown(action)) return 1f;
 
-            KeyCode[] keys = KeyboardButtons[index];
-            for (int i = 0; i < keys.Length; i++)
+            KeyCode[] fallback;
+            if (KeyboardFallback.TryGetValue(action, out fallback))
             {
-                if (SafeKey(keys[i])) return 1f;
+                for (int i = 0; i < fallback.Length; i++)
+                {
+                    if (SafeKey(fallback[i])) return 1f;
+                }
             }
             return 0f;
+        }
+
+        /// <summary>True when any assigned slot for the action has its key held.</summary>
+        internal static bool MapKeyDown(string action)
+        {
+            IList<ActionElementMap> slots = ShimMaps.Keyboard.AllMaps;
+            for (int i = 0; i < slots.Count; i++)
+            {
+                ActionElementMap slot = slots[i];
+                if (slot.actionName != action || slot.keyCode == KeyCode.None) continue;
+                if (SafeKey(slot.keyCode)) return true;
+            }
+            return false;
         }
 
         private static float Stick(string action, string[] axisNames, KeyCode positive, KeyCode negative,
@@ -281,6 +287,18 @@ namespace Rewired
             else if (SafeKey(negative) || SafeKey(altNegative))
             {
                 value = -1f;
+                source = "key";
+            }
+
+            // A button assigned to one half of the axis wins over the stick; the options screen
+            // lets Up/Down/Left/Right be rebound like any other input.
+            IList<ActionElementMap> slots = ShimMaps.Keyboard.AllMaps;
+            for (int i = 0; i < slots.Count; i++)
+            {
+                ActionElementMap slot = slots[i];
+                if (slot.actionName != action || slot.keyCode == KeyCode.None) continue;
+                if (!SafeKey(slot.keyCode)) continue;
+                value = slot.axisRange == AxisRange.Negative ? -1f : 1f;
                 source = "key";
             }
 
@@ -390,7 +408,12 @@ namespace Rewired
             catch (Exception) { return false; }
         }
 
-        private static KeyCode B(int index)
+        internal static bool PadButtonDown(int index)
+        {
+            return SafeKey(B(index));
+        }
+
+        internal static KeyCode B(int index)
         {
             // KeyCode.Joystick1Button0..19 are contiguous.
             return KeyCode.Joystick1Button0 + index;

@@ -87,6 +87,8 @@ internal static class Program
                     return FieldType(args.Skip(1).ToArray());
                 case "redirect-field-get":
                     return RedirectFieldGet(args.Skip(1).ToArray());
+                case "find-call":
+                    return FindCall(args.Skip(1).ToArray());
                 case "method-calls":
                     return MethodCalls(args.Skip(1).ToArray());
                 case "ret-concat":
@@ -1730,6 +1732,64 @@ internal static class Program
     /// `--call base::X` walks the base chain; `--call self::X` looks on the declaring type.
     /// Only parameterless methods are supported, which is enough for lifecycle hooks.
     /// </summary>
+    /// <summary>
+    /// find-call — print every method that calls a given member.
+    ///
+    /// Finding a call site used to mean guessing which class might have it and dumping methods
+    /// one at a time. That is how MS-104 started: LoadInputMaps has no obviously named caller.
+    /// </summary>
+    private static int FindCall(string[] args)
+    {
+        if (args.Length < 3)
+        {
+            Console.Error.WriteLine("usage: msrewriter find-call <in.dll> --method Type::Name");
+            return 1;
+        }
+        string assemblyPath = args[0], target = null;
+        for (int i = 1; i < args.Length; i++)
+        {
+            if (args[i] == "--method") target = args[++i];
+            else
+            {
+                Console.Error.WriteLine($"find-call: unknown option {args[i]}");
+                return 1;
+            }
+        }
+        if (target == null || !target.Contains("::"))
+        {
+            Console.Error.WriteLine("find-call: --method must be Type::Name");
+            return 1;
+        }
+        int split = target.IndexOf("::", StringComparison.Ordinal);
+        string typeName = target[..split];
+        string methodName = target[(split + 2)..];
+
+        using var module = ModuleDefinition.ReadModule(assemblyPath);
+        int found = 0;
+        foreach (TypeDefinition type in module.GetTypes())
+        {
+            foreach (MethodDefinition method in type.Methods)
+            {
+                if (!method.HasBody) continue;
+                foreach (Instruction instruction in method.Body.Instructions)
+                {
+                    if (instruction.OpCode != OpCodes.Call &&
+                        instruction.OpCode != OpCodes.Callvirt &&
+                        instruction.OpCode != OpCodes.Newobj) continue;
+                    if (!(instruction.Operand is MethodReference callee)) continue;
+                    if (callee.Name != methodName) continue;
+                    if (callee.DeclaringType == null) continue;
+                    if (callee.DeclaringType.Name != typeName &&
+                        callee.DeclaringType.FullName != typeName) continue;
+                    Console.WriteLine($"{type.FullName}::{method.Name}  IL_{instruction.Offset:x4}");
+                    found++;
+                }
+            }
+        }
+        Console.WriteLine($"{found} call site(s)");
+        return found > 0 ? 0 : 1;
+    }
+
     private static int MethodCalls(string[] args)
     {
         if (args.Length < 2)
