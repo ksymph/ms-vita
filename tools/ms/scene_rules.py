@@ -21,6 +21,12 @@ AssetRipper export:
    `Timer` between monster-name prompts, so the reference is nulled here and `code`
    (`redirect-field-get`) rewrites the field read to `ScriptOwner.gameObject` — a live object
    in the same scene. The build then completes in ~2 minutes.
+
+3. **PC-only interactive prompts.** `MainScene`'s name-entry menu has a `TextInput` button that
+   toggles a desktop keyboard field. Its `PlatformSpecificComponent` is supposed to remove it on
+   non-Standalone platforms, but `IsValidForPlatform()` only compares the serialized value and
+   never checks `Application.platform`, so it survives on Vita. The rule switches the prompt off
+   by `InputType` (`MS-102`).
 """
 
 from __future__ import annotations
@@ -53,6 +59,49 @@ SCENE_REFERENCE_FIELDS = (
                "ScriptOwner.gameObject instead",
     },
 )
+
+# PC-only interactive prompts to switch off in the name-entry menu (MS-102).
+#
+# The prompt is a `ButtonView` whose serialized `InputType` is
+# `EInputType.ToggleDirectKeyboardInput` (13), parented to the `TextInput` GameObject. It is not
+# destroyed on Vita because `PlatformSpecificComponent.IsValidForPlatform()` compares the
+# serialized value to `Standalone` and never checks `Application.platform`. The shim maps the
+# action to no key, so the only way to reach direct input is clicking this button — with it off,
+# the label and the click area are gone and the letter grid is the only path.
+#
+# Selected by `InputType`, not by name, so a rename in a later rip does not silently reintroduce
+# the prompt; the rule fails if the ButtonView is no longer there.
+DISABLE_INPUT_PROMPTS = (
+    {
+        "scene": "Assets/Scenes/MainScene.unity",
+        "input_type": 13,
+        "parent_name": "TextInput",
+        "why": "PC 'Text Input' keyboard toggle; the Vita has no keyboard",
+    },
+)
+
+_DOC_RE = re.compile(r"(?ms)^--- !u!(\d+) &(\d+)\n(.*?)(?=^--- !u!|\Z)")
+
+
+def _parse_docs(text: str) -> list[list[str]]:
+    """Split a Unity YAML file into [class_id, file_id, body] documents."""
+    return [[m.group(1), m.group(2), m.group(0)] for m in _DOC_RE.finditer(text)]
+
+
+def _field(doc: str, name: str) -> str | None:
+    m = re.search(r"^  " + re.escape(name) + r": ([^\n]*)$", doc, re.M)
+    return m.group(1) if m else None
+
+
+def _file_id(value: str | None) -> str | None:
+    if not value:
+        return None
+    m = re.search(r"fileID: (\d+)", value)
+    return m.group(1) if m else None
+
+
+def _set_active(doc: str, active: bool) -> str:
+    return re.sub(r"^  m_IsActive: [01]$", f"  m_IsActive: {1 if active else 0}", doc, count=1, flags=re.M)
 
 
 def _log(msg: str) -> None:
@@ -189,9 +238,77 @@ def _find_cycles(project: Path) -> list[str]:
     return problems
 
 
+def _disable_input_prompts(project: Path) -> bool:
+    """Switch off PC-only interactive prompts (MS-102).
+
+    Deactivating the object is safer than deleting YAML documents: every reference (the parent's
+    `m_Children`, the ButtonView's `m_onMouseClick` target, the tk2d text component) stays valid,
+    and Unity simply never enables the subtree.
+    """
+    ok = True
+    for rule in DISABLE_INPUT_PROMPTS:
+        scene = project / rule["scene"]
+        if not scene.is_file():
+            _log(f"missing scene {rule['scene']}; cannot disable the input prompt")
+            ok = False
+            continue
+
+        text = scene.read_text(encoding="utf-8", errors="replace")
+        docs = _parse_docs(text)
+
+        buttons = [d for d in docs
+                   if d[0] == "114" and _field(d[2], "InputType") == str(rule["input_type"])]
+        if len(buttons) != 1:
+            _log(f"{rule['scene']}: expected exactly one ButtonView with InputType "
+                 f"{rule['input_type']}, found {len(buttons)} — the rip changed ({rule['why']})")
+            ok = False
+            continue
+
+        button_go = _file_id(_field(buttons[0][2], "m_GameObject"))
+        transforms = {d[1]: d for d in docs if d[0] == "4"}
+        gameobjects = {d[1]: d for d in docs if d[0] == "1"}
+        if button_go is None or button_go not in gameobjects:
+            _log(f"{rule['scene']}: ButtonView has no GameObject")
+            ok = False
+            continue
+
+        # The label sits on the parent (`TextInput`), the ButtonView is its child; switching the
+        # parent off hides both. Fall back to the ButtonView itself if the hierarchy changed.
+        targets = [button_go]
+        transform = next((t for t in transforms.values()
+                          if _file_id(_field(t[2], "m_GameObject")) == button_go), None)
+        parent_transform = _file_id(_field(transform[2], "m_Father")) if transform else None
+        parent_go = None
+        if parent_transform and parent_transform in transforms:
+            parent_go = _file_id(_field(transforms[parent_transform][2], "m_GameObject"))
+        parent_name = None
+        if parent_go and parent_go in gameobjects:
+            parent_name = (_field(gameobjects[parent_go][2], "m_Name") or "").strip()
+        if parent_go and parent_name == rule["parent_name"]:
+            targets = [parent_go]
+        else:
+            _log(f"{rule['scene']}: parent of the input prompt is '{parent_name}', expected "
+                 f"'{rule['parent_name']}'; disabling the ButtonView only")
+
+        already = all(_field(gameobjects[t][2], "m_IsActive") == "0" for t in targets)
+        if already:
+            _log(f"{rule['scene']}: prompt already inactive ({rule['why']})")
+            continue
+
+        for target in targets:
+            doc = gameobjects[target]
+            new_doc = _set_active(doc[2], False)
+            text = text.replace(doc[2], new_doc, 1)
+            name = (_field(gameobjects[target][2], "m_Name") or "").strip()
+            _log(f"{rule['scene']}: '{name}' set inactive ({rule['why']})")
+        scene.write_text(text)
+    return ok
+
+
 def apply(project: Path) -> bool:
     ok = _remove_dropped_components(project)
     ok = _break_cycles(project) and ok
+    ok = _disable_input_prompts(project) and ok
     cycles = _find_cycles(project)
     if cycles:
         for problem in cycles:
