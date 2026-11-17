@@ -51,8 +51,11 @@ namespace Rewired
         private ActiveRebind _active;
         private readonly bool[] _wasDown = new bool[20];
         private readonly bool[] _down = new bool[20];
-        private readonly float[] _wasAxis = new float[29];
         private readonly float[] _axis = new float[29];
+        // Per-axis latch: false until the axis has been near centre since the rebind started,
+        // so a stick that was already held cannot assign itself, and a normal push registers no
+        // matter how slowly it crosses the threshold.
+        private readonly bool[] _axisArmed = new bool[29];
 
         public static InputMapper Default
         {
@@ -88,6 +91,13 @@ namespace Rewired
                 startTime = Time.unscaledTime,
                 timeout = _options.timeout > 0f ? _options.timeout : 5f,
             };
+
+            int[] axes = ShimInput.StickAxes;
+            for (int i = 0; i < axes.Length; i++)
+            {
+                _axisArmed[axes[i]] = Math.Abs(ShimInput.AxisRaw("Joy1Axis" + axes[i])) < 0.4f;
+            }
+
             ShimInput.Log("rebind started: " + context.actionName + " " + context.actionRange);
             return true;
         }
@@ -139,8 +149,16 @@ namespace Rewired
             {
                 int axis = axes[i];
                 float value = _axis[axis];
-                if (Math.Abs(value) < 0.6f) continue;
-                if (Math.Abs(_wasAxis[axis]) >= 0.3f) continue;
+                float magnitude = Math.Abs(value);
+
+                if (!_axisArmed[axis])
+                {
+                    // Wait for the stick to come back near centre once; after that any push counts.
+                    if (magnitude < 0.3f) _axisArmed[axis] = true;
+                    continue;
+                }
+                if (magnitude < 0.5f) continue;
+
                 Remember();
                 AssignAxis(axis, value > 0f ? 1 : -1);
                 return;
@@ -152,7 +170,6 @@ namespace Rewired
         private void Remember()
         {
             for (int i = 0; i < _wasDown.Length; i++) _wasDown[i] = _down[i];
-            for (int i = 0; i < _wasAxis.Length; i++) _wasAxis[i] = _axis[i];
         }
 
         private void Stop(string why)
