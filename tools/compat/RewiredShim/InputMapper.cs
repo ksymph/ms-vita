@@ -5,9 +5,10 @@
 // from ShimInput.Tick, which runs once per frame on the main thread.
 //
 //   Start     stores the action, range and the slot to replace, and arms the timeout
-//   Pump      samples the pad for a new press: Circle cancels, any other button assigns,
-//             and Options.timeout (5 s, set by OptionsMenu.Awake) cancels on its own
-//   assign    writes the key into the map slot and raises InputMappedEvent
+//   Pump      samples the pad for a new press or a stick deflection, and assigns it;
+//             Options.timeout (5 s, set by OptionsMenu.Awake) closes the popup on its own
+//   assign    writes the element into the map slot (or appends a new one) and raises
+//             InputMappedEvent
 //
 // Conflicts are never raised. The game itself configures Rewired's answer as "Add"
 // (defaultActionWhenConflictFound = 2) and already has two actions on Cross (Confirm and Jump),
@@ -37,8 +38,6 @@ namespace Rewired
         private static InputMapper _default;
         private static bool _stopPending;
 
-        private const int CancelButton = 1;   // Circle: the console's back button
-
         private sealed class ActiveRebind
         {
             internal string actionName;
@@ -52,6 +51,8 @@ namespace Rewired
         private ActiveRebind _active;
         private readonly bool[] _wasDown = new bool[20];
         private readonly bool[] _down = new bool[20];
+        private readonly float[] _wasAxis = new float[29];
+        private readonly float[] _axis = new float[29];
 
         public static InputMapper Default
         {
@@ -103,6 +104,8 @@ namespace Rewired
             // Sampled on every frame, even without an active rebind: the press that opens the
             // popup must be recorded as "already down" so it cannot become the new binding.
             for (int i = 0; i < _down.Length; i++) _down[i] = ShimInput.PadButtonDown(i);
+            int[] axes = ShimInput.StickAxes;
+            for (int i = 0; i < axes.Length; i++) _axis[axes[i]] = ShimInput.AxisRaw("Joy1Axis" + axes[i]);
 
             if (_active == null)
             {
@@ -127,10 +130,19 @@ namespace Rewired
             for (int i = 0; i < _down.Length; i++)
             {
                 if (!_down[i] || _wasDown[i]) continue;
-
                 Remember();
-                if (i == CancelButton) Stop("cancel");
-                else Assign(i);
+                AssignButton(i);
+                return;
+            }
+
+            for (int i = 0; i < axes.Length; i++)
+            {
+                int axis = axes[i];
+                float value = _axis[axis];
+                if (Math.Abs(value) < 0.6f) continue;
+                if (Math.Abs(_wasAxis[axis]) >= 0.3f) continue;
+                Remember();
+                AssignAxis(axis, value > 0f ? 1 : -1);
                 return;
             }
 
@@ -140,6 +152,7 @@ namespace Rewired
         private void Remember()
         {
             for (int i = 0; i < _wasDown.Length; i++) _wasDown[i] = _down[i];
+            for (int i = 0; i < _wasAxis.Length; i++) _wasAxis[i] = _axis[i];
         }
 
         private void Stop(string why)
@@ -149,32 +162,55 @@ namespace Rewired
             RaiseStopped();
         }
 
-        private void Assign(int button)
+        private void AssignButton(int button)
         {
             ActiveRebind active = _active;
             _active = null;
             if (active == null) return;
 
+            string label = ShimInput.PadName(button);
             ControllerMap map = active.map ?? ShimMaps.Keyboard;
-            ActionElementMap slot = active.replace;
-            if (slot == null || slot.actionName != active.actionName) slot = map.GetSlot(active.actionName, active.range);
-            if (slot == null)
-            {
-                // Should not happen: every line has two slots. Keep the popup usable anyway.
-                ShimInput.Log("rebind: no slot for " + active.actionName);
-                RaiseStopped();
-                return;
-            }
+            ActionElementMap slot = Target(active);
+            if (slot != null) slot.AssignButton(ShimInput.B(button), label);
+            else map.AddButton(active.actionName, active.range, button, label);
 
-            KeyCode key = ShimInput.B(button);
-            slot.keyCode = key;
-            slot.elementIdentifierName = ShimInput.PadName(button);
-            slot.axisRange = active.range;
-            slot.enabled = true;
-
-            ShimInput.Log("rebind " + active.actionName + " " + active.range + " -> " + ShimInput.PadName(button));
+            ShimInput.Log("rebind " + active.actionName + " " + active.range + " -> " + label);
             Action<InputMappedEventData> handler = InputMappedEvent;
             if (handler != null) handler(new InputMappedEventData());
+        }
+
+        private void AssignAxis(int axis, int rawSign)
+        {
+            ActiveRebind active = _active;
+            _active = null;
+            if (active == null) return;
+
+            // Positive slots take the push as the action's positive direction; negative slots as
+            // negative. A push against the slot's half therefore inverts the axis, which is what
+            // Rewired does and keeps the assignment usable instead of dead.
+            int polarity = active.range == AxisRange.Negative ? -1 : 1;
+            string label = ShimInput.AxisLabel(axis, rawSign);
+
+            ControllerMap map = active.map ?? ShimMaps.Keyboard;
+            ActionElementMap slot = Target(active);
+            if (slot != null) slot.AssignAxis(axis, polarity * rawSign, label);
+            else map.AddAxis(active.actionName, active.range, axis, polarity * rawSign, label);
+
+            ShimInput.Log("rebind " + active.actionName + " " + active.range + " -> " + label);
+            Action<InputMappedEventData> handler = InputMappedEvent;
+            if (handler != null) handler(new InputMappedEventData());
+        }
+
+        /// <summary>
+        /// The slot the game selected, or null when the selection was the "-" filler. A stale id
+        /// (map replaced by Undo/Defaults) is treated as a filler so the assignment still lands.
+        /// </summary>
+        private static ActionElementMap Target(ActiveRebind active)
+        {
+            ActionElementMap slot = active.replace;
+            if (slot == null) return null;
+            if (slot.actionName != active.actionName) return null;
+            return slot;
         }
 
         private void RaiseStopped()

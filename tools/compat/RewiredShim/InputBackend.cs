@@ -1,16 +1,16 @@
-// Input backend for the Rewired shim: maps the game's Rewired action names onto UnityEngine.Input.
+// Input backend for the Rewired shim: evaluates the map's element bindings against
+// UnityEngine.Input.
 //
 // Measured on hardware (2026-11-14, two runs): the pad is joystick 0 ('PS Vita'), its left stick
-// reports on **Joy1Axis1 (X) and Joy1Axis2 (Y)**, and Cross is joystick button 0 (logged as
-// "joystick button 0 down"). One run also saw Joy1Axis4/5 move while the console was handled —
-// those readings did not repeat when the stick alone was moved, so they are not the stick.
-// The D-pad buttons are 8..11 and also appear as a hat on Axis6/Axis7; the diagnostics still log
-// every joystick button 0..19 and every axis crossing 0.5 so a re-measure is a two-minute step.
+// reports on **Joy1Axis1 (X) and Joy1Axis2 (Y)**, right stick on Axis4/Axis5, and Cross is
+// joystick button 0 (logged as "joystick button 0 down"). The D-pad buttons are 8..11 and also
+// appear as a hat on Axis6/Axis7; the shim binds the buttons (the hat is not an element the
+// options screen can show). Diagnostics log every joystick button 0..19 and every axis crossing
+// 0.5 so a re-measure is a two-minute step. The table is in docs/vita-input-mapping.md.
 //
-// Unity's raw joystick Y is positive *down*, so Vertical is negated to match the game's
-// expectation that "up" is positive (InputController compares against +0.3 / -0.3). Every
-// threshold crossing logs the interpreted direction and the raw axis value, so a wrong sign is
-// visible in the log instead of leaving a dead menu.
+// Nothing here is hard-coded per action any more: Sample() walks the keyboard map
+// (Maps.cs), which the options screen edits. A binding is either a pad button or a stick axis
+// with a direction sign, so "L Stick Left" and "D-Pad Left" are ordinary, visible, editable maps.
 
 using System;
 using System.Collections.Generic;
@@ -20,34 +20,13 @@ namespace Rewired
 {
     internal static class ShimInput
     {
-        // Measured on hardware; the diagnostics log keeps the mapping re-checkable.
-
-        // Measured on hardware 2026-11-14 (device press-order run). Vita pad on joystick 0,
-        // "PS Vita":
+        // Measured on hardware 2026-11-14 (device press-order run).
         //   Cross 0   Circle 1   Square 2   Triangle 3
         //   L 4       R 5        Select 6   Start 7
         //   D-pad: Up 8, Right 9, Down 10, Left 11   (also a hat on Axis6/Axis7)
         //   Left stick:  X = Axis1 (right +), Y = Axis2 (down +)
         //   Right stick: X = Axis4 (right +), Y = Axis5 (down +)
         //   Front/rear touch: no events through UnityEngine.Input in this build.
-        // The full table, and how to re-measure it, is in docs/vita-input-mapping.md.
-        // The pad bindings now live in the keyboard map (Maps.cs) so the options screen can edit
-        // them. Two keyboard keys are kept as a PC-parity fallback for the only two actions the
-        // PC build also accepts from the keyboard; the Vita has no keyboard, so they never fire.
-        private static readonly Dictionary<string, KeyCode[]> KeyboardFallback =
-            new Dictionary<string, KeyCode[]>(StringComparer.Ordinal)
-            {
-                { "Confirm", new[] { KeyCode.Return, KeyCode.KeypadEnter, KeyCode.Space } },
-                { "Cancel", new[] { KeyCode.Escape, KeyCode.Backspace } },
-            };
-
-        // D-pad directions, so the discrete buttons and the hat axis can feed the same stick
-        // actions the game reads as axes.
-        private static readonly KeyCode DpadUp = B(8);
-        private static readonly KeyCode DpadRight = B(9);
-        private static readonly KeyCode DpadDown = B(10);
-        private static readonly KeyCode DpadLeft = B(11);
-
         private static readonly string[] ActionNames =
         {
             "Confirm", "Cancel", "Jump", "Interact", "Menu",
@@ -60,11 +39,18 @@ namespace Rewired
             get { return ActionNames.Length; }
         }
 
-        // Measured twice on hardware: the left stick reports on Joy1Axis1 (X) / Joy1Axis2 (Y).
-        // An earlier run also showed Joy1Axis4/5 moving while the pad was handled — those are not
-        // the stick (motion/touch-like), which is why the mapping is back on 1/2 here.
-        private static readonly string[] HorizontalAxes = { "Joy1Axis1" };
-        private static readonly string[] VerticalAxes = { "Joy1Axis2" };
+        // PC parity only: the Vita has no keyboard, but the two actions the PC build also accepts
+        // from the keyboard keep working if a debug keyboard is ever attached.
+        private static readonly Dictionary<string, KeyCode[]> KeyboardFallback =
+            new Dictionary<string, KeyCode[]>(StringComparer.Ordinal)
+            {
+                { "Confirm", new[] { KeyCode.Return, KeyCode.KeypadEnter, KeyCode.Space } },
+                { "Cancel", new[] { KeyCode.Escape, KeyCode.Backspace } },
+            };
+
+        // Axes that belong to a stick. Axis6/Axis7 are the D-pad hat and Axis3 is the trigger
+        // pair on some pads; none of them should be assignable as a direction.
+        internal static readonly int[] StickAxes = { 1, 2, 4, 5 };
 
         private static readonly Dictionary<string, bool> AxisUsable = new Dictionary<string, bool>(StringComparer.Ordinal);
         private static Dictionary<string, float> Current = new Dictionary<string, float>(StringComparer.Ordinal);
@@ -77,6 +63,7 @@ namespace Rewired
         // The project's InputManager defines Joy1Axis1..29; the D-pad is nowhere in buttons
         // 0..19 (measured), so watch every axis instead of just the stick pair.
         private static readonly float[] AxisWasLogged = new float[29];
+        private static readonly Dictionary<string, float> DirectionLast = new Dictionary<string, float>(StringComparer.Ordinal);
 
         internal static void Init()
         {
@@ -119,206 +106,8 @@ namespace Rewired
             return Sample(action);
         }
 
-        /// <summary>
-        /// Descriptive element name for the game's glyph lookup. ButtonView maps this string
-        /// through its PlayStation dictionary, so it must match the keys exactly. A null result
-        /// means the bound element has no glyph (the caller falls back to ButtonNeutral).
-        ///
-        /// It is derived from the map slot, not from the action: after rebinding Confirm to
-        /// Circle the glyph has to move with the binding.
-        /// </summary>
-        internal static string TemplateNameForMap(ActionElementMap slot)
-        {
-            if (slot == null) return null;
-            int button = PadButtonIndex(slot.keyCode);
-            return button < 0 ? null : TemplateNameForPadButton(button);
-        }
-
-        private static string TemplateNameForPadButton(int button)
-        {
-            switch (button)
-            {
-                case 0: return "Action Bottom Row 1";
-                case 1: return "Action Bottom Row 2";
-                case 2: return "Action Top Row 1";
-                case 3: return "Action Top Row 2";
-                case 4: return "Left Shoulder 1";
-                case 5: return "Right Shoulder 1";
-                case 6: return "Center 1";
-                case 7: return "Center 2";
-                default: return null;
-            }
-        }
-
-        /// <summary>Readable name for a bound key ("Cross", "L1", ...); empty for KeyCode.None.</summary>
-        internal static string KeyLabel(KeyCode key)
-        {
-            int button = PadButtonIndex(key);
-            if (button >= 0) return PadName(button);
-            return key == KeyCode.None ? string.Empty : key.ToString();
-        }
-
-        /// <summary>Index 0..19 for a Joystick1Button key, or -1.</summary>
-        internal static int PadButtonIndex(KeyCode key)
-        {
-            int index = key - KeyCode.Joystick1Button0;
-            return index >= 0 && index < 20 ? index : -1;
-        }
-
-        /// <summary>
-        /// Vita button name used by the options input list. The glyph path uses the same
-        /// PlayStation identity, so the text and the icon now agree.
-        /// </summary>
-        internal static string PadName(int button)
-        {
-            switch (button)
-            {
-                case 0: return "Cross";
-                case 1: return "Circle";
-                case 2: return "Square";
-                case 3: return "Triangle";
-                case 4: return "L1";
-                case 5: return "R1";
-                case 6: return "Select";
-                case 7: return "Start";
-                case 8: return "Up";
-                case 9: return "Right";
-                case 10: return "Down";
-                case 11: return "Left";
-                default: return "Pad " + button;
-            }
-        }
-
-        internal static int ActionId(string action)
-        {
-            int index = Array.IndexOf(ActionNames, action);
-            return index < 0 ? -1 : index + 1;
-        }
-
-        internal static string ActionName(int actionId)
-        {
-            int index = actionId - 1;
-            return index >= 0 && index < ActionNames.Length ? ActionNames[index] : null;
-        }
-
-        internal static IList<string> KnownActions()
-        {
-            return new List<string>(ActionNames);
-        }
-
-        private static float Sample(string action)
-        {
-            if (action == "Vertical")
-                return Stick(action, VerticalAxes, DpadUp, DpadDown, KeyCode.W, KeyCode.S, invertAxis: true);
-            if (action == "Horizontal")
-                return Stick(action, HorizontalAxes, DpadRight, DpadLeft, KeyCode.D, KeyCode.A, invertAxis: false);
-            if (action == "MouseHorizontal") return MouseAxis("MouseAxis1");
-            if (action == "MouseVertical") return MouseAxis("MouseAxis2");
-            if (action == "MouseLeftButton") return SafeMouseButton(0) ? 1f : 0f;
-
-            int index = Array.IndexOf(ActionNames, action);
-            if (index < 0)
-            {
-                // Unknown action names are silently false in Rewired; log once so a missing
-                // mapping is visible in the first device log instead of a dead menu.
-                LogOnce("unmapped action '" + action + "'");
-                return 0f;
-            }
-
-            // The map is the binding table: the options screen edits these slots, so reading it
-            // here is what makes a rebind affect gameplay immediately.
-            if (MapKeyDown(action)) return 1f;
-
-            KeyCode[] fallback;
-            if (KeyboardFallback.TryGetValue(action, out fallback))
-            {
-                for (int i = 0; i < fallback.Length; i++)
-                {
-                    if (SafeKey(fallback[i])) return 1f;
-                }
-            }
-            return 0f;
-        }
-
-        /// <summary>True when any assigned slot for the action has its key held.</summary>
-        internal static bool MapKeyDown(string action)
-        {
-            IList<ActionElementMap> slots = ShimMaps.Keyboard.AllMaps;
-            for (int i = 0; i < slots.Count; i++)
-            {
-                ActionElementMap slot = slots[i];
-                if (slot.actionName != action || slot.keyCode == KeyCode.None) continue;
-                if (SafeKey(slot.keyCode)) return true;
-            }
-            return false;
-        }
-
-        private static float Stick(string action, string[] axisNames, KeyCode positive, KeyCode negative,
-                                   KeyCode altPositive, KeyCode altNegative, bool invertAxis)
-        {
-            float value = 0f;
-            string source = null;
-            for (int i = 0; i < axisNames.Length; i++)
-            {
-                float axis = Axis(axisNames[i]);
-                if (Math.Abs(axis) > Math.Abs(value))
-                {
-                    value = axis;
-                    source = axisNames[i] + "=" + axis.ToString("0.00");
-                }
-            }
-            if (invertAxis) value = -value;
-
-            // The Vita also reports the D-pad as a hat (Axis6 horizontal, Axis7 vertical) *and* as
-            // discrete buttons 8..11; either one should steer the menu.
-            string hatAxis = action == "Horizontal" ? "Joy1Axis6" : "Joy1Axis7";
-            float hat = Axis(hatAxis);
-            if (Math.Abs(hat) > Math.Abs(value))
-            {
-                value = hat;
-                source = hatAxis + "=" + hat.ToString("0.00");
-            }
-
-            if (SafeKey(positive) || SafeKey(altPositive))
-            {
-                value = 1f;
-                source = "key";
-            }
-            else if (SafeKey(negative) || SafeKey(altNegative))
-            {
-                value = -1f;
-                source = "key";
-            }
-
-            // A button assigned to one half of the axis wins over the stick; the options screen
-            // lets Up/Down/Left/Right be rebound like any other input.
-            IList<ActionElementMap> slots = ShimMaps.Keyboard.AllMaps;
-            for (int i = 0; i < slots.Count; i++)
-            {
-                ActionElementMap slot = slots[i];
-                if (slot.actionName != action || slot.keyCode == KeyCode.None) continue;
-                if (!SafeKey(slot.keyCode)) continue;
-                value = slot.axisRange == AxisRange.Negative ? -1f : 1f;
-                source = "key";
-            }
-
-            if (Math.Abs(value) < 0.2f) value = 0f;
-
-            // Log the interpreted direction once per crossing: the raw axis values only say that
-            // something moved, not whether the game will read it as up/down/left/right.
-            float last;
-            StickLast.TryGetValue(action, out last);
-            if (Math.Abs(value) >= 0.5f && Math.Abs(last) < 0.5f)
-            {
-                Log(action + " = " + value.ToString("0.00") + " (" + (source ?? "key") + ")");
-            }
-            StickLast[action] = value;
-            return value;
-        }
-
-        private static readonly Dictionary<string, float> StickLast = new Dictionary<string, float>(StringComparer.Ordinal);
-
-        private static float Axis(string name)
+        /// <summary>Raw axis value; used by the rebind sampler and by axis elements.</summary>
+        internal static float AxisRaw(string name)
         {
             bool usable;
             if (!AxisUsable.TryGetValue(name, out usable))
@@ -339,6 +128,224 @@ namespace Rewired
             if (!usable) return 0f;
             try { return Input.GetAxisRaw(name); }
             catch (Exception) { AxisUsable[name] = false; return 0f; }
+        }
+
+        internal static bool PadButtonDown(int index)
+        {
+            return SafeKey(B(index));
+        }
+
+        /// <summary>Index 0..19 for a Joystick1Button key, or -1.</summary>
+        internal static int PadButtonIndex(KeyCode key)
+        {
+            int index = key - KeyCode.Joystick1Button0;
+            return index >= 0 && index < 20 ? index : -1;
+        }
+
+        /// <summary>Readable name for a bound button ("Cross", "D-Pad Up", ...).</summary>
+        internal static string PadName(int button)
+        {
+            switch (button)
+            {
+                case 0: return "Cross";
+                case 1: return "Circle";
+                case 2: return "Square";
+                case 3: return "Triangle";
+                case 4: return "L1";
+                case 5: return "R1";
+                case 6: return "Select";
+                case 7: return "Start";
+                case 8: return "D-Pad Up";
+                case 9: return "D-Pad Right";
+                case 10: return "D-Pad Down";
+                case 11: return "D-Pad Left";
+                default: return "Pad " + button;
+            }
+        }
+
+        /// <summary>Label for an axis element pushed in the given raw direction.</summary>
+        internal static string AxisLabel(int axisIndex, int rawSign)
+        {
+            string stick = axisIndex >= 4 ? "R Stick " : "L Stick ";
+            string direction;
+            switch (axisIndex)
+            {
+                case 1:
+                case 4:
+                    direction = rawSign > 0 ? "Right" : "Left";
+                    break;
+                case 2:
+                case 5:
+                    direction = rawSign > 0 ? "Down" : "Up";
+                    break;
+                default:
+                    direction = "Axis" + axisIndex;
+                    break;
+            }
+            return stick + direction;
+        }
+
+        /// <summary>Readable name for a bound key; empty for KeyCode.None.</summary>
+        internal static string KeyLabel(KeyCode key)
+        {
+            int button = PadButtonIndex(key);
+            if (button >= 0) return PadName(button);
+            return key == KeyCode.None ? string.Empty : key.ToString();
+        }
+
+        /// <summary>
+        /// Descriptive element name for the glyph lookup; only buttons that ButtonView's
+        /// PlayStation dictionary knows have one. Axis elements fall back to ButtonNeutral, which
+        /// matches the PC build (the options list shows the element name).
+        /// </summary>
+        internal static string TemplateNameForMap(ActionElementMap slot)
+        {
+            if (slot == null || slot.elementType != ControllerElementType.Button) return null;
+            int button = PadButtonIndex(slot.keyCode);
+            return button < 0 ? null : TemplateNameForPadButton(button);
+        }
+
+        private static string TemplateNameForPadButton(int button)
+        {
+            switch (button)
+            {
+                case 0: return "Action Bottom Row 1";
+                case 1: return "Action Bottom Row 2";
+                case 2: return "Action Top Row 1";
+                case 3: return "Action Top Row 2";
+                case 4: return "Left Shoulder 1";
+                case 5: return "Right Shoulder 1";
+                case 6: return "Center 1";
+                case 7: return "Center 2";
+                default: return null;
+            }
+        }
+
+        internal static int ActionId(string action)
+        {
+            int index = Array.IndexOf(ActionNames, action);
+            return index < 0 ? -1 : index + 1;
+        }
+
+        internal static string ActionName(int actionId)
+        {
+            int index = actionId - 1;
+            return index >= 0 && index < ActionNames.Length ? ActionNames[index] : null;
+        }
+
+        internal static IList<string> KnownActions()
+        {
+            return new List<string>(ActionNames);
+        }
+
+        internal static KeyCode B(int index)
+        {
+            // KeyCode.Joystick1Button0..19 are contiguous.
+            return KeyCode.Joystick1Button0 + index;
+        }
+
+        // --- sampling ---------------------------------------------------------
+
+        private static float Sample(string action)
+        {
+            if (action == "Horizontal" || action == "Vertical") return DirectionValue(action);
+            if (action == "MouseHorizontal") return MouseAxis("MouseAxis1");
+            if (action == "MouseVertical") return MouseAxis("MouseAxis2");
+            if (action == "MouseLeftButton") return SafeMouseButton(0) ? 1f : 0f;
+
+            if (Array.IndexOf(ActionNames, action) < 0)
+            {
+                // Unknown action names are silently false in Rewired; log once so a missing
+                // mapping is visible in the first device log instead of a dead menu.
+                LogOnce("unmapped action '" + action + "'");
+                return 0f;
+            }
+
+            // The map is the binding table: the options screen edits these elements, so reading
+            // them here is what makes a rebind affect gameplay immediately.
+            if (MapButtonDown(action)) return 1f;
+
+            KeyCode[] fallback;
+            if (KeyboardFallback.TryGetValue(action, out fallback))
+            {
+                for (int i = 0; i < fallback.Length; i++)
+                {
+                    if (SafeKey(fallback[i])) return 1f;
+                }
+            }
+            return 0f;
+        }
+
+        private static bool MapButtonDown(string action)
+        {
+            IList<ActionElementMap> slots = ShimMaps.Keyboard.AllMaps;
+            for (int i = 0; i < slots.Count; i++)
+            {
+                ActionElementMap slot = slots[i];
+                if (slot.actionName != action) continue;
+                float value;
+                Evaluate(slot, out value);
+                if (Math.Abs(value) >= 0.5f) return true;
+            }
+            return false;
+        }
+
+        /// <summary>Axis actions: the largest contribution of the bound stick/button elements.</summary>
+        private static float DirectionValue(string action)
+        {
+            float value = 0f;
+            string source = null;
+            IList<ActionElementMap> slots = ShimMaps.Keyboard.AllMaps;
+            for (int i = 0; i < slots.Count; i++)
+            {
+                ActionElementMap slot = slots[i];
+                if (slot.actionName != action) continue;
+                float candidate;
+                string label = Evaluate(slot, out candidate);
+                if (Math.Abs(candidate) > Math.Abs(value))
+                {
+                    value = candidate;
+                    source = label;
+                }
+            }
+
+            if (Math.Abs(value) < 0.2f) value = 0f;
+
+            // Log the interpreted direction once per crossing: the raw axis values only say that
+            // something moved, not whether the game will read it as up/down/left/right.
+            float last;
+            DirectionLast.TryGetValue(action, out last);
+            if (Math.Abs(value) >= 0.5f && Math.Abs(last) < 0.5f)
+            {
+                Log(action + " = " + value.ToString("0.00") + " (" + (source ?? "?") + ")");
+            }
+            DirectionLast[action] = value;
+            return value;
+        }
+
+        /// <summary>
+        /// Reads one element. Returns a source label, and sets value to its contribution in the
+        /// action's sign convention, clamped to the slot's axis range.
+        /// </summary>
+        private static string Evaluate(ActionElementMap slot, out float value)
+        {
+            value = 0f;
+
+            if (slot.elementType == ControllerElementType.Axis && slot.axisIndex > 0)
+            {
+                float raw = AxisRaw("Joy1Axis" + slot.axisIndex);
+                value = raw * slot.axisSign;
+                if (slot.axisRange == AxisRange.Positive) value = value > 0f ? value : 0f;
+                else if (slot.axisRange == AxisRange.Negative) value = value < 0f ? value : 0f;
+                return slot.elementIdentifierName;
+            }
+
+            if (slot.keyCode != KeyCode.None && SafeKey(slot.keyCode))
+            {
+                value = slot.axisRange == AxisRange.Negative ? -1f : 1f;
+                return slot.elementIdentifierName;
+            }
+            return null;
         }
 
         private static float MouseAxis(string name)
@@ -381,7 +388,7 @@ namespace Rewired
             _nextAxisLog = Time.unscaledTime + 0.25f;
             for (int i = 0; i < AxisWasLogged.Length; i++)
             {
-                float value = Axis("Joy1Axis" + (i + 1));
+                float value = AxisRaw("Joy1Axis" + (i + 1));
                 if (Math.Abs(value) <= 0.5f) continue;
                 if (Math.Abs(AxisWasLogged[i]) > 0.5f) continue;
                 AxisWasLogged[i] = value;
@@ -389,7 +396,7 @@ namespace Rewired
             }
             for (int i = 0; i < AxisWasLogged.Length; i++)
             {
-                if (Math.Abs(AxisWasLogged[i]) > 0.5f && Math.Abs(Axis("Joy1Axis" + (i + 1))) <= 0.5f)
+                if (Math.Abs(AxisWasLogged[i]) > 0.5f && Math.Abs(AxisRaw("Joy1Axis" + (i + 1))) <= 0.5f)
                 {
                     AxisWasLogged[i] = 0f;
                 }
@@ -406,17 +413,6 @@ namespace Rewired
         {
             try { return Input.GetMouseButton(button); }
             catch (Exception) { return false; }
-        }
-
-        internal static bool PadButtonDown(int index)
-        {
-            return SafeKey(B(index));
-        }
-
-        internal static KeyCode B(int index)
-        {
-            // KeyCode.Joystick1Button0..19 are contiguous.
-            return KeyCode.Joystick1Button0 + index;
         }
 
         private static readonly HashSet<string> Logged = new HashSet<string>(StringComparer.Ordinal);
