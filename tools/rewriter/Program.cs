@@ -2872,19 +2872,27 @@ internal static class Program
     }
 
     /// <summary>
-    /// inject-exit-bridge — add the native exit (MS-105) with diagnostics.
+    /// inject-exit-bridge — add the native exit (MS-105).
     ///
-    /// Run 49 showed the injected `__Internal` call was reached (the process died at the press)
-    /// but the Vita reported it as a crash and wrote no dump. This bridge logs around a harmless
-    /// kernel call and around `sceKernelExitProcess`, so the next run says which call faults:
+    /// Run 49 called `sceKernelExitProcess(0)` straight from the menu callback and the console
+    /// reported a crash with no dump. Run 50 logged around the call; its dump is a data abort in
+    /// Unity's own `pthread.suprx` (PTHREAD_PRX+0x3964, called from SceLibc+0x1441d) reading
+    /// address 0xdf, i.e. `pthread_getspecific` on a thread lookup that had returned -1. The
+    /// shim's own strings name the failure mode: "pthread API call made from non-pthread thread"
+    /// and "no main thread found". Unity's main thread is not a pthread thread, so the C runtime
+    /// exit path (atexit / stdio flush, which asks libc for the thread-specific `_REENT`) cannot
+    /// resolve it while the process is being torn down.
     ///
-    ///   [Log] [exit] kernel import ok        <- sceKernelGetProcessTimeLow returned
-    ///   [Log] [exit] exit returned           <- sceKernelExitProcess returned instead of exiting
+    /// The bridge therefore does two things differently:
     ///
-    /// Both P/Invokes use `__Internal`: a library name is a runtime module load (run 48 failed with
-    /// `DllNotFoundException: 'SceKernel'`), while `__Internal` links against libSceKernel_stub.a.
-    /// The game assembly is used because a cross-assembly call into MS.Vita.Boot crashed the 2018.2
-    /// IL2CPP converter.
+    ///   ExitToLivearea()  starts a managed thread (a real pthread thread) and returns immediately
+    ///   ExitWorker()      waits two frames, writes a marker file, then calls `sceKernelExitProcess(0)`
+    ///
+    /// The exit therefore runs on a thread the pthread shim knows, so any C runtime teardown that
+    /// asks for thread-specific data can resolve it. (`_Exit` would skip that teardown entirely,
+    /// but IL2CPP's generated C++ cannot name it: `_Exit` is ambiguous with `std::_Exit`.) The
+    /// marker `ux0:data/MonsterSanctuary/exit.txt` is written just before the exit call, so its
+    /// presence proves the worker ran even if the console still reports a crash.
     /// </summary>
     private static int InjectExitBridge(string[] args)
     {
@@ -2912,36 +2920,6 @@ internal static class Program
             return 1;
         }
 
-        // Reuse the game's own Debug.Log(object) reference: it is already scoped to
-        // UnityEngine.CoreModule, so the bridge needs no new AssemblyRef.
-        MethodReference debugLog = null;
-        foreach (var scanType in module.GetTypes())
-        {
-            foreach (var method in scanType.Methods)
-            {
-                if (!method.HasBody) continue;
-                foreach (var instruction in method.Body.Instructions)
-                {
-                    if (instruction.OpCode != OpCodes.Call && instruction.OpCode != OpCodes.Callvirt) continue;
-                    if (instruction.Operand is MethodReference callee &&
-                        callee.Name == "Log" &&
-                        callee.DeclaringType.FullName == "UnityEngine.Debug" &&
-                        callee.Parameters.Count == 1)
-                    {
-                        debugLog = callee;
-                        break;
-                    }
-                }
-                if (debugLog != null) break;
-            }
-            if (debugLog != null) break;
-        }
-        if (debugLog == null)
-        {
-            Console.Error.WriteLine("inject-exit-bridge: no UnityEngine.Debug.Log(object) call site found");
-            return 1;
-        }
-
         int dot = typeName.LastIndexOf('.');
         string ns = dot < 0 ? "" : typeName[..dot];
         string name = dot < 0 ? typeName : typeName[(dot + 1)..];
@@ -2957,52 +2935,79 @@ internal static class Program
             module.ModuleReferences.Add(moduleRef);
         }
 
-        MethodDefinition Pinvoke(string methodName, string entryPoint, TypeReference returnType,
-                                 int intParams)
+        var exitCall = new MethodDefinition("ExitProcess",
+            MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.PInvokeImpl,
+            module.TypeSystem.Void);
+        exitCall.Parameters.Add(new ParameterDefinition("status", ParameterAttributes.None,
+                                                        module.TypeSystem.Int32));
+        exitCall.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvCdecl, "sceKernelExitProcess",
+                                               moduleRef);
+        exitCall.ImplAttributes |= MethodImplAttributes.PreserveSig;
+        type.Methods.Add(exitCall);
+
+        var core = module.TypeSystem.CoreLibrary;
+        var threadStartType = new TypeReference("System.Threading", "ThreadStart", module, core, false);
+        var threadType = new TypeReference("System.Threading", "Thread", module, core, false);
+        var fileType = new TypeReference("System.IO", "File", module, core, false);
+
+        var threadStartCtor = new MethodReference(".ctor", module.TypeSystem.Void, threadStartType)
         {
-            var pinvoke = new MethodDefinition(methodName,
-                MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.PInvokeImpl,
-                returnType);
-            if (intParams > 0)
-            {
-                pinvoke.Parameters.Add(new ParameterDefinition("status", ParameterAttributes.None,
-                                                              module.TypeSystem.Int32));
-            }
-            pinvoke.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvCdecl, entryPoint, moduleRef);
-            pinvoke.ImplAttributes |= MethodImplAttributes.PreserveSig;
-            type.Methods.Add(pinvoke);
-            return pinvoke;
-        }
+            HasThis = true,
+        };
+        threadStartCtor.Parameters.Add(new ParameterDefinition(module.TypeSystem.Object));
+        threadStartCtor.Parameters.Add(new ParameterDefinition(module.TypeSystem.IntPtr));
 
-        var getTick = Pinvoke("GetProcessTimeLow", "sceKernelGetProcessTimeLow",
-                              module.TypeSystem.UInt32, 0);
-        var exitProcess = Pinvoke("ExitProcess", "sceKernelExitProcess", module.TypeSystem.Void, 1);
+        var threadCtor = new MethodReference(".ctor", module.TypeSystem.Void, threadType)
+        {
+            HasThis = true,
+        };
+        threadCtor.Parameters.Add(new ParameterDefinition(threadStartType));
 
-        var bridge = new MethodDefinition("ExitToLivearea",
-            MethodAttributes.Public | MethodAttributes.Static, module.TypeSystem.Void);
-        bridge.Body.InitLocals = false;
-        var il = bridge.Body.Instructions;
-        var methodRef = new MethodReference("Log", module.TypeSystem.Void, debugLog.DeclaringType)
+        var threadRun = new MethodReference("Start", module.TypeSystem.Void, threadType)
+        {
+            HasThis = true,
+        };
+
+        var threadSleep = new MethodReference("Sleep", module.TypeSystem.Void, threadType)
         {
             HasThis = false,
         };
-        methodRef.Parameters.Add(new ParameterDefinition("message", ParameterAttributes.None,
-                                                        module.TypeSystem.Object));
+        threadSleep.Parameters.Add(new ParameterDefinition(module.TypeSystem.Int32));
 
-        il.Add(Instruction.Create(OpCodes.Call, getTick));
-        il.Add(Instruction.Create(OpCodes.Pop));
-        il.Add(Instruction.Create(OpCodes.Ldstr, "[exit] kernel import ok"));
-        il.Add(Instruction.Create(OpCodes.Call, methodRef));
-        il.Add(Instruction.Create(OpCodes.Ldc_I4_0));
-        il.Add(Instruction.Create(OpCodes.Call, exitProcess));
-        il.Add(Instruction.Create(OpCodes.Ldstr, "[exit] exit returned"));
-        il.Add(Instruction.Create(OpCodes.Call, methodRef));
+        var fileWrite = new MethodReference("WriteAllText", module.TypeSystem.Void, fileType)
+        {
+            HasThis = false,
+        };
+        fileWrite.Parameters.Add(new ParameterDefinition(module.TypeSystem.String));
+        fileWrite.Parameters.Add(new ParameterDefinition(module.TypeSystem.String));
+
+        var worker = new MethodDefinition("ExitWorker",
+            MethodAttributes.Private | MethodAttributes.Static, module.TypeSystem.Void);
+        var wil = worker.Body.Instructions;
+        wil.Add(Instruction.Create(OpCodes.Ldc_I4, 250));
+        wil.Add(Instruction.Create(OpCodes.Call, threadSleep));
+        wil.Add(Instruction.Create(OpCodes.Ldstr, "ux0:data/MonsterSanctuary/exit.txt"));
+        wil.Add(Instruction.Create(OpCodes.Ldstr, "exit requested\n"));
+        wil.Add(Instruction.Create(OpCodes.Call, fileWrite));
+        wil.Add(Instruction.Create(OpCodes.Ldc_I4_0));
+        wil.Add(Instruction.Create(OpCodes.Call, exitCall));
+        wil.Add(Instruction.Create(OpCodes.Ret));
+        type.Methods.Add(worker);
+
+        var bridge = new MethodDefinition("ExitToLivearea",
+            MethodAttributes.Public | MethodAttributes.Static, module.TypeSystem.Void);
+        var il = bridge.Body.Instructions;
+        il.Add(Instruction.Create(OpCodes.Ldnull));
+        il.Add(Instruction.Create(OpCodes.Ldftn, worker));
+        il.Add(Instruction.Create(OpCodes.Newobj, threadStartCtor));
+        il.Add(Instruction.Create(OpCodes.Newobj, threadCtor));
+        il.Add(Instruction.Create(OpCodes.Callvirt, threadRun));
         il.Add(Instruction.Create(OpCodes.Ret));
         type.Methods.Add(bridge);
 
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
         module.Write(outPath);
-        Console.WriteLine($"inject-exit-bridge {typeName}::ExitToLivearea (logs; calls sceKernelExitProcess)");
+        Console.WriteLine($"{typeName}::ExitToLivearea -> worker thread -> sceKernelExitProcess(0)");
         return 0;
     }
 

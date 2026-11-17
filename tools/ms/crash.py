@@ -211,7 +211,43 @@ def read_core(path: Path) -> tuple[dict[str, bytes], list[LoadSegment]]:
         elif p_type == 1:  # PT_LOAD
             loads.append(LoadSegment(p_vaddr, data[p_offset:p_offset + p_filesz], p_flags))
 
+    _recover_orphan_notes(data, notes)
     return notes, loads
+
+
+# Notes the analysis actually uses. A dump written while the process was dying can lose part of
+# its program-header table: run 50's core had the MODULE_INFO note bytes in the file but no
+# phdr pointing at them, so the loader names could not be read. The note records keep their own
+# header (namesz, descsz, type) in front of the name, so they can be found by scanning.
+_NOTE_NAMES = (
+    "MODULE_INFO", "THREAD_INFO", "THREAD_REG_INFO", "STACK_INFO", "PROCESS_INFO",
+    "SYSTEM_INFO", "APP_INFO", "TTY_INFO", "TTY_INFO2", "COREFILE_INFO",
+)
+
+
+def _recover_orphan_notes(data: bytes, notes: dict[str, bytes]) -> None:
+    for name in _NOTE_NAMES:
+        if name in notes:
+            continue
+        marker = name.encode("ascii") + b"\0"
+        pos = 0
+        while True:
+            i = data.find(marker, pos)
+            if i < 0:
+                break
+            pos = i + 1
+            header = i - 12
+            if header < 0:
+                continue
+            namesz, descsz, _ntype = struct.unpack_from("<3I", data, header)
+            # Sony stores the name size padded up to a 4-byte boundary; accept both forms.
+            if namesz < len(marker) or namesz > len(marker) + 4:
+                continue
+            end = i + namesz + descsz
+            if descsz == 0 or end > len(data):
+                continue
+            notes[name] = data[i + namesz:end]
+            break
 
 
 def parse_modules(note: bytes) -> list[Module]:
