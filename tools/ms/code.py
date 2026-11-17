@@ -136,21 +136,17 @@ def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
             "--method", "OptionsMenu::AddOption",
             "--row", "Controller Icons",
             "--row", "Screen Mode",
-            "--row", "FPS Cap",
             "--method", "OptionsMenu::AddInputLine",
             "--row", "Keyboard",
         ]),
-        # SetVSync also disabled the FPS Cap row at Captions.Lists[0][4]; with that row gone the
-        # index is out of range and the Video page would throw. Keep the manager call only.
-        ("options-vsync", [
-            "options-vsync",
+        # SetVSync disables the FPS Cap row at Captions.Lists[0][4]. Removing the Screen Mode row
+        # leaves four video rows, so the FPS Cap row is index 3 now; shift the two constants rather
+        # than dropping the behaviour (VSync on => cap row disabled).
+        ("options-vsync-index", [
+            "replace-int-const",
             "--method", "OptionsMenu::SetVSync",
-        ]),
-        # An old VideoSettings.bin must not re-impose an FPS cap the UI no longer offers. The
-        # player runs uncapped; MS-404 owns any future cap and must change this op with the row.
-        ("options-fps-uncapped", [
-            "fps-uncapped",
-            "--method", "OptionsManager::SetFPSCap",
+            "--from", "4",
+            "--to", "3",
         ]),
         # MS-105: Application.Quit() is a no-op in this player, so the main-menu Exit locks the
         # menu and stays. Redirect only that call site: SteamManager catches the missing
@@ -165,7 +161,11 @@ def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
             "inject-pinvoke",
             "--type", "MS.Vita.Native",
             "--method", "ExitProcess",
-            "--library", "SceKernel",
+            # `__Internal` makes IL2CPP emit a link-time call; a library name such as "SceKernel"
+            # becomes a runtime dlopen, which fails on the Vita (run 48: DllNotFoundException).
+            # libSceKernel_stub.a is already in the IL2CPP module's link line and exports
+            # sceKernelExitProcess.
+            "--library", "__Internal",
             "--entry", "sceKernelExitProcess",
         ]),
         ("native-exit", [

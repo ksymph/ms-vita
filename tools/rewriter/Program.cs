@@ -107,12 +107,10 @@ internal static class Program
                     return MethodReturn(args.Skip(1).ToArray());
                 case "skip-option-rows":
                     return SkipOptionRows(args.Skip(1).ToArray());
-                case "options-vsync":
-                    return OptionsVSync(args.Skip(1).ToArray());
                 case "inject-pinvoke":
                     return InjectPInvoke(args.Skip(1).ToArray());
-                case "fps-uncapped":
-                    return FpsUncapped(args.Skip(1).ToArray());
+                case "replace-int-const":
+                    return ReplaceIntConst(args.Skip(1).ToArray());
                 case "redirect-call":
                     return RedirectCall(args.Skip(1).ToArray());
                 default:
@@ -2872,126 +2870,84 @@ internal static class Program
     }
 
     /// <summary>
-    /// fps-uncapped — make `OptionsManager::SetFPSCap` a no-op that always applies -1.
+    /// replace-int-const — replace one integer constant in a method body.
     ///
-    /// The FPS Cap row is gone (MS-103), so the only way a cap can still arrive is an old
-    /// `VideoSettings.bin` restored by `ApplyVideoSettings`. The Vita player should run uncapped
-    /// until `MS-404` measures a cap it wants; when that happens, change this op and the row
-    /// together, in one place.
+    /// `OptionsMenu::SetVSync` disables the FPS Cap row at `Captions.Lists[0][4]`/`BaseOptions…[4]`.
+    /// With the Screen Mode row removed the video page has four rows, so the FPS Cap row is index
+    /// 3; the two `ldc.i4.4` immediates become `ldc.i4.3` and the original behaviour (disable the
+    /// cap while VSync is on) is preserved. Selected by value, so an unrelated constant cannot be
+    /// hit by accident, and the op fails if the constant is gone.
+    ///
+    ///     replace-int-const <in> <out> --method Type::Name --from 4 --to 3
     /// </summary>
-    private static int FpsUncapped(string[] args)
+    private static int ReplaceIntConst(string[] args)
     {
         if (args.Length < 4)
         {
-            Console.Error.WriteLine("usage: msrewriter fps-uncapped <in.dll> <out.dll> --method Type::Name");
+            Console.Error.WriteLine("usage: msrewriter replace-int-const <in.dll> <out.dll> "
+                                    + "--method Type::Name --from N --to M");
             return 1;
         }
         string inPath = args[0], outPath = args[1], methodSpec = null;
+        int? from = null, to = null;
         for (int i = 2; i < args.Length; i++)
         {
-            if (args[i] == "--method") methodSpec = args[++i];
-            else
+            switch (args[i])
             {
-                Console.Error.WriteLine($"fps-uncapped: unknown option {args[i]}");
-                return 1;
+                case "--method": methodSpec = args[++i]; break;
+                case "--from": from = int.Parse(args[++i]); break;
+                case "--to": to = int.Parse(args[++i]); break;
+                default:
+                    Console.Error.WriteLine($"replace-int-const: unknown option {args[i]}");
+                    return 1;
             }
         }
-        methodSpec ??= "OptionsManager::SetFPSCap";
+        if (methodSpec == null || !from.HasValue || !to.HasValue)
+        {
+            Console.Error.WriteLine("replace-int-const: need --method, --from and --to");
+            return 1;
+        }
 
         using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
         int split = methodSpec.LastIndexOf("::", StringComparison.Ordinal);
         var type = split < 0 ? null : module.GetType(methodSpec[..split]);
         var method = type?.Methods.FirstOrDefault(m => m.Name == methodSpec[(split + 2)..]);
-        if (method == null || !method.HasBody || method.Parameters.Count != 1)
+        if (method == null || !method.HasBody)
         {
-            Console.Error.WriteLine($"fps-uncapped: {methodSpec} not found or not 1-parameter");
+            Console.Error.WriteLine($"replace-int-const: method not found: {methodSpec}");
             return 1;
         }
 
-        // Reuse the game's own reference to Application.set_targetFrameRate; building one by hand
-        // would have to guess the CoreModule scope.
-        MethodReference setTarget = method.Body.Instructions
-            .Select(i => i.Operand as MethodReference)
-            .FirstOrDefault(m => m != null && m.Name == "set_targetFrameRate");
-        FieldReference fpsField = method.Body.Instructions
-            .Select(i => i.Operand as FieldReference)
-            .FirstOrDefault(f => f != null && f.Name == "FPSCap");
-        if (setTarget == null || fpsField == null)
+        var il = method.Body.GetILProcessor();
+        int replaced = 0;
+        foreach (var instruction in method.Body.Instructions.ToList())
         {
-            Console.Error.WriteLine($"fps-uncapped: {methodSpec} no longer calls set_targetFrameRate/FPSCap");
+            int? value = null;
+            if (instruction.OpCode == OpCodes.Ldc_I4_0) value = 0;
+            else if (instruction.OpCode == OpCodes.Ldc_I4_1) value = 1;
+            else if (instruction.OpCode == OpCodes.Ldc_I4_2) value = 2;
+            else if (instruction.OpCode == OpCodes.Ldc_I4_3) value = 3;
+            else if (instruction.OpCode == OpCodes.Ldc_I4_4) value = 4;
+            else if (instruction.OpCode == OpCodes.Ldc_I4_5) value = 5;
+            else if (instruction.OpCode == OpCodes.Ldc_I4_6) value = 6;
+            else if (instruction.OpCode == OpCodes.Ldc_I4_7) value = 7;
+            else if (instruction.OpCode == OpCodes.Ldc_I4_8) value = 8;
+            else if (instruction.OpCode == OpCodes.Ldc_I4_M1) value = -1;
+            else if ((instruction.OpCode == OpCodes.Ldc_I4_S || instruction.OpCode == OpCodes.Ldc_I4)
+                     && instruction.Operand != null) value = Convert.ToInt32(instruction.Operand);
+            if (value != from) continue;
+            il.Replace(instruction, Instruction.Create(OpCodes.Ldc_I4, to.Value));
+            replaced++;
+        }
+        if (replaced == 0)
+        {
+            Console.Error.WriteLine($"replace-int-const: {methodSpec} has no ldc.i4 {from}");
             return 1;
         }
-
-        var body = new MethodBody(method);
-        method.Body = body;
-        body.InitLocals = false;
-        var il = body.Instructions;
-        il.Add(Instruction.Create(OpCodes.Ldc_I4_M1));
-        il.Add(Instruction.Create(OpCodes.Call, setTarget));
-        il.Add(Instruction.Create(OpCodes.Ldarg_0));
-        il.Add(Instruction.Create(OpCodes.Ldc_I4_M1));
-        il.Add(Instruction.Create(OpCodes.Stfld, fpsField));
-        il.Add(Instruction.Create(OpCodes.Ret));
 
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
         module.Write(outPath);
-        Console.WriteLine($"fps-uncapped {methodSpec}: always targetFrameRate=-1, FPSCap=-1");
-        return 0;
-    }
-
-    /// <summary>
-    /// options-vsync — reduce `OptionsMenu::SetVSync` to the OptionsManager call.
-    ///
-    /// The original also does `Captions.Lists[0][4].SetDisabled(vSync)`, i.e. it disables the
-    /// FPS Cap row — index 4 of the video page. With that row skipped (MS-103) the index is out of
-    /// range and opening the Video page throws. The manager call is the whole behaviour that still
-    /// means anything.
-    /// </summary>
-    private static int OptionsVSync(string[] args)
-    {
-        if (args.Length < 4)
-        {
-            Console.Error.WriteLine("usage: msrewriter options-vsync <in.dll> <out.dll> --method Type::Name");
-            return 1;
-        }
-        string inPath = args[0], outPath = args[1], methodSpec = null;
-        for (int i = 2; i < args.Length; i++)
-        {
-            if (args[i] == "--method") methodSpec = args[++i];
-            else
-            {
-                Console.Error.WriteLine($"options-vsync: unknown option {args[i]}");
-                return 1;
-            }
-        }
-        methodSpec ??= "OptionsMenu::SetVSync";
-
-        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
-        int split = methodSpec.LastIndexOf("::", StringComparison.Ordinal);
-        var type = split < 0 ? null : module.GetType(methodSpec[..split]);
-        var method = type?.Methods.FirstOrDefault(m => m.Name == methodSpec[(split + 2)..]);
-        var optionsType = module.GetType("OptionsManager");
-        var getInstance = optionsType?.Methods.FirstOrDefault(
-            m => m.Name == "get_Instance" && m.IsStatic && m.Parameters.Count == 0);
-        var setVSync = optionsType?.Methods.FirstOrDefault(
-            m => m.Name == "SetVSync" && m.Parameters.Count == 1);
-        if (method == null || getInstance == null || setVSync == null)
-        {
-            Console.Error.WriteLine($"options-vsync: could not resolve {methodSpec} or OptionsManager members");
-            return 1;
-        }
-
-        var body = new MethodBody(method);
-        method.Body = body;
-        body.InitLocals = false;
-        body.Instructions.Add(Instruction.Create(OpCodes.Call, getInstance));
-        body.Instructions.Add(Instruction.Create(OpCodes.Ldarg_1));
-        body.Instructions.Add(Instruction.Create(OpCodes.Callvirt, setVSync));
-        body.Instructions.Add(Instruction.Create(OpCodes.Ret));
-
-        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
-        module.Write(outPath);
-        Console.WriteLine($"options-vsync {methodSpec}: body -> OptionsManager.Instance.SetVSync(vSync)");
+        Console.WriteLine($"replace-int-const {methodSpec}: {from} -> {to} ({replaced} site(s))");
         return 0;
     }
 
