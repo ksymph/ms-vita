@@ -67,16 +67,20 @@ namespace MS.Vita
                 _chordLatch = false;
                 return;
             }
+            // Latch on the *action* button, not on L+R. Run 46 latched as soon as L+R were held,
+            // so pressing Select/Start afterwards was swallowed: "the keys were registered but
+            // nothing happened". Holding L+R must stay silent until the third button arrives.
             if (_chordLatch) return;   // one action per press
-            _chordLatch = true;
             if (start)
             {
+                _chordLatch = true;
                 DumpSceneList();
                 DumpParticles("key L+R+Start");
                 DumpAssets("key L+R+Start");
             }
             else if (select)
             {
+                _chordLatch = true;
                 Cycle(1);
             }
         }
@@ -290,7 +294,13 @@ namespace MS.Vita
 
                 Type changeType = controllerType.GetNestedType("SceneChangeType");
                 if (changeType == null) { BootLog.Log("[dev] warp: no SceneChangeType"); return; }
-                object toStart = Enum.Parse(changeType, "ToStartScene");
+                // Run 46 used `ToStartScene`, whose OnSceneLoaded branch does
+                // `PlayerController.Instance.gameObject.SetActive(false)` — the warp rendered the
+                // map but left the player hidden, so the pause menu and all further input did
+                // nothing. `ScriptedSceneChange` places the player on the new MapSettings and its
+                // `activatePlayerAfterTeleport` flag guarantees the player is active again; it
+                // does not look up a door and does not save.
+                object change = Enum.Parse(changeType, "ScriptedSceneChange");
 
                 var method = controllerType.GetMethod("StartSceneChange");
                 if (method == null) { BootLog.Log("[dev] warp: no StartSceneChange"); return; }
@@ -299,7 +309,8 @@ namespace MS.Vita
                 _warpFrame = Time.frameCount;
                 BootLog.Log("[dev] warp -> '" + scene + "' (" + (_index + 1) + "/" + _scenes.Length +
                             ") from state=" + state);
-                method.Invoke(controller, new object[] { scene, new Vector2(0f, 0f), toStart, 0.4f, "", false });
+                method.Invoke(controller,
+                              new object[] { scene, new Vector2(0f, 0f), change, 0.4f, "", true });
             }
             catch (Exception e)
             {
