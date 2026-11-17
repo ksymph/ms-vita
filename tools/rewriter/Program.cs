@@ -2886,13 +2886,14 @@ internal static class Program
     /// The bridge therefore does two things differently:
     ///
     ///   ExitToLivearea()  starts a managed thread (a real pthread thread) and returns immediately
-    ///   ExitWorker()      waits two frames, writes a marker file, then calls `sceKernelExitProcess(0)`
+    ///   ExitWorker()      calls `sceKernelExitProcess(0)` at once
     ///
     /// The exit therefore runs on a thread the pthread shim knows, so any C runtime teardown that
     /// asks for thread-specific data can resolve it. (`_Exit` would skip that teardown entirely,
-    /// but IL2CPP's generated C++ cannot name it: `_Exit` is ambiguous with `std::_Exit`.) The
-    /// marker `ux0:data/MonsterSanctuary/exit.txt` is written just before the exit call, so its
-    /// presence proves the worker ran even if the console still reports a crash.
+    /// but IL2CPP's generated C++ cannot name it: `_Exit` is ambiguous with `std::_Exit`.)
+    ///
+    /// Run 51 closed to the LiveArea but took about a second; it had a 250 ms sleep and a marker
+    /// file write in the worker. Both were diagnostics and are gone: the worker exits immediately.
     /// </summary>
     private static int InjectExitBridge(string[] args)
     {
@@ -2948,7 +2949,6 @@ internal static class Program
         var core = module.TypeSystem.CoreLibrary;
         var threadStartType = new TypeReference("System.Threading", "ThreadStart", module, core, false);
         var threadType = new TypeReference("System.Threading", "Thread", module, core, false);
-        var fileType = new TypeReference("System.IO", "File", module, core, false);
 
         var threadStartCtor = new MethodReference(".ctor", module.TypeSystem.Void, threadStartType)
         {
@@ -2968,27 +2968,9 @@ internal static class Program
             HasThis = true,
         };
 
-        var threadSleep = new MethodReference("Sleep", module.TypeSystem.Void, threadType)
-        {
-            HasThis = false,
-        };
-        threadSleep.Parameters.Add(new ParameterDefinition(module.TypeSystem.Int32));
-
-        var fileWrite = new MethodReference("WriteAllText", module.TypeSystem.Void, fileType)
-        {
-            HasThis = false,
-        };
-        fileWrite.Parameters.Add(new ParameterDefinition(module.TypeSystem.String));
-        fileWrite.Parameters.Add(new ParameterDefinition(module.TypeSystem.String));
-
         var worker = new MethodDefinition("ExitWorker",
             MethodAttributes.Private | MethodAttributes.Static, module.TypeSystem.Void);
         var wil = worker.Body.Instructions;
-        wil.Add(Instruction.Create(OpCodes.Ldc_I4, 250));
-        wil.Add(Instruction.Create(OpCodes.Call, threadSleep));
-        wil.Add(Instruction.Create(OpCodes.Ldstr, "ux0:data/MonsterSanctuary/exit.txt"));
-        wil.Add(Instruction.Create(OpCodes.Ldstr, "exit requested\n"));
-        wil.Add(Instruction.Create(OpCodes.Call, fileWrite));
         wil.Add(Instruction.Create(OpCodes.Ldc_I4_0));
         wil.Add(Instruction.Create(OpCodes.Call, exitCall));
         wil.Add(Instruction.Create(OpCodes.Ret));
@@ -3007,7 +2989,7 @@ internal static class Program
 
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
         module.Write(outPath);
-        Console.WriteLine($"{typeName}::ExitToLivearea -> worker thread -> sceKernelExitProcess(0)");
+        Console.WriteLine($"{typeName}::ExitToLivearea -> worker thread -> sceKernelExitProcess(0) (no wait)");
         return 0;
     }
 
