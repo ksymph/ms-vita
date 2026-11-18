@@ -20,6 +20,9 @@ STITLE = "Monster Sanctuary"
 TITLE_ID = "MSVT00001"
 CONTENT_ID = f"IV0000-{TITLE_ID}_00-0123456789ABCDEF"
 
+# a1 is centred; a5 moves the system gate to the right-hand slot (still above the midline).
+LIVEAREA_STYLE = "a5"
+
 # (width, height, max bytes). Sony's installer (0x8010113D on a bad VPK) requires every LiveArea
 # PNG to be **8-bit indexed** (color type 3, no interlace), and enforces a per-asset byte cap.
 # RGBA/truecolor images work when hot-swapped into ur0:/appmeta but fail VPK promotion.
@@ -93,6 +96,19 @@ def _patch_sfo(path: Path, fields: dict[str, str]) -> None:
     _log("param.sfo: " + ", ".join(changed))
 
 
+
+def _set_template_style(path: Path, style: str) -> None:
+    """Patch only the livearea style attribute; keep the BOM, CRLF and everything else."""
+    data = path.read_bytes()
+    m = re.search(rb"(<livearea\s+style=['\"])([^'\"]+)(['\"])", data)
+    if not m:
+        raise ValueError(f"{path}: no livearea style attribute")
+    if m.group(2).decode("ascii") == style:
+        return
+    path.write_bytes(data[:m.start(2)] + style.encode("ascii") + data[m.end(2):])
+    _log(f"template.xml style -> {style}")
+
+
 def apply(player: Path) -> bool:
     if not ART.is_dir():
         _log(f"no {ART}; leaving sce_sys at Unity defaults")
@@ -134,6 +150,7 @@ def apply(player: Path) -> bool:
             b"\t<livearea-background><image>bg0.png</image></livearea-background>\n"
             b"\t<gate><startup-image>default_gate.png</startup-image></gate>\n"
             b"</livearea>\n")
+    _set_template_style(template, LIVEAREA_STYLE)
 
     sfo = sce / "param.sfo"
     if not sfo.is_file():
@@ -164,8 +181,11 @@ def verify(player: Path) -> list[tuple[str, bool, str]]:
             problems.append(str(exc))
     template = sce / "livearea" / "contents" / "template.xml"
     text = template.read_bytes() if template.is_file() else b""
-    if not text.startswith(b"\xef\xbb\xbf") or b"bg0.png" not in text or b"default_gate.png" not in text:
-        problems.append("template.xml missing/BOM/references")
+    if (not text.startswith(b"\xef\xbb\xbf") or b"bg0.png" not in text
+            or b"default_gate.png" not in text
+            or (f"style='{LIVEAREA_STYLE}'".encode() not in text
+                and f'style="{LIVEAREA_STYLE}"'.encode() not in text)):
+        problems.append("template.xml missing/BOM/references/style")
 
     sfo = sce / "param.sfo"
     if not sfo.is_file():
