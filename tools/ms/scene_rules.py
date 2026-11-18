@@ -33,6 +33,10 @@ AssetRipper export:
    shim, so the item is hidden: `code` (`drop-menu-item`) keeps it out of the runtime list and
    this rule switches its GameObject off, because an inactive item that is still in the list
    would be selectable and invisible, and a listed-but-dropped item would still draw.
+
+5. **The title panel is one row shorter.** The panel is a `tk2dSlicedSprite` on the two
+   `MenuList` objects, sized for the PC menu's five rows. With Exit hidden the bottom row is
+   empty, so the panel loses one row height and the social row moves up into the freed slot.
 """
 
 from __future__ import annotations
@@ -100,6 +104,29 @@ HIDE_MENU_ITEMS = (
     },
 )
 
+# Title-panel compaction after the Exit item is hidden (MS-105).
+#
+# The panel is a `tk2dSlicedSprite` on the `MenuList` GameObject itself, so its centre is the
+# list's transform and resizing it also moves the items. The layout is fixed (FixedItemPositions)
+# and the rows are 18 units apart, so the rule shrinks the panel by exactly one row and keeps the
+# top edge, the header and the four items where they were:
+#
+#   panel height   140 -> 122        (one row shorter, borders intact)
+#   list           y -4 -> +5        (centre +9, so the top stays and the bottom rises)
+#   list Root      y -1 -> -10       (items stay put: parent +9, root -9)
+#   bottom list    y -4 -> +5        (its panel stays coincident with the list panel)
+#   bottom list Root y -1 -> +8      (icons +18: parent +9, root +9)
+#
+# Both list objects carry an identical, coincident panel today; keeping both coincident keeps the
+# panel visible whichever list is showing. The rule asserts the authored values before changing
+# them and is a no-op once applied, so a rip that moves the panel fails loudly instead of drifting.
+COMPACT_MENU_PANEL = (
+    {
+        "scene": "Assets/Scenes/MainMenu.unity",
+        "why": "the PC Exit item is hidden; one empty row of panel and the social row move up",
+    },
+)
+
 _DOC_RE = re.compile(r"(?ms)^--- !u!(\d+) &(\d+)\n(.*?)(?=^--- !u!|\Z)")
 
 
@@ -122,6 +149,23 @@ def _file_id(value: str | None) -> str | None:
 
 def _set_active(doc: str, active: bool) -> str:
     return re.sub(r"^  m_IsActive: [01]$", f"  m_IsActive: {1 if active else 0}", doc, count=1, flags=re.M)
+
+
+def _children(doc: str) -> list[str]:
+    m = re.search(r"(?ms)^  m_Children:\n((?:  - \{fileID: \d+\}\n)*)", doc)
+    return re.findall(r"fileID: (\d+)", m.group(1)) if m else []
+
+
+def _vec_y(doc: str, field: str) -> float | None:
+    """The `y` of a two- or three-component vector field (`_dimensions`, `m_LocalPosition`)."""
+    m = re.search(r"^  " + re.escape(field)
+                  + r": \{x: [-\d.]+, y: ([-\d.]+)(?:, z: [-\d.]+)?\}$", doc, re.M)
+    return float(m.group(1)) if m else None
+
+
+def _set_vec_y(doc: str, field: str, y: float) -> str:
+    return re.sub(r"^(  " + re.escape(field) + r": \{x: [-\d.]+, y: )[-\d.]+((?:, z: [-\d.]+)?\})$",
+                  lambda m: m.group(1) + f"{y:g}" + m.group(2), doc, count=1, flags=re.M)
 
 
 def _log(msg: str) -> None:
@@ -337,6 +381,7 @@ def _hide_menu_items(project: Path) -> bool:
 
         text = scene.read_text(encoding="utf-8", errors="replace")
         docs = _parse_docs(text)
+        by_id = {d[1]: d for d in docs}
         components = {d[1]: d for d in docs if d[0] == "114"}
         gameobjects = {d[1]: d for d in docs if d[0] == "1"}
 
@@ -373,11 +418,128 @@ def _hide_menu_items(project: Path) -> bool:
     return ok
 
 
+def _compact_menu_panel(project: Path) -> bool:
+    """Drop one row from the title panel and move the social row into it (MS-105)."""
+    ok = True
+    for rule in COMPACT_MENU_PANEL:
+        scene = project / rule["scene"]
+        if not scene.is_file():
+            _log(f"missing scene {rule['scene']}; cannot compact the menu panel")
+            ok = False
+            continue
+
+        text = scene.read_text(encoding="utf-8", errors="replace")
+        docs = _parse_docs(text)
+        by_id = {d[1]: d for d in docs}
+        components = {d[1]: d for d in docs if d[0] == "114"}
+        gameobjects = {d[1]: d for d in docs if d[0] == "1"}
+
+        owner = next((d for d in docs if d[0] == "114"
+                      and _file_id(_field(d[2], "MenuList"))
+                      and _file_id(_field(d[2], "MenuListBottom"))), None)
+        if owner is None:
+            _log(f"{rule['scene']}: no behaviour owning MenuList/MenuListBottom ({rule['why']})")
+            ok = False
+            continue
+
+        def component(field_name: str) -> str | None:
+            return _file_id(_field(owner[2], field_name))
+
+        def gameobject_of(component_id: str | None) -> str | None:
+            doc = components.get(component_id or "")
+            return _file_id(_field(doc[2], "m_GameObject")) if doc else None
+
+        def transform_of(go: str | None) -> str | None:
+            return next((d[1] for d in docs
+                         if d[0] == "4" and _file_id(_field(d[2], "m_GameObject")) == go), None)
+
+        def root_of(transform_id: str) -> str | None:
+            for child in _children(by_id[transform_id][2]):
+                doc = next((d for d in docs if d[0] == "4" and d[1] == child), None)
+                go = _file_id(_field(doc[2], "m_GameObject")) if doc else None
+                name = (_field(gameobjects[go][2], "m_Name") or "").strip() if go in gameobjects else ""
+                if name == "Root":
+                    return child
+            return None
+
+        def slice_sprite(go: str | None) -> str | None:
+            if not go:
+                return None
+            for component_id in re.findall(r"  - component: \{fileID: (\d+)\}",
+                                           gameobjects[go][2]):
+                doc = components.get(component_id)
+                if doc and _field(doc[2], "_dimensions"):
+                    return component_id
+            return None
+
+        list_tr = transform_of(gameobject_of(component("MenuList")))
+        bottom_tr = transform_of(gameobject_of(component("MenuListBottom")))
+        credits_tr = transform_of(gameobject_of(component("ButtonCredits")))
+        exit_tr = transform_of(gameobject_of(component("ButtonExit")))
+        list_sprite = slice_sprite(gameobject_of(component("MenuList")))
+        bottom_sprite = slice_sprite(gameobject_of(component("MenuListBottom")))
+
+        if not all((list_tr, bottom_tr, credits_tr, exit_tr, list_sprite, bottom_sprite)):
+            _log(f"{rule['scene']}: menu panel or item is missing — the rip changed ({rule['why']})")
+            ok = False
+            continue
+
+        list_root = root_of(list_tr)
+        bottom_root = root_of(bottom_tr)
+        if not (list_root and bottom_root):
+            _log(f"{rule['scene']}: a menu list has no Root child — the rip changed")
+            ok = False
+            continue
+
+        credit_y = _vec_y(by_id[credits_tr][2], "m_LocalPosition")
+        exit_y = _vec_y(by_id[exit_tr][2], "m_LocalPosition")
+        height = _vec_y(by_id[list_sprite][2], "_dimensions")
+        if credit_y is None or exit_y is None or height is None:
+            _log(f"{rule['scene']}: cannot read the item positions or the panel height")
+            ok = False
+            continue
+        row = credit_y - exit_y
+        if row <= 0 or height <= 2 * row:
+            _log(f"{rule['scene']}: unexpected panel geometry (row={row}, height={height})")
+            ok = False
+            continue
+
+        already = abs(height - (140 - row)) < 0.001 and abs(_vec_y(
+            by_id[list_tr][2], "m_LocalPosition") - 5) < 0.001
+        if already:
+            _log(f"{rule['scene']}: panel already one row shorter ({rule['why']})")
+            continue
+
+        if abs(height - 140) > 0.001 or abs(_vec_y(by_id[list_tr][2],
+                                                   "m_LocalPosition") + 4) > 0.001:
+            _log(f"{rule['scene']}: authored panel is not the fifth-row layout "
+                 f"(height={height}, list y={_vec_y(by_id[list_tr][2], 'm_LocalPosition')})"
+                 f" — the rip changed")
+            ok = False
+            continue
+
+        half = row / 2.0
+        for transform_id, delta in ((list_tr, half), (bottom_tr, half),
+                                    (list_root, -half), (bottom_root, half)):
+            doc = by_id[transform_id]
+            text = text.replace(doc[2], _set_vec_y(doc[2], "m_LocalPosition",
+                                                   _vec_y(doc[2], "m_LocalPosition") + delta), 1)
+        for sprite_id in (list_sprite, bottom_sprite):
+            doc = by_id[sprite_id]
+            text = text.replace(doc[2], _set_vec_y(doc[2], "_dimensions",
+                                                   _vec_y(doc[2], "_dimensions") - row), 1)
+        scene.write_text(text)
+        _log(f"{rule['scene']}: panel height {height:g} -> {height - row:g} and the social row "
+             f"moved up one row of {row:g} ({rule['why']})")
+    return ok
+
+
 def apply(project: Path) -> bool:
     ok = _remove_dropped_components(project)
     ok = _break_cycles(project) and ok
     ok = _disable_input_prompts(project) and ok
     ok = _hide_menu_items(project) and ok
+    ok = _compact_menu_panel(project) and ok
     cycles = _find_cycles(project)
     if cycles:
         for problem in cycles:
