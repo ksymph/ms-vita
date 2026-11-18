@@ -14,7 +14,7 @@ from . import code as code_mod
 from . import common as C
 from . import doctor as doctor_mod
 from . import package as package_mod
-from . import audio_rules, platform_setup, rip as rip_mod, scene_rules, shader_rules, sprite_color_rules, texture_rules, yaml_rules
+from . import audio_rules, glyph_rules, platform_setup, rip as rip_mod, scene_rules, shader_rules, sprite_color_rules, texture_rules, yaml_rules
 
 STAGES = ("rip", "code", "link", "project", "build", "package")
 
@@ -204,6 +204,12 @@ def stage_project(**_) -> bool:
     # white. This is the device-visible "trees/UI/sprites dim, ground normal" fix.
     if not sprite_color_rules.apply(out):
         _log("project", "no grey sprite defaults found; check the export changed shape")
+        return False
+
+    # Operator-drawn Vita glyphs (MS-106): pixels go into the UI atlas and the tk2d sprite
+    # definition is kept consistent with them. No art supplied is a valid no-op.
+    if not glyph_rules.apply(out):
+        _log("project", "glyph art injection failed; refusing to ship an inconsistent UI atlas")
         return False
 
     # Texture rules: Unity resolves "automatic" to BC7 for PSP2, which the Vita cannot sample,

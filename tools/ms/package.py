@@ -21,7 +21,7 @@ import struct
 import zipfile
 from pathlib import Path
 
-from . import common as C
+from . import common as C, glyph_rules
 
 SELF_MAGIC = b"SCE\0"
 TRIAL_FLAG_OFFSET = 0x80
@@ -207,6 +207,10 @@ def verify_player(player: Path) -> list[C.Check]:
     checks.append(C.Check("port version footer", footer_ok,
                           f"MainScene reads ms-vita {C.PORT_VERSION}" if footer_ok
                           else f"MISSING or stale - expected ms-vita {C.PORT_VERSION}"))
+
+    # MS-106: every supplied glyph PNG must be reflected in the built sprite collection.
+    for name, ok, detail in glyph_rules.verify(C.project_dir()):
+        checks.append(C.Check(name, ok, detail))
 
     # The port's own evidence requirement: the boot log sink must survive the linker. It is
     # preserved only because Rewired_Core references it, so a metadata check catches a silent
