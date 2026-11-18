@@ -25,13 +25,20 @@ CONTENT_ID = f"IV0000-{TITLE_ID}_00-0123456789ABCDEF"
 # y 86..500. The operator asked for a 360x175 button with top at card y=250 and right edge at x=840,
 # i.e. left=480. With the default origin (background centre = (420,250)) and +y down, that is:
 #   x = 480 + 360/2 - 420 = 240
-#   y = 250 + 175/2 - 250 = 87.5 -> 88 (SceInt32; 0.5 px above the requested top edge)
+#   y = 250 - (250 + 175/2) = -87.5 -> -88
+# Run 64 used y=+88 and the button rendered above the target, confirming that LiveArea's y axis is
+# +up from the card centre for the default `origin=background`. -88 puts the top edge back at 250.
 LIVEAREA_STYLE = "ad0"
-BUTTON_X, BUTTON_Y, BUTTON_W, BUTTON_H = 240, 88, 360, 175
+BUTTON_X, BUTTON_Y, BUTTON_W, BUTTON_H = 240, -88, 360, 175
 
 # (width, height, max bytes). Sony's installer (0x8010113D on a bad VPK) requires every LiveArea
 # PNG to be **8-bit indexed** (color type 3, no interlace), and enforces a per-asset byte cap.
-# RGBA/truecolor images work when hot-swapped into ur0:/appmeta but fail VPK promotion.
+# RGBA/truecolor images fail VPK promotion for the SYSTEM images (icon0/pic0/bg0, 0x8010113D on
+# run 60). Live-item art is different: the working PaperBoat/illusia VPKs ship RGBA or indexed art
+# with partial alpha. Converting our button to indexed flattened the anti-aliased edges onto the
+# reserved green transparent palette entry, which Vita drew as opaque green (run 64), so the button
+# is kept as the artist's RGBA PNG.
+RGBA_OK = {"button.png"}
 EXPECTED = {
     "icon0.png": (128, 128, 128 * 1024),
     "pic0.png": (960, 544, 256 * 1024),
@@ -64,9 +71,11 @@ def _png_info(path: Path) -> tuple[int, int, int, int, int, int]:
 def _check_art(name: str, path: Path) -> bool:
     ew, eh, cap = EXPECTED[name]
     w, h, depth, color, interlace, size = _png_info(path)
-    if (w, h, depth, color, interlace) != (ew, eh, 8, 3, 0):
-        _log(f"{name}: expected {ew}xeh 8-bit indexed (color type 3, no interlace), "
-             f"got {w}x{h} depth={depth} color={color} interlace={interlace}")
+    colors = (3, 6) if name in RGBA_OK else (3,)
+    if (w, h, depth, interlace) != (ew, eh, 8, 0) or color not in colors:
+        _log(f"{name}: expected {ew}xeh 8-bit "
+             + ("indexed/RGBA" if name in RGBA_OK else "indexed (color type 3)")
+             + f", no interlace; got {w}x{h} depth={depth} color={color} interlace={interlace}")
         return False
     if size > cap:
         _log(f"{name}: {size:,} B exceeds the {cap:,} B LiveArea cap")
