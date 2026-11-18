@@ -148,29 +148,17 @@ def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
             "--from", "4",
             "--to", "3",
         ]),
-        # MS-105: Application.Quit() is a no-op in this player, so the main-menu Exit locks the
-        # menu and stays. Redirect only that call site: SteamManager catches the missing
-        # steam_api64 at every boot and calls Application.Quit() there, and the no-op is what lets
-        # the game continue. Redirecting every Quit would make the app exit on boot.
-        #
-        # The P/Invoke is injected into the game assembly rather than called from MS.Vita.Boot:
-        # a call from game IL into the separately-built compat assembly crashed the 2018.2 IL2CPP
-        # converter (AccessViolationException in ConvertAssemblies, reproducible with the
-        # P/Invoke removed, so it is the cross-assembly call and not the DllImport).
-        # Run 49: the call was reached and the process died, but the Vita reported a crash and
-        # wrote no dump. The bridge logs around a harmless kernel call and around the exit so the
-        # next device run says which call is at fault. `__Internal` links against
-        # libSceKernel_stub.a; a library name would be a runtime module load (run 48:
-        # DllNotFoundException 'SceKernel').
-        ("native-exit-bridge", [
-            "inject-exit-bridge",
-            "--type", "MS.Vita.Native",
-        ]),
-        ("native-exit", [
-            "redirect-call",
-            "--method", "MainMenu::OnItemSelected",
-            "--call", "UnityEngine.Application::Quit",
-            "--to", "MS.Vita.Native::ExitToLivearea",
+        # The PC title menu ends with an Exit item. A Vita game is left through the PS button's
+        # LiveArea menu, and every native exit tried here tore the process down inside Unity's
+        # pthread.suprx (runs 50-52), so the item is gone rather than wired to the kernel:
+        # `drop-menu-item` leaves it out of the list `MainMenu::Start` builds, and `project`
+        # (scene_rules, HIDE_MENU_ITEMS) switches its authored GameObject off. Without the IL
+        # change an inactive item would still be added, selectable and invisible; without the
+        # scene change it would still draw at its authored position.
+        ("menu-exit-item", [
+            "drop-menu-item",
+            "--method", "MainMenu::Start",
+            "--field", "ButtonExit",
         ]),
         # PC runtime dump (BepInEx, 2026-11-16): the authored menu tints are 0.5/0.75/
         # 0.3/0.15/0.35 and the shipped shader applies the missing 2x vertex transfer.

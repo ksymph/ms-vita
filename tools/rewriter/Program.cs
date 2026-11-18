@@ -111,8 +111,8 @@ internal static class Program
                     return SkipOptionRows(args.Skip(1).ToArray());
                 case "inject-pinvoke":
                     return InjectPInvoke(args.Skip(1).ToArray());
-                case "inject-exit-bridge":
-                    return InjectExitBridge(args.Skip(1).ToArray());
+                case "drop-menu-item":
+                    return DropMenuItem(args.Skip(1).ToArray());
                 case "replace-int-const":
                     return ReplaceIntConst(args.Skip(1).ToArray());
                 case "redirect-call":
@@ -2855,15 +2855,19 @@ internal static class Program
     /// <summary>
     /// inject-pinvoke — add a static P/Invoke method to the game assembly.
     ///
-    /// MS-105 needs `sceKernelExitProcess`, but a call from game IL into the compat assembly
-    /// crashed the 2018.2 IL2CPP converter (`AccessViolationException` in ConvertAssemblies) even
-    /// with the P/Invoke removed, so the call is kept inside the game assembly instead: no
-    /// AssemblyRef is added, and IL2CPP emits the P/Invoke wrapper for the module it already
-    /// converts. The method is static, takes one `int`, and returns `void` for the C signature
-    /// `SceInt32 sceKernelExitProcess(SceInt32)`.
+    /// A call from game IL into the separately built compat assembly crashed the 2018.2 IL2CPP
+    /// converter (`AccessViolationException` in ConvertAssemblies), so when a native call has to
+    /// be reachable from game IL it is emitted here instead: no AssemblyRef is added and IL2CPP
+    /// writes the P/Invoke wrapper for the module it already converts. Use `__Internal` as the
+    /// library so the symbol links against the stub library already in the module's link line; a
+    /// library name is a runtime module load (`DllNotFoundException: 'SceKernel'`, run 48).
     ///
-    ///     inject-pinvoke <in> <out> --type MS.Vita.Native --method ExitProcess
-    ///                    --library SceKernel --entry sceKernelExitProcess --int-arg 0
+    /// The shape is the common `int function(int)`: static, one `int`, returns `void`.
+    /// Unused since the Exit bridge was dropped (`MS-105`); kept for the touch bridge (`MS-107`),
+    /// which needs `sceTouchPeek` reachable from the game.
+    ///
+    ///     inject-pinvoke <in> <out> --type MS.Vita.Native --method TouchPeek
+    ///                    --library __Internal --entry sceTouchPeek
     /// </summary>
     private static int InjectPInvoke(string[] args)
     {
@@ -2932,124 +2936,126 @@ internal static class Program
     }
 
     /// <summary>
-    /// inject-exit-bridge — add the native exit (MS-105).
+    /// drop-menu-item — leave one item out of a runtime-built menu list.
     ///
-    /// Run 49 called `sceKernelExitProcess(0)` straight from the menu callback and the console
-    /// reported a crash with no dump. Run 50 logged around the call; its dump is a data abort in
-    /// Unity's own `pthread.suprx` (PTHREAD_PRX+0x3964, called from SceLibc+0x1441d) reading
-    /// address 0xdf, i.e. `pthread_getspecific` on a thread lookup that had returned -1. The
-    /// shim's own strings name the failure mode: "pthread API call made from non-pthread thread"
-    /// and "no main thread found". Unity's main thread is not a pthread thread, so the C runtime
-    /// exit path (atexit / stdio flush, which asks libc for the thread-specific `_REENT`) cannot
-    /// resolve it while the process is being torn down.
+    /// `MainMenu::Start` builds the title menu by calling `MenuList::AddMenuItem(item, -1)` once
+    /// per item. The PC build has an Exit item; a Vita game is left through the PS button's
+    /// LiveArea menu, and a native exit from this player tears the process down inside Unity's
+    /// `pthread.suprx` (runs 50–52), so the port has no Exit item. Removing a call site in IL is
+    /// not possible with a source-level edit, and the call is the only place that decides the
+    /// item is in the navigation list: `project` (scene_rules) switches the authored GameObject
+    /// off, and this turns the four-instruction add sequence into `nop`s so the item is never
+    /// added (an inactive item that is still in `Lists` would be selectable and invisible).
     ///
-    /// The bridge therefore does two things differently:
+    ///     drop-menu-item <in> <out> --method Type::Name --field Field
     ///
-    ///   ExitToLivearea()  starts a managed thread (a real pthread thread) and returns immediately
-    ///   ExitWorker()      calls `sceKernelExitProcess(0)` at once
-    ///
-    /// The exit therefore runs on a thread the pthread shim knows, so any C runtime teardown that
-    /// asks for thread-specific data can resolve it. (`_Exit` would skip that teardown entirely,
-    /// but IL2CPP's generated C++ cannot name it: `_Exit` is ambiguous with `std::_Exit`.)
-    ///
-    /// Run 51 closed to the LiveArea but took about a second; it had a 250 ms sleep and a marker
-    /// file write in the worker. Both were diagnostics and are gone: the worker exits immediately.
+    /// The method body is patched in place, so instruction offsets and branch targets do not
+    /// move. The op fails if the field or the add call is not there, so a game update cannot
+    /// silently bring the item back.
     /// </summary>
-    private static int InjectExitBridge(string[] args)
+    private static int DropMenuItem(string[] args)
     {
         if (args.Length < 4)
         {
-            Console.Error.WriteLine("usage: msrewriter inject-exit-bridge <in.dll> <out.dll> --type NS.Type");
+            Console.Error.WriteLine("usage: msrewriter drop-menu-item <in.dll> <out.dll> "
+                                    + "--method Type::Name --field Field");
             return 1;
         }
-        string inPath = args[0], outPath = args[1], typeName = null;
+        string inPath = args[0], outPath = args[1], methodSpec = null, fieldName = null;
         for (int i = 2; i < args.Length; i++)
         {
-            if (args[i] == "--type") typeName = args[++i];
-            else
+            switch (args[i])
             {
-                Console.Error.WriteLine($"inject-exit-bridge: unknown option {args[i]}");
-                return 1;
+                case "--method": methodSpec = args[++i]; break;
+                case "--field": fieldName = args[++i]; break;
+                default:
+                    Console.Error.WriteLine($"drop-menu-item: unknown option {args[i]}");
+                    return 1;
             }
         }
-        typeName ??= "MS.Vita.Native";
-
-        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
-        if (module.GetType(typeName) != null)
+        if (methodSpec == null || fieldName == null)
         {
-            Console.Error.WriteLine($"inject-exit-bridge: {typeName} already exists");
+            Console.Error.WriteLine("drop-menu-item: need --method and --field");
             return 1;
         }
 
-        int dot = typeName.LastIndexOf('.');
-        string ns = dot < 0 ? "" : typeName[..dot];
-        string name = dot < 0 ? typeName : typeName[(dot + 1)..];
-        var type = new TypeDefinition(ns, name,
-            TypeAttributes.Public | TypeAttributes.Abstract | TypeAttributes.Sealed |
-            TypeAttributes.BeforeFieldInit, module.TypeSystem.Object);
-        module.Types.Add(type);
-
-        var moduleRef = module.ModuleReferences.FirstOrDefault(m => m.Name == "__Internal");
-        if (moduleRef == null)
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+        int split = methodSpec.LastIndexOf("::", StringComparison.Ordinal);
+        var type = split < 0 ? null : module.GetType(methodSpec[..split]);
+        var method = type?.Methods.FirstOrDefault(m => m.Name == methodSpec[(split + 2)..]);
+        if (method == null || !method.HasBody)
         {
-            moduleRef = new ModuleReference("__Internal");
-            module.ModuleReferences.Add(moduleRef);
+            Console.Error.WriteLine($"drop-menu-item: method not found: {methodSpec}");
+            return 1;
+        }
+        var field = type!.Fields.FirstOrDefault(f => f.Name == fieldName);
+        if (field == null)
+        {
+            Console.Error.WriteLine($"drop-menu-item: field not found: {type.FullName}::{fieldName}");
+            return 1;
         }
 
-        var exitCall = new MethodDefinition("ExitProcess",
-            MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.PInvokeImpl,
-            module.TypeSystem.Void);
-        exitCall.Parameters.Add(new ParameterDefinition("status", ParameterAttributes.None,
-                                                        module.TypeSystem.Int32));
-        exitCall.PInvokeInfo = new PInvokeInfo(PInvokeAttributes.CallConvCdecl, "sceKernelExitProcess",
-                                               moduleRef);
-        exitCall.ImplAttributes |= MethodImplAttributes.PreserveSig;
-        type.Methods.Add(exitCall);
+        static bool IsIntConst(Instruction ins) => ins.OpCode == OpCodes.Ldc_I4_M1
+            || ins.OpCode == OpCodes.Ldc_I4_0 || ins.OpCode == OpCodes.Ldc_I4_1
+            || ins.OpCode == OpCodes.Ldc_I4_2 || ins.OpCode == OpCodes.Ldc_I4_3
+            || ins.OpCode == OpCodes.Ldc_I4_4 || ins.OpCode == OpCodes.Ldc_I4_5
+            || ins.OpCode == OpCodes.Ldc_I4_6 || ins.OpCode == OpCodes.Ldc_I4_7
+            || ins.OpCode == OpCodes.Ldc_I4_8 || ins.OpCode == OpCodes.Ldc_I4_S
+            || ins.OpCode == OpCodes.Ldc_I4;
 
-        var core = module.TypeSystem.CoreLibrary;
-        var threadStartType = new TypeReference("System.Threading", "ThreadStart", module, core, false);
-        var threadType = new TypeReference("System.Threading", "Thread", module, core, false);
-
-        var threadStartCtor = new MethodReference(".ctor", module.TypeSystem.Void, threadStartType)
+        // The call shape is
+        //     ldarg.0; ldfld MenuList; ldarg.0; ldfld <field>; ldc.i4 -1; callvirt AddMenuItem
+        // so the sequence pushes the list, the item and the list index; six instructions, and all
+        // six become `nop` or the stack is left unbalanced.
+        var body = method.Body.Instructions;
+        int patched = 0;
+        for (int i = 5; i < body.Count; i++)
         {
-            HasThis = true,
-        };
-        threadStartCtor.Parameters.Add(new ParameterDefinition(module.TypeSystem.Object));
-        threadStartCtor.Parameters.Add(new ParameterDefinition(module.TypeSystem.IntPtr));
+            var call = body[i];
+            if ((call.OpCode != OpCodes.Callvirt && call.OpCode != OpCodes.Call)
+                || call.Operand is not MethodReference target
+                || target.Name != "AddMenuItem"
+                || target.DeclaringType?.Name != "MenuList")
+            {
+                continue;
+            }
+            var index = body[i - 1];
+            var load = body[i - 2];
+            var itemSelf = body[i - 3];
+            var list = body[i - 4];
+            var listSelf = body[i - 5];
+            if (!IsIntConst(index) || load.OpCode != OpCodes.Ldfld
+                || itemSelf.OpCode != OpCodes.Ldarg_0
+                || list.OpCode != OpCodes.Ldfld
+                || listSelf.OpCode != OpCodes.Ldarg_0)
+            {
+                continue;
+            }
+            if (load.Operand is not FieldReference loaded
+                || loaded.Name != field.Name
+                || loaded.DeclaringType?.FullName != field.DeclaringType.FullName)
+            {
+                continue;
+            }
+            // In place: `nop` keeps the body length and every branch target valid.
+            foreach (var ins in new[] { listSelf, list, itemSelf, load, index, call })
+            {
+                ins.OpCode = OpCodes.Nop;
+                ins.Operand = null;
+            }
+            patched++;
+        }
 
-        var threadCtor = new MethodReference(".ctor", module.TypeSystem.Void, threadType)
+        if (patched == 0)
         {
-            HasThis = true,
-        };
-        threadCtor.Parameters.Add(new ParameterDefinition(threadStartType));
-
-        var threadRun = new MethodReference("Start", module.TypeSystem.Void, threadType)
-        {
-            HasThis = true,
-        };
-
-        var worker = new MethodDefinition("ExitWorker",
-            MethodAttributes.Private | MethodAttributes.Static, module.TypeSystem.Void);
-        var wil = worker.Body.Instructions;
-        wil.Add(Instruction.Create(OpCodes.Ldc_I4_0));
-        wil.Add(Instruction.Create(OpCodes.Call, exitCall));
-        wil.Add(Instruction.Create(OpCodes.Ret));
-        type.Methods.Add(worker);
-
-        var bridge = new MethodDefinition("ExitToLivearea",
-            MethodAttributes.Public | MethodAttributes.Static, module.TypeSystem.Void);
-        var il = bridge.Body.Instructions;
-        il.Add(Instruction.Create(OpCodes.Ldnull));
-        il.Add(Instruction.Create(OpCodes.Ldftn, worker));
-        il.Add(Instruction.Create(OpCodes.Newobj, threadStartCtor));
-        il.Add(Instruction.Create(OpCodes.Newobj, threadCtor));
-        il.Add(Instruction.Create(OpCodes.Callvirt, threadRun));
-        il.Add(Instruction.Create(OpCodes.Ret));
-        type.Methods.Add(bridge);
+            Console.Error.WriteLine($"drop-menu-item: no AddMenuItem({type.FullName}::{field.Name}) "
+                                    + $"call in {methodSpec}");
+            return 1;
+        }
 
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
         module.Write(outPath);
-        Console.WriteLine($"{typeName}::ExitToLivearea -> worker thread -> sceKernelExitProcess(0) (no wait)");
+        Console.WriteLine($"drop-menu-item {methodSpec}: {field.Name} left out ({patched} call site(s))");
         return 0;
     }
 

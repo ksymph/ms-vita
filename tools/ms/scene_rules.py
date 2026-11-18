@@ -27,6 +27,12 @@ AssetRipper export:
    non-Standalone platforms, but `IsValidForPlatform()` only compares the serialized value and
    never checks `Application.platform`, so it survives on Vita. The rule switches the prompt off
    by `InputType` (`MS-102`).
+
+4. **PC-only menu items.** The title menu carries an Exit item. The Vita leaves a game through
+   the PS button's LiveArea menu, and a native exit from this player faults in Unity's pthread
+   shim, so the item is hidden: `code` (`drop-menu-item`) keeps it out of the runtime list and
+   this rule switches its GameObject off, because an inactive item that is still in the list
+   would be selectable and invisible, and a listed-but-dropped item would still draw.
 """
 
 from __future__ import annotations
@@ -77,6 +83,20 @@ DISABLE_INPUT_PROMPTS = (
         "input_type": 13,
         "parent_name": "TextInput",
         "why": "PC 'Text Input' keyboard toggle; the Vita has no keyboard",
+    },
+)
+
+# PC-only menu items to switch off (the port has no Exit item).
+#
+# Keyed on the serialized field the owning behaviour reads (`MainMenu.ButtonExit`), so a rename
+# of the GameObject does not break it, and the IL op that drops the AddMenuItem call is keyed on
+# the same field. Both must agree: an inactive item that is still added is selectable and
+# invisible; an item that is dropped but still active draws at its authored position.
+HIDE_MENU_ITEMS = (
+    {
+        "scene": "Assets/Scenes/MainMenu.unity",
+        "field": "ButtonExit",
+        "why": "Vita games are left with the PS button; a native exit faults in Unity's pthread shim",
     },
 )
 
@@ -305,10 +325,59 @@ def _disable_input_prompts(project: Path) -> bool:
     return ok
 
 
+def _hide_menu_items(project: Path) -> bool:
+    """Switch off PC-only menu items by the serialized field that points at them."""
+    ok = True
+    for rule in HIDE_MENU_ITEMS:
+        scene = project / rule["scene"]
+        if not scene.is_file():
+            _log(f"missing scene {rule['scene']}; cannot hide {rule['field']}")
+            ok = False
+            continue
+
+        text = scene.read_text(encoding="utf-8", errors="replace")
+        docs = _parse_docs(text)
+        components = {d[1]: d for d in docs if d[0] == "114"}
+        gameobjects = {d[1]: d for d in docs if d[0] == "1"}
+
+        # The owning behaviour serializes the item as a direct reference to its MenuListItem.
+        owners = [d for d in docs
+                  if d[0] == "114" and _file_id(_field(d[2], rule["field"]))]
+        if len(owners) != 1:
+            _log(f"{rule['scene']}: expected one behaviour with a {rule['field']} reference, "
+                 f"found {len(owners)} — the rip changed ({rule['why']})")
+            ok = False
+            continue
+
+        item = _file_id(_field(owners[0][2], rule["field"]))
+        if item not in components:
+            _log(f"{rule['scene']}: {rule['field']} points at {item}, which is not a component")
+            ok = False
+            continue
+
+        target = _file_id(_field(components[item][2], "m_GameObject"))
+        if target not in gameobjects:
+            _log(f"{rule['scene']}: {rule['field']} component has no GameObject")
+            ok = False
+            continue
+
+        name = (_field(gameobjects[target][2], "m_Name") or "").strip()
+        if _field(gameobjects[target][2], "m_IsActive") == "0":
+            _log(f"{rule['scene']}: '{name}' already inactive ({rule['why']})")
+            continue
+
+        doc = gameobjects[target]
+        text = text.replace(doc[2], _set_active(doc[2], False), 1)
+        scene.write_text(text)
+        _log(f"{rule['scene']}: '{name}' set inactive ({rule['why']})")
+    return ok
+
+
 def apply(project: Path) -> bool:
     ok = _remove_dropped_components(project)
     ok = _break_cycles(project) and ok
     ok = _disable_input_prompts(project) and ok
+    ok = _hide_menu_items(project) and ok
     cycles = _find_cycles(project)
     if cycles:
         for problem in cycles:
