@@ -37,6 +37,11 @@ AssetRipper export:
 5. **The title panel is one row shorter.** The panel is a `tk2dSlicedSprite` on the two
    `MenuList` objects, sized for the PC menu's five rows. With Exit hidden the bottom row is
    empty, so the panel loses one row height and the social row moves up into the freed slot.
+
+6. **Port-version footer.** A copy of the PC `VersionInfo` text is authored bottom-left,
+   reading `ms-vita <PORT_VERSION>`. The PC string stays untouched bottom-right. The copy is a
+   *child* of `VersionInfo` so it inherits the exact same show/hide lifecycle (`MainMenu.Start`
+   activates the parent, `SaveGameMenu` hides it) with no IL patch.
 """
 
 from __future__ import annotations
@@ -127,6 +132,19 @@ COMPACT_MENU_PANEL = (
     },
 )
 
+# Port-version footer (MS-108). The child is mirrored around the camera centre so the two
+# footers sit symmetrically: the parent's transform is (210, -136, -10), so the child's local
+# position is (-420, 0, 0) and its anchor is LowerLeft (6) instead of LowerRight (8).
+PORT_VERSION_LABEL = (
+    {
+        "scene": "Assets/Scenes/MainScene.unity",
+        "owner_field": "VersionString",
+        "source_name": "VersionInfo",
+        "name": "PortVersionInfo",
+        "why": "show the port version bottom-left without changing the PC version string",
+    },
+)
+
 _DOC_RE = re.compile(r"(?ms)^--- !u!(\d+) &(\d+)\n(.*?)(?=^--- !u!|\Z)")
 
 
@@ -166,6 +184,25 @@ def _vec_y(doc: str, field: str) -> float | None:
 def _set_vec_y(doc: str, field: str, y: float) -> str:
     return re.sub(r"^(  " + re.escape(field) + r": \{x: [-\d.]+, y: )[-\d.]+((?:, z: [-\d.]+)?\})$",
                   lambda m: m.group(1) + f"{y:g}" + m.group(2), doc, count=1, flags=re.M)
+
+
+def _clone_doc(doc: list[str], new_id: int, gameobject_id: int | None = None) -> str:
+    """Copy a YAML document with a fresh fileID, optionally rebinding its `m_GameObject`."""
+    body = doc[2].replace(f"--- !u!{doc[0]} &{doc[1]}", f"--- !u!{doc[0]} &{new_id}", 1)
+    if gameobject_id is not None:
+        body = re.sub(r"^  m_GameObject: \{fileID: \d+\}$",
+                      f"  m_GameObject: {{fileID: {gameobject_id}}}", body, count=1, flags=re.M)
+    return body
+
+
+def _parts_of_go(go_doc: str, by_id: dict[str, list[str]]) -> dict[str, str]:
+    """The component fileIDs of a GameObject, keyed by Unity class id."""
+    parts: dict[str, str] = {}
+    for cid in re.findall(r"^  - component: \{fileID: (\d+)\}$", go_doc, re.M):
+        doc = by_id.get(cid)
+        if doc:
+            parts.setdefault(doc[0], cid)
+    return parts
 
 
 def _log(msg: str) -> None:
@@ -534,12 +571,131 @@ def _compact_menu_panel(project: Path) -> bool:
     return ok
 
 
+def _add_port_version_label(project: Path) -> bool:
+    """Author the `ms-vita <version>` footer as a child of the PC VersionInfo text (MS-108)."""
+    expected = f"ms-vita {C.PORT_VERSION}"
+    ok = True
+    for rule in PORT_VERSION_LABEL:
+        scene = project / rule["scene"]
+        if not scene.is_file():
+            _log(f"missing scene {rule['scene']}; cannot add the port version footer")
+            ok = False
+            continue
+
+        text = scene.read_text(encoding="utf-8", errors="replace")
+        docs = _parse_docs(text)
+        by_id = {d[1]: d for d in docs}
+        gameobjects = {d[1]: d for d in docs if d[0] == "1"}
+
+        owners = [d for d in docs
+                  if d[0] == "114" and _file_id(_field(d[2], rule["owner_field"]))]
+        if len(owners) != 1:
+            _log(f"{rule['scene']}: expected one behaviour with a {rule['owner_field']} field, "
+                 f"found {len(owners)} — the rip changed ({rule['why']})")
+            ok = False
+            continue
+
+        source_id = _file_id(_field(owners[0][2], rule["owner_field"]))
+        source = by_id.get(source_id or "")
+        source_go_id = _file_id(_field(source[2], "m_GameObject")) if source else None
+        source_go = gameobjects.get(source_go_id or "")
+        if source is None or source_go is None or "    text: " not in source[2]:
+            _log(f"{rule['scene']}: {rule['owner_field']} is not a tk2dTextMesh ({rule['why']})")
+            ok = False
+            continue
+        if (_field(source_go[2], "m_Name") or "").strip() != rule["source_name"]:
+            _log(f"{rule['scene']}: the version text is no longer '{rule['source_name']}' "
+                 f"({rule['why']})")
+            ok = False
+            continue
+
+        parts = _parts_of_go(source_go[2], by_id)
+        if not {"4", "23", "33", "114"} <= set(parts):
+            _log(f"{rule['scene']}: '{rule['source_name']}' lost a transform/renderer/text component")
+            ok = False
+            continue
+        source_tr_id = parts["4"]
+        source_tr = by_id[source_tr_id]
+
+        existing = [d for d in docs if d[0] == "1"
+                    and (_field(d[2], "m_Name") or "").strip() == rule["name"]]
+        if existing:
+            if len(existing) != 1:
+                _log(f"{rule['scene']}: found {len(existing)} '{rule['name']}' objects")
+                ok = False
+                continue
+            existing_parts = _parts_of_go(existing[0][2], by_id)
+            existing_tr = by_id.get(existing_parts.get("4", ""))
+            existing_tm = by_id.get(existing_parts.get("114", ""))
+            if (existing_tr is None or existing_tm is None
+                    or _file_id(_field(existing_tr[2], "m_Father")) != source_tr_id
+                    or f"    text: {expected}" not in existing_tm[2]
+                    or not re.search(r"^    anchor: 6$", existing_tm[2], re.M)):
+                _log(f"{rule['scene']}: '{rule['name']}' exists but its parent/text/anchor drifted "
+                     f"(expected '{expected}')")
+                ok = False
+                continue
+            _log(f"{rule['scene']}: '{rule['name']}' already reads '{expected}' ({rule['why']})")
+            continue
+
+        # The mirror offset (-420 on x) is derived from the authored position (210 on x).
+        if (_field(source_tr[2], "m_LocalPosition") != "{x: 210, y: -136, z: -10}"
+                or source_tr[2].count("  m_Children: []") != 1
+                or "    text: build 0.12.2" not in source[2]
+                or not re.search(r"^    anchor: 8$", source[2], re.M)):
+            _log(f"{rule['scene']}: the PC version footer is not the authored layout "
+                 f"(the mirror position/anchor would be wrong)")
+            ok = False
+            continue
+
+        # Fresh scene-local fileIDs, allocated above everything already in the file.
+        next_id = max(int(d[1]) for d in docs if d[1].isdigit()) + 1
+        new_ids: dict[str, int] = {}
+        for cid in parts.values():
+            new_ids[cid] = next_id
+            next_id += 1
+        new_go_id = next_id
+
+        new_go = _clone_doc(source_go, new_go_id)
+        for old, new in new_ids.items():
+            new_go = new_go.replace(f"{{fileID: {old}}}", f"{{fileID: {new}}}")
+        new_go = new_go.replace(f"m_Name: {rule['source_name']}", f"m_Name: {rule['name']}", 1)
+        new_go = _set_active(new_go, True)  # follows the parent's active state at runtime
+
+        new_docs = [new_go]
+        for old, new in new_ids.items():
+            body = _clone_doc(by_id[old], new, new_go_id)
+            if old == source_tr_id:
+                # Parent at (+210, -136, -10): -420 puts the child at the mirrored (-210, -136)
+                # in the camera-following UI root, and z=0 keeps it on the same render plane.
+                body = re.sub(r"^  m_LocalPosition: .*$",
+                              "  m_LocalPosition: {x: -420, y: 0, z: 0}", body, count=1, flags=re.M)
+                body = re.sub(r"^  m_Father: \{fileID: \d+\}$",
+                              f"  m_Father: {{fileID: {source_tr_id}}}", body, count=1, flags=re.M)
+                body = re.sub(r"^  m_RootOrder: \d+$",
+                              "  m_RootOrder: 0", body, count=1, flags=re.M)
+            if old == source_id:
+                body = re.sub(r"^    text: .*$", f"    text: {expected}", body, count=1, flags=re.M)
+                body = re.sub(r"^    anchor: 8$", "    anchor: 6", body, count=1, flags=re.M)
+            new_docs.append(body)
+
+        child_of_parent = source_tr[2].replace(
+            "  m_Children: []", f"  m_Children:\n  - {{fileID: {new_ids[source_tr_id]}}}", 1)
+        text = text.replace(source_tr[2], child_of_parent, 1)
+        text = text.rstrip("\n") + "\n" + "\n".join(new_docs) + "\n"
+        scene.write_text(text)
+        _log(f"{rule['scene']}: '{rule['name']}' authored bottom-left with '{expected}' "
+             f"({rule['why']})")
+    return ok
+
+
 def apply(project: Path) -> bool:
     ok = _remove_dropped_components(project)
     ok = _break_cycles(project) and ok
     ok = _disable_input_prompts(project) and ok
     ok = _hide_menu_items(project) and ok
     ok = _compact_menu_panel(project) and ok
+    ok = _add_port_version_label(project) and ok
     cycles = _find_cycles(project)
     if cycles:
         for problem in cycles:

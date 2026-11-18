@@ -140,6 +140,21 @@ def scene_manifest(project: Path | None = None) -> list[str]:
     return scenes
 
 
+def port_version_in_project(project: Path | None = None) -> bool:
+    """The authored bottom-left footer must match the single-source port version (MS-108).
+
+    Scene text is packed into Unity's level data, not global-metadata, so the honest gate is
+    the project scene that was just built: `project` writes it and `build` consumes it.
+    """
+    path = Path(project or C.project_dir()) / "Assets" / "Scenes" / "MainScene.unity"
+    if not path.is_file():
+        return False
+    text = path.read_text(errors="replace")
+    return ("m_Name: PortVersionInfo" in text
+            and f"    text: ms-vita {C.PORT_VERSION}" in text
+            and re.search(r"^    anchor: 6$", text, re.M) is not None)
+
+
 def write_scene_manifest(player: Path, project: Path | None = None) -> list[str]:
     """Publish the packed scene list next to Media/ so a dev build can warp without a save.
 
@@ -186,6 +201,12 @@ def verify_player(player: Path) -> list[C.Check]:
     scenes = scene_manifest_of_player(player)
     checks.append(C.Check("packed scene manifest", bool(scenes),
                           f"{len(scenes)} scene(s)" if scenes else "missing Media/scenes.txt"))
+
+    # MS-108: the port footer is authored into MainScene by `project` from C.PORT_VERSION.
+    footer_ok = port_version_in_project()
+    checks.append(C.Check("port version footer", footer_ok,
+                          f"MainScene reads ms-vita {C.PORT_VERSION}" if footer_ok
+                          else f"MISSING or stale - expected ms-vita {C.PORT_VERSION}"))
 
     # The port's own evidence requirement: the boot log sink must survive the linker. It is
     # preserved only because Rewired_Core references it, so a metadata check catches a silent

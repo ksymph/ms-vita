@@ -21,6 +21,13 @@ from typing import Iterable, Sequence
 # --------------------------------------------------------------------------------------
 
 GAME_VERSION = "2.2.2.1"
+
+# Port-side version, shown as "ms-vita <PORT_VERSION>" in the bottom-left title footer.
+# Single source of truth for the label, the package gate and the LiveArea/version note:
+# bump it here and record the bump in docs/build-process.md ("Port version"). The PC
+# version above is deliberately left untouched — its own footer stays bottom-right.
+PORT_VERSION = "0.5"
+
 GAME_STEAM_APPID = "814370"
 GAME_STEAM_BUILDID = "24389781"
 GAME_UNITY_VERSION = "2018.4.30f1"
