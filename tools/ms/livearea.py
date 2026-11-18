@@ -1,8 +1,9 @@
 """LiveArea and param.sfo assets for the Vita bubble (MS-109).
 
-Everything here is package-time only: copy the operator's PNGs into the player's `sce_sys`, keep
-the shipped `template.xml` (UTF-8 BOM intact), and patch the SFO strings in place. The seam between
-the in-game `PORT_VERSION` footer and the bubble metadata is documented in build-process.md.
+Everything here is package-time only: copy the operator's PNGs into the player's `sce_sys`, install
+the authored `livearea/template.xml` (UTF-8 BOM intact), and patch the SFO strings in place. The
+seam between the in-game `PORT_VERSION` footer and the bubble metadata is documented in
+build-process.md.
 """
 
 from __future__ import annotations
@@ -20,8 +21,13 @@ STITLE = "Monster Sanctuary"
 TITLE_ID = "MSVT00001"
 CONTENT_ID = f"IV0000-{TITLE_ID}_00-0123456789ABCDEF"
 
-# a1 is centred; a5 moves the system gate to the right-hand slot (still above the midline).
-LIVEAREA_STYLE = "a5"
+# ad0 is gate-less: a single liveitem is the launch button. Its frame covers card x 0..840,
+# y 86..500. The operator asked for a 360x175 button with top at card y=250 and right edge at x=840,
+# i.e. left=480. With the default origin (background centre = (420,250)) and +y down, that is:
+#   x = 480 + 360/2 - 420 = 240
+#   y = 250 + 175/2 - 250 = 87.5 -> 88 (SceInt32; 0.5 px above the requested top edge)
+LIVEAREA_STYLE = "ad0"
+BUTTON_X, BUTTON_Y, BUTTON_W, BUTTON_H = 240, 88, 360, 175
 
 # (width, height, max bytes). Sony's installer (0x8010113D on a bad VPK) requires every LiveArea
 # PNG to be **8-bit indexed** (color type 3, no interlace), and enforces a per-asset byte cap.
@@ -30,13 +36,13 @@ EXPECTED = {
     "icon0.png": (128, 128, 128 * 1024),
     "pic0.png": (960, 544, 256 * 1024),
     "bg0.png": (840, 500, 128 * 1024),
-    "default_gate.png": (280, 158, 64 * 1024),
+    "button.png": (BUTTON_W, BUTTON_H, 420 * 1024),
 }
 DEST = {
     "icon0.png": ("icon0.png",),
     "pic0.png": ("pic0.png",),
     "bg0.png": ("livearea", "contents", "bg0.png"),
-    "default_gate.png": ("livearea", "contents", "default_gate.png"),
+    "button.png": ("livearea", "contents", "button.png"),
 }
 # The artist named the bubble icon `icon.png`; `icon0.png` is the SFO-mandated name.
 ICON_SOURCES = ("icon0.png", "icon.png")
@@ -124,7 +130,7 @@ def apply(player: Path) -> bool:
         "icon0.png": next((ART / n for n in ICON_SOURCES if (ART / n).is_file()), None),
         "pic0.png": ART / "pic0.png",
         "bg0.png": ART / "bg0.png",
-        "default_gate.png": ART / "default_gate.png",
+        "button.png": ART / "button.png",
     }
     for name, src in sources.items():
         if src is None or not src.is_file():
@@ -140,17 +146,19 @@ def apply(player: Path) -> bool:
             target.write_bytes(src.read_bytes())
         _log(f"{dest} <- {src.name}")
 
-    # The shipped template already references bg0.png and default_gate.png and carries the
-    # required UTF-8 BOM; keep it verbatim. If a future rip drops it, restore the minimal form.
+    # The authored template is the single source for the gate-less liveitem layout; it already
+    # carries the BOM and CRLF. Fall back to the shipped template + style patch only if missing.
     template = contents / "template.xml"
-    if not template.is_file():
-        template.write_bytes(
-            b"\xef\xbb\xbf<?xml version='1.0' encoding='utf-8'?>\n"
-            b"<livearea style='a1' format-ver='01.03' content-rev='1'>\n"
-            b"\t<livearea-background><image>bg0.png</image></livearea-background>\n"
-            b"\t<gate><startup-image>default_gate.png</startup-image></gate>\n"
-            b"</livearea>\n")
-    _set_template_style(template, LIVEAREA_STYLE)
+    authored = ART / "template.xml"
+    if authored.is_file():
+        template.write_bytes(authored.read_bytes())
+        _log("template.xml <- authored ad0 liveitem layout")
+    else:
+        if not template.is_file():
+            raise ValueError("no template.xml in the player and none authored in livearea/")
+        _set_template_style(template, LIVEAREA_STYLE)
+    # The native gate image is not used by ad0; drop any copy left by an earlier package.
+    (contents / "default_gate.png").unlink(missing_ok=True)
 
     sfo = sce / "param.sfo"
     if not sfo.is_file():
@@ -181,11 +189,14 @@ def verify(player: Path) -> list[tuple[str, bool, str]]:
             problems.append(str(exc))
     template = sce / "livearea" / "contents" / "template.xml"
     text = template.read_bytes() if template.is_file() else b""
+    want_image = (f"<image x='{BUTTON_X}' y='{BUTTON_Y}' width='{BUTTON_W}' "
+                  f"height='{BUTTON_H}'>button.png</image>").encode()
     if (not text.startswith(b"\xef\xbb\xbf") or b"bg0.png" not in text
-            or b"default_gate.png" not in text
+            or want_image not in text or b"<target>psla:eboot</target>" not in text
+            or b"<gate>" in text
             or (f"style='{LIVEAREA_STYLE}'".encode() not in text
                 and f'style="{LIVEAREA_STYLE}"'.encode() not in text)):
-        problems.append("template.xml missing/BOM/references/style")
+        problems.append("template.xml missing/BOM/ad0 layout/button/target")
 
     sfo = sce / "param.sfo"
     if not sfo.is_file():
@@ -202,7 +213,7 @@ def verify(player: Path) -> list[tuple[str, bool, str]]:
 
     return [
         ("LiveArea assets", not problems,
-         "icon0/pic0/bg0/gate + template.xml correct" if not problems else ", ".join(problems)),
+         "icon0/pic0/bg0/button + ad0 template correct" if not problems else ", ".join(problems)),
         ("param.sfo metadata", not meta_problems,
          f"{TITLE_ID}, {TITLE!r}" if not meta_problems else ", ".join(meta_problems)),
     ]
