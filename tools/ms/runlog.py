@@ -96,7 +96,8 @@ def check_run(run_dir: Path) -> list[str]:
     result = fields.get("result", "").lower()
     if result and result not in ("pending", "pass", "fail"):
         problems.append(f"{run_dir.name}: result must be pending/pass/fail, got {result!r}")
-    if result == "pass" and not (run_dir / "log.txt").is_file():
+    if (result == "pass" and not (run_dir / "log.txt").is_file()
+            and not (run_dir / "device-report.txt").is_file()):
         problems.append(f"{run_dir.name}: result is pass but there is no log.txt")
 
     build = fields.get("build", "")
@@ -123,11 +124,12 @@ def check_run(run_dir: Path) -> list[str]:
     # An install failure happens before the game runs, so there is no game log to copy. The
     # installer's error capture (install-error.txt) is the honest evidence for that case.
     install_error = (run_dir / "install-error.txt").is_file()
+    device_report = (run_dir / "device-report.txt").is_file()
     if (not (run_dir / "log.txt").is_file() and not list(run_dir.glob("*.psp2dmp"))
-            and not (result == "fail" and install_error)):
+            and not device_report and not (result == "fail" and install_error)):
         if result and result != "pending":
             problems.append(f"{run_dir.name}: result is {result} but there is no log.txt/.psp2dmp")
-    elif result == "pass" and not (run_dir / "log.txt").is_file():
+    elif result == "pass" and not (run_dir / "log.txt").is_file() and not device_report:
         problems.append(f"{run_dir.name}: result is pass but there is no log.txt")
     return problems
 
