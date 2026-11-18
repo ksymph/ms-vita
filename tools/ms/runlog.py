@@ -120,7 +120,11 @@ def check_run(run_dir: Path) -> list[str]:
     if hash_match is None:
         problems.append(f"{run_dir.name}: build: needs the full sha256 (64 hex chars)")
 
-    if not (run_dir / "log.txt").is_file() and not list(run_dir.glob("*.psp2dmp")):
+    # An install failure happens before the game runs, so there is no game log to copy. The
+    # installer's error capture (install-error.txt) is the honest evidence for that case.
+    install_error = (run_dir / "install-error.txt").is_file()
+    if (not (run_dir / "log.txt").is_file() and not list(run_dir.glob("*.psp2dmp"))
+            and not (result == "fail" and install_error)):
         if result and result != "pending":
             problems.append(f"{run_dir.name}: result is {result} but there is no log.txt/.psp2dmp")
     elif result == "pass" and not (run_dir / "log.txt").is_file():

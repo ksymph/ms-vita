@@ -20,11 +20,20 @@ STITLE = "Monster Sanctuary"
 TITLE_ID = "MSVT00001"
 CONTENT_ID = f"IV0000-{TITLE_ID}_00-0123456789ABCDEF"
 
-EXPECTED_SIZES = {
-    ("icon0.png",): (128, 128),
-    ("pic0.png",): (960, 544),
-    ("livearea", "contents", "bg0.png"): (840, 500),
-    ("livearea", "contents", "default_gate.png"): (280, 158),
+# (width, height, max bytes). Sony's installer (0x8010113D on a bad VPK) requires every LiveArea
+# PNG to be **8-bit indexed** (color type 3, no interlace), and enforces a per-asset byte cap.
+# RGBA/truecolor images work when hot-swapped into ur0:/appmeta but fail VPK promotion.
+EXPECTED = {
+    "icon0.png": (128, 128, 128 * 1024),
+    "pic0.png": (960, 544, 256 * 1024),
+    "bg0.png": (840, 500, 128 * 1024),
+    "default_gate.png": (280, 158, 64 * 1024),
+}
+DEST = {
+    "icon0.png": ("icon0.png",),
+    "pic0.png": ("pic0.png",),
+    "bg0.png": ("livearea", "contents", "bg0.png"),
+    "default_gate.png": ("livearea", "contents", "default_gate.png"),
 }
 # The artist named the bubble icon `icon.png`; `icon0.png` is the SFO-mandated name.
 ICON_SOURCES = ("icon0.png", "icon.png")
@@ -34,11 +43,26 @@ def _log(msg: str) -> None:
     print(f"[livearea] {msg}")
 
 
-def _png_size(path: Path) -> tuple[int, int]:
+def _png_info(path: Path) -> tuple[int, int, int, int, int, int]:
+    """(width, height, bit depth, color type, interlace, file bytes)."""
     head = path.read_bytes()[:29]
     if head[:8] != b"\x89PNG\r\n\x1a\n":
         raise ValueError(f"{path}: not a PNG")
-    return struct.unpack_from(">II", head, 16)
+    w, h, depth, color, _comp, _filter, interlace = struct.unpack_from(">IIBBBBB", head, 16)
+    return w, h, depth, color, interlace, path.stat().st_size
+
+
+def _check_art(name: str, path: Path) -> bool:
+    ew, eh, cap = EXPECTED[name]
+    w, h, depth, color, interlace, size = _png_info(path)
+    if (w, h, depth, color, interlace) != (ew, eh, 8, 3, 0):
+        _log(f"{name}: expected {ew}xeh 8-bit indexed (color type 3, no interlace), "
+             f"got {w}x{h} depth={depth} color={color} interlace={interlace}")
+        return False
+    if size > cap:
+        _log(f"{name}: {size:,} B exceeds the {cap:,} B LiveArea cap")
+        return False
+    return True
 
 
 def _patch_sfo(path: Path, fields: dict[str, str]) -> None:
@@ -83,19 +107,18 @@ def apply(player: Path) -> bool:
     sources = {
         "icon0.png": next((ART / n for n in ICON_SOURCES if (ART / n).is_file()), None),
         "pic0.png": ART / "pic0.png",
-        "livearea/contents/bg0.png": ART / "bg0.png",
-        "livearea/contents/default_gate.png": ART / "default_gate.png",
+        "bg0.png": ART / "bg0.png",
+        "default_gate.png": ART / "default_gate.png",
     }
-    for dest, src in sources.items():
+    for name, src in sources.items():
         if src is None or not src.is_file():
-            _log(f"missing art for {dest}")
+            _log(f"missing art for {name}")
             return False
-        expected = next(v for k, v in EXPECTED_SIZES.items() if "/".join(k) == dest)
-        if _png_size(src) != expected:
-            _log(f"{src.name}: expected {expected[0]}x{expected[1]}, got {_png_size(src)}")
+        if not _check_art(name, src):
             return False
 
-    for dest, src in sources.items():
+    for name, src in sources.items():
+        dest = "/".join(DEST[name])
         target = sce / dest
         if src.resolve() != target.resolve():
             target.write_bytes(src.read_bytes())
@@ -129,10 +152,16 @@ def verify(player: Path) -> list[tuple[str, bool, str]]:
     """Two gates: the shipped assets and the bubble metadata."""
     sce = player / "sce_sys"
     problems = []
-    for parts, expected in EXPECTED_SIZES.items():
+    for name, parts in DEST.items():
         path = sce.joinpath(*parts)
-        if not path.is_file() or _png_size(path) != expected:
-            problems.append(f"{'/'.join(parts)}={'missing' if not path.is_file() else _png_size(path)}")
+        if not path.is_file():
+            problems.append(f"{name}=missing")
+            continue
+        try:
+            if not _check_art(name, path):
+                problems.append(f"{name}=bad format/size")
+        except ValueError as exc:
+            problems.append(str(exc))
     template = sce / "livearea" / "contents" / "template.xml"
     text = template.read_bytes() if template.is_file() else b""
     if not text.startswith(b"\xef\xbb\xbf") or b"bg0.png" not in text or b"default_gate.png" not in text:
