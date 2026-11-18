@@ -21,7 +21,7 @@ import struct
 import zipfile
 from pathlib import Path
 
-from . import common as C, glyph_rules
+from . import common as C, glyph_rules, livearea
 
 SELF_MAGIC = b"SCE\0"
 TRIAL_FLAG_OFFSET = 0x80
@@ -212,6 +212,10 @@ def verify_player(player: Path) -> list[C.Check]:
     for name, ok, detail in glyph_rules.verify(C.project_dir()):
         checks.append(C.Check(name, ok, detail))
 
+    # MS-109: the bubble art and param.sfo identity are package-time only.
+    for name, ok, detail in livearea.verify(player):
+        checks.append(C.Check(name, ok, detail))
+
     # The port's own evidence requirement: the boot log sink must survive the linker. It is
     # preserved only because Rewired_Core references it, so a metadata check catches a silent
     # regression that would otherwise be invisible until someone goes looking for log.txt.
@@ -270,6 +274,10 @@ def run(player: Path | None = None, vpk: Path | None = None, *, keep_watermark: 
 
     if not player.is_dir():
         print(f"[package] player directory not found: {player}")
+        return False
+
+    if not livearea.apply(player):
+        print("[package] LiveArea asset/SFO rule failed")
         return False
 
     self_path = _find_self(player)
