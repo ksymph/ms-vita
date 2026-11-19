@@ -199,8 +199,12 @@ def verify_player(player: Path) -> list[C.Check]:
     checks.append(C.Check("Media", (player / "Media").is_dir() or (player / "Media").is_file()))
 
     scenes = scene_manifest_of_player(player)
-    checks.append(C.Check("packed scene manifest", bool(scenes),
-                          f"{len(scenes)} scene(s)" if scenes else "missing Media/scenes.txt"))
+    authored = scene_manifest()
+    manifest_ok = bool(scenes) and scenes == authored
+    checks.append(C.Check("packed scene manifest", manifest_ok,
+                          f"{len(scenes)} scene(s), matches EditorBuildSettings"
+                          if manifest_ok else
+                          f"mismatch: player={len(scenes)} project={len(authored)}"))
 
     # MS-108: the port footer is authored into MainScene by `project` from C.PORT_VERSION.
     footer_ok = port_version_in_project()

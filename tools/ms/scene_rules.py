@@ -42,6 +42,17 @@ AssetRipper export:
    reading `ms-vita <PORT_VERSION>`. The PC string stays untouched bottom-right. The copy is a
    *child* of `VersionInfo` so it inherits the exact same show/hide lifecycle (`MainMenu.Start`
    activates the parent, `SaveGameMenu` hides it) with no IL patch.
+
+7. **Asset → scene reference cycles (MS-301).** AssetRipper exported cutscene `ScriptNode`
+   ScriptableObjects as `.asset` files. A scene's `ScriptOwner.nodes` references those assets,
+   and the assets reference GameObjects *back inside the same scene* (`DialogueAction.Narrator`,
+   `MoveAction.Target`, …). Unity's dependency walker follows both edges and never terminates:
+   a MountainPath build sat at 100% CPU, 3.8 GB and no output for 12 minutes before being killed.
+   Nulling the fields would break every cutscene, so the rule **inlines** the cycle-forming asset
+   documents into the owning scene as scene-local `MonoBehaviour` objects and rewrites the
+   scene's external GUID references to local fileIDs. The asset still drives the same objects,
+   but it is no longer a separate asset that points at a scene that points back at it. The gate
+   below then confirms no cycles remain (including ones revealed by the newly inlined docs).
 """
 
 from __future__ import annotations
@@ -689,6 +700,134 @@ def _add_port_version_label(project: Path) -> bool:
     return ok
 
 
+_EXTERNAL_REF_RE = re.compile(r"\{fileID: (-?\d+), guid: ([0-9a-f]{32}), type: (\d+)\}")
+
+
+def _asset_index(project: Path) -> dict[str, Path]:
+    """GUID -> .asset path, for every ScriptableObject/mono-behaviour asset in the project."""
+    index: dict[str, Path] = {}
+    for meta in (project / "Assets").rglob("*.asset.meta"):
+        m = re.search(r"guid: ([0-9a-f]{32})", meta.read_text(errors="replace"))
+        if m:
+            index[m.group(1)] = meta.with_suffix("")
+    return index
+
+
+def _inline_scene_referencing_assets(project: Path, scene: Path, index: dict[str, Path]) -> bool:
+    """Move assets that reference this scene back into the scene itself (MS-301).
+
+    The asset's YAML documents are appended with fresh scene-local fileIDs; both the
+    scene's references to the asset and the asset's references back into the scene
+    are rewritten to local `{fileID: …}` references. An asset is only inlined when it
+    actually references this scene — normal shared assets (map data, items) stay external.
+    """
+    text = scene.read_text(errors="replace")
+    scene_guid = _meta_guid(scene)
+    if not scene_guid:
+        return False
+    cache: dict[str, str] = {}
+
+    def asset_text(guid: str) -> str:
+        if guid not in cache:
+            cache[guid] = index[guid].read_text(errors="replace")
+        return cache[guid]
+
+    # Follow the whole asset -> asset closure before deciding what is cyclic.
+    # ScriptNodes chain through each other's Connections; inlining one link but
+    # leaving the next external keeps the old asset in the build graph and the
+    # build still loops (measured on a 35-scene MountainPath build).
+    queue = [guid for _, guid, kind in _EXTERNAL_REF_RE.findall(text)
+             if kind == "2" and guid in index]
+    closure: set[str] = set()
+    while queue:
+        guid = queue.pop()
+        if guid in closure:
+            continue
+        closure.add(guid)
+        for _, other, kind in _EXTERNAL_REF_RE.findall(asset_text(guid)):
+            if kind == "2" and other in index and other not in closure:
+                queue.append(other)
+
+    # Direct scene references are only the *end* of a cycle. Walk backwards over
+    # asset -> asset edges too: scene -> A -> B -> C -> scene must inline A, B and
+    # C, otherwise C stays external, still points at the scene, and the walker
+    # still loops. (Measured: Center3 -> _6125 -> _6119 -> _6120 -> Center3.)
+    refs: dict[str, set[str]] = {g: set() for g in closure}
+    for g in closure:
+        refs[g] = {other for _, other, kind in _EXTERNAL_REF_RE.findall(asset_text(g))
+                   if kind == "2" and other in closure}
+    reverse: dict[str, set[str]] = {g: set() for g in closure}
+    for g, targets in refs.items():
+        for target in targets:
+            reverse[target].add(g)
+    cyclic = {g for g in closure if scene_guid in asset_text(g)}
+    queue = list(cyclic)
+    while queue:
+        for parent in reverse[queue.pop()]:
+            if parent not in cyclic:
+                cyclic.add(parent)
+                queue.append(parent)
+    if not cyclic:
+        return False
+
+    docs = list(_DOC_RE.finditer(text))
+    next_id = max((int(m.group(2)) for m in docs if m.group(2).isdigit()), default=100000) + 1
+    id_map: dict[tuple[str, str], int] = {}
+    docs_to_inline: list[tuple[str, re.Match]] = []
+    for guid in sorted(cyclic):
+        for doc in _DOC_RE.finditer(asset_text(guid)):
+            new_id = next_id
+            next_id += 1
+            id_map[(guid, doc.group(2))] = new_id
+            docs_to_inline.append((guid, doc))
+
+    def rewrite(m: re.Match) -> str:
+        fid, target_guid, kind = m.group(1), m.group(2), m.group(3)
+        if kind == "2" and target_guid == scene_guid:
+            return f"{{fileID: {fid}}}"                 # now a scene-local reference
+        if kind == "2" and (target_guid, fid) in id_map:
+            return f"{{fileID: {id_map[(target_guid, fid)]}}}"
+        return m.group(0)
+
+    inlined: list[str] = []
+    for guid, doc in docs_to_inline:
+        old_id = doc.group(2)
+        new_id = id_map[(guid, old_id)]
+        body = doc.group(0).replace(
+            f"--- !u!{doc.group(1)} &{old_id}",
+            f"--- !u!{doc.group(1)} &{new_id}", 1)
+        inlined.append(_EXTERNAL_REF_RE.sub(rewrite, body))
+
+    def scene_rewrite(m: re.Match) -> str:
+        fid, target_guid, kind = m.group(1), m.group(2), m.group(3)
+        if kind == "2" and (target_guid, fid) in id_map:
+            return f"{{fileID: {id_map[(target_guid, fid)]}}}"
+        return m.group(0)
+
+    text = _EXTERNAL_REF_RE.sub(scene_rewrite, text)
+    scene.write_text(text.rstrip("\n") + "\n" + "\n".join(inlined) + "\n")
+    _log(f"{scene.relative_to(project)}: inlined {len(cyclic)} scene-referencing asset(s) "
+         f"({sum(1 for k in id_map if k[0] in cyclic)} document(s))")
+    return True
+
+
+def _inline_all(project: Path) -> bool:
+    """Repeat until stable: an inlined asset can reveal another cycle-forming asset."""
+    index = _asset_index(project)
+    ok = True
+    for _ in range(8):
+        changed = False
+        for scene in _enabled_scenes(project):
+            try:
+                changed |= _inline_scene_referencing_assets(project, scene, index)
+            except (OSError, ValueError) as exc:
+                _log(f"{scene}: asset inlining failed: {exc}")
+                ok = False
+        if not changed:
+            break
+    return ok
+
+
 def apply(project: Path) -> bool:
     ok = _remove_dropped_components(project)
     ok = _break_cycles(project) and ok
@@ -696,6 +835,7 @@ def apply(project: Path) -> bool:
     ok = _hide_menu_items(project) and ok
     ok = _compact_menu_panel(project) and ok
     ok = _add_port_version_label(project) and ok
+    ok = _inline_all(project) and ok
     cycles = _find_cycles(project)
     if cycles:
         for problem in cycles:

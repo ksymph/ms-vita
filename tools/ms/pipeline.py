@@ -14,7 +14,7 @@ from . import code as code_mod
 from . import common as C
 from . import doctor as doctor_mod
 from . import package as package_mod
-from . import audio_rules, glyph_rules, platform_setup, rip as rip_mod, scene_rules, shader_rules, sprite_color_rules, texture_rules, yaml_rules
+from . import audio_rules, glyph_rules, platform_setup, rip as rip_mod, scene_coverage, scene_rules, shader_rules, sprite_color_rules, texture_rules, yaml_rules
 
 STAGES = ("rip", "code", "link", "project", "build", "package")
 
@@ -272,15 +272,21 @@ _POC_SCENES = (
 
 
 def _trim_build_scenes(project: Path) -> bool:
-    """Keep only the scenes the build needs today.
+    """Select the build scene list without hand-editing the generated project.
 
-    Packing all 524 scenes costs tens of minutes per build under Wine and produces a
-    multi-gigabyte player for content that is explicitly out of scope. With `MS_SCENE_LIMIT`
-    unset the build contains exactly `_POC_SCENES` (bootstrap pair + New Game chain). Setting it
-    to N > 0 also keeps the first N scenes of the rip's list (useful for exploring another
-    area); 0 keeps the full list.
+    ``MS_SCENE_MODE`` (MS-301):
+
+    * ``poc`` — the seven hand-picked scenes; the fast bisect build (default);
+    * ``all`` — every enabled scene in the rip (524);
+    * ``list`` — the generated coverage list from ``scene_coverage.py``, optionally
+      narrowed with ``MS_SCENE_REGIONS=MountainPath,KeepersStronghold``. Bootstrap
+      and New Game scenes always stay in, so a region build is bootable.
+
+    ``MS_SCENE_LIMIT`` stays as the experiment escape hatch: with no mode set it
+    keeps the old "first N + POC" behaviour; with a mode set it truncates the
+    selected list to N (the required scenes are never dropped). The selected
+    paths are applied as a filter to the rip's order, so build indices are stable.
     """
-    import os
     import re
 
     path = project / "ProjectSettings" / "EditorBuildSettings.asset"
@@ -300,22 +306,54 @@ def _trim_build_scenes(project: Path) -> bool:
         _log("project", f"build settings are missing a required scene: {', '.join(missing)}")
         return False
 
+    mode = os.environ.get("MS_SCENE_MODE")
     limit_text = os.environ.get("MS_SCENE_LIMIT")
-    if limit_text is None:
-        keep = set(_POC_SCENES)
-    elif int(limit_text) <= 0:
-        keep = set(paths)
-    else:
-        keep = set(paths[:int(limit_text)]) | set(_POC_SCENES)
+    regions: tuple[str, ...] = ()
+    try:
+        if mode is None and limit_text is None:
+            selected = list(_POC_SCENES)
+            detail = {"mode": "poc", "selected": len(selected)}
+        elif mode is None:
+            limit = int(limit_text)
+            if limit <= 0:
+                selected = paths
+            else:
+                selected = paths[:limit] + [p for p in _POC_SCENES if p not in paths[:limit]]
+            detail = {"mode": "poc+limit", "limit": limit, "selected": len(selected)}
+        else:
+            if mode == "list":
+                # Regenerate the coverage artifacts from this rip so a stale list
+                # can never silently drive a build.
+                report = scene_coverage.analyze(C.rip_project_dir())
+                for out in scene_coverage.write(report):
+                    _log("project", f"coverage artifact -> {out}")
+            regions = tuple(r.strip() for r in os.environ.get("MS_SCENE_REGIONS", "").split(",") if r.strip())
+            selected, detail = scene_coverage.select_scenes(
+                C.rip_project_dir(), mode=mode, regions=regions, required=_POC_SCENES)
+            if limit_text is not None:
+                limit = int(limit_text)
+                if limit > 0:
+                    trimmed = selected[:limit]
+                    selected = trimmed + [p for p in _POC_SCENES if p not in trimmed]
+                    detail["limit"] = limit
+                    detail["selected"] = len(selected)
+    except (ValueError, scene_coverage.CoverageError) as exc:
+        _log("project", f"scene selection failed: {exc}")
+        return False
+
+    keep = set(selected)
     kept = [p for p in paths if p in keep]
+    if len(keep) != len(kept):
+        _log("project", f"selected scene list has {len(keep) - len(kept)} path(s) not in the rip")
+        return False
 
     if kept != paths:
         kept_set = set(kept)
         new_text = text[:m.start(2)] + "".join(e for e, p in zip(entries, paths) if p in kept_set) + text[m.end(2):]
         path.write_text(new_text)
-    _log("project", f"build scenes {len(paths)} -> {len(kept)}: {', '.join(kept)}"
-                    + ("; extra scenes via MS_SCENE_LIMIT" if limit_text is not None and int(limit_text) > 0
-                       else "; MS_SCENE_LIMIT=0 keeps all" if limit_text is not None else ""))
+    _log("project", f"build scenes {len(paths)} -> {len(kept)} (mode={detail['mode']}"
+                     + (f", regions={', '.join(regions)}" if regions else "")
+                     + (f", limit={detail['limit']}" if "limit" in detail else "") + ")")
     return True
 
 
