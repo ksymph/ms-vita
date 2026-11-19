@@ -1096,19 +1096,18 @@ namespace MS.Vita
 
             if (state != _lastState)
             {
-                string previous = _lastState;
                 _lastState = state;
                 if (state == "Combat")
                 {
-                    // Battle start is the biggest single allocation burst in the game; free the
-                    // exploration garbage before the combat UI/monster prefabs load.
+                    // Battle start is the biggest single allocation burst in the game; collect the
+                    // managed garbage before the combat UI/monster prefabs load.
                     BootHeartbeat.CollectNow("state -> Combat");
                 }
-                else if (state == "IngameMenu" ||
-                         (state == "Exploring" && (previous == "Combat" || previous == "IngameMenu")))
-                {
-                    BootHeartbeat.RequestUnload("state " + previous + " -> " + state);
-                }
+                // No Resources.UnloadUnusedAssets on pure state changes (MS-403). Runs 69/71 logged
+                // 18 such unloads reclaiming 0-1 MB in total, while each one runs IL2CPP's liveness
+                // traversal - the code that null-dereferenced in SafeGrowArray. Scene load/unload
+                // still requests an unload, which is where assets actually become unreferenced;
+                // the heap threshold below still drives managed collections during long sessions.
                 return;
             }
 
