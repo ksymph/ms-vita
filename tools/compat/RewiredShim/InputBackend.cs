@@ -377,7 +377,10 @@ namespace Rewired
             for (int i = 0; i < ButtonWasDown.Length; i++)
             {
                 bool down = SafeKey(B(i));
-                if (down && !ButtonWasDown[i]) Log("joystick button " + i + " down");
+                // BootLog flushes each Debug.Log to ux0 synchronously; logging every button
+                // press cost ~10 fps when the player mashed the D-pad on run 69. The first
+                // press of each button still lands in the log for input-mapping evidence.
+                if (down && !ButtonWasDown[i]) LogOnce("joystick button " + i + " down");
                 ButtonWasDown[i] = down;
             }
         }

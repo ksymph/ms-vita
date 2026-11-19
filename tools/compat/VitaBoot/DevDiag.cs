@@ -423,6 +423,7 @@ namespace MS.Vita
             {
                 _estimated = false;
                 BootLog.Log("[dev] assets why='" + why + "' total " + Totals() + EstimatedSuffix());
+                LogMeshBreakdown();
                 for (int s = 0; s < UnityEngine.SceneManagement.SceneManager.sceneCount; s++)
                 {
                     UnityEngine.SceneManagement.Scene scene =
@@ -436,6 +437,49 @@ namespace MS.Vita
             {
                 BootLog.Log("[dev] asset dump failed: " + e.GetType().Name + ": " + e.Message);
             }
+        }
+
+        /// <summary>
+        /// Group resident meshes by name/hideFlags/size. tk2d sprite meshes are unnamed, dynamic
+        /// and carry HideFlags 52; built-in meshes have names and flags 0. Run 69 showed the total
+        /// growing 3,217 -> 4,457 while textures/materials/audio stayed flat, so the next dev run
+        /// needs to know *which* meshes accumulate before a lifecycle fix can be aimed at them.
+        /// Called only from the on-demand asset dump, never per frame.
+        /// </summary>
+        private static void LogMeshBreakdown()
+        {
+            Mesh[] meshes = Resources.FindObjectsOfTypeAll<Mesh>();
+            var groups = new Dictionary<string, int>();
+            int unnamed = 0, empty = 0, hidden = 0;
+            for (int i = 0; i < meshes.Length; i++)
+            {
+                string name = "<gone>";
+                int flags = -1, verts = -1;
+                try
+                {
+                    name = meshes[i].name;
+                    flags = (int)meshes[i].hideFlags;
+                    verts = meshes[i].vertexCount;
+                }
+                catch (Exception)
+                {
+                }
+                if (string.IsNullOrEmpty(name)) unnamed++;
+                else name = "'" + name + "'";
+                if (verts == 0) empty++;
+                if ((flags & 52) == 52) hidden++;
+                string size = verts < 0 ? "unknown" : verts == 0 ? "v0" : verts < 100 ? "v<100" : "v>=100";
+                string key = name + " flags=" + flags + " " + size;
+                int count;
+                groups.TryGetValue(key, out count);
+                groups[key] = count + 1;
+            }
+            var top = new List<KeyValuePair<string, int>>(groups);
+            top.Sort((a, b) => b.Value.CompareTo(a.Value));
+            BootLog.Log("[dev] mesh breakdown n=" + meshes.Length + " unnamed=" + unnamed +
+                        " empty=" + empty + " flags52=" + hidden + " groups=" + groups.Count);
+            for (int i = 0; i < top.Count && i < 8; i++)
+                BootLog.Log("[dev] mesh group " + top[i].Key + " n=" + top[i].Value);
         }
 
         private static string Totals()
