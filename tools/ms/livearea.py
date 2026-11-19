@@ -25,11 +25,12 @@ CONTENT_ID = f"IV0000-{TITLE_ID}_00-0123456789ABCDEF"
 # y 86..500. The operator asked for a 360x175 button with top at card y=250 and right edge at x=840,
 # i.e. left=480. With the default origin (background centre = (420,250)) and +y down, that is:
 #   x = 480 + 360/2 - 420 = 240
-#   y = 250 - (250 + 175/2) = -87.5 -> -88
-# Run 64 used y=+88 and the button rendered above the target, confirming that LiveArea's y axis is
-# +up from the card centre for the default `origin=background`. -88 puts the top edge back at 250.
+#   y = 293 - (250 + 175/2) = -44.5 -> -45  (origin='frame', +y up)
+# Runs 64/65 bracketed the answer: y=+88 rendered too high, y=-88 too low, so the reference is the
+# ad0 frame centre (card 420,293) rather than the card centre (420,250). This is also the form
+# LiveAreaDesigner exports. With origin=frame and +y up, y=-45 puts the top edge at card y=250.
 LIVEAREA_STYLE = "ad0"
-BUTTON_X, BUTTON_Y, BUTTON_W, BUTTON_H = 240, -88, 360, 175
+BUTTON_X, BUTTON_Y, BUTTON_W, BUTTON_H = 240, -45, 360, 175
 
 # (width, height, max bytes). Sony's installer (0x8010113D on a bad VPK) requires every LiveArea
 # PNG to be **8-bit indexed** (color type 3, no interlace), and enforces a per-asset byte cap.
@@ -199,7 +200,7 @@ def verify(player: Path) -> list[tuple[str, bool, str]]:
     template = sce / "livearea" / "contents" / "template.xml"
     text = template.read_bytes() if template.is_file() else b""
     want_image = (f"<image x='{BUTTON_X}' y='{BUTTON_Y}' width='{BUTTON_W}' "
-                  f"height='{BUTTON_H}'>button.png</image>").encode()
+                  f"height='{BUTTON_H}' origin='frame'>button.png</image>").encode()
     if (not text.startswith(b"\xef\xbb\xbf") or b"bg0.png" not in text
             or want_image not in text or b"<target>psla:eboot</target>" not in text
             or b"<gate>" in text
