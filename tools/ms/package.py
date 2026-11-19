@@ -27,6 +27,7 @@ SELF_MAGIC = b"SCE\0"
 TRIAL_FLAG_OFFSET = 0x80
 TRIAL_PNG = b"trial.png"
 DEV_MARKER = b"[dev] warp -> "
+GLYPH_LOG_TEXT = b"GetSpriteIDMapForGUID: "
 
 
 def _find_self(player: Path) -> Path | None:
@@ -237,6 +238,12 @@ def verify_player(player: Path) -> list[C.Check]:
         checks.append(C.Check("perf ring compiled in", b"perf: n=" in blob,
                               "found 'perf: n='" if b"perf: n=" in blob
                               else "MISSING - PerfProbe not in the player"))
+        # MS-402: the hot per-call glyph log must never come back. The string literal lives in
+        # IL2CPP's metadata, so its absence is an honest gate rather than a source-code check.
+        glyph_log_absent = GLYPH_LOG_TEXT not in blob
+        checks.append(C.Check("glyph hot log absent", glyph_log_absent,
+                              "no per-call 'GetSpriteIDMapForGUID:' string in metadata"
+                              if glyph_log_absent else "FOUND hot glyph log string"))
         # The port has no Exit item (MS-105 was dropped: every native exit path faulted in
         # Unity's pthread shim). The item is hidden by `code`/`project`, and the bridge that
         # used to back it must not come back: its type lives in global-metadata, so the method

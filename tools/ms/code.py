@@ -174,6 +174,14 @@ def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
             "--method", "tk2dTextMesh::set_color",
             "--call", "tk2dTextMesh::Commit",
         ]),
+        # MS-402: ButtonView::GetSpriteIDMapForGUID logged a freshly allocated string on every
+        # glyph resolve (400-600 calls/s while a prompt is visible). Strip the log prefix and
+        # cache the selected map per controller GUID; the wrapper keeps the original method name,
+        # so the game's single call site in GetSpriteIDMap is untouched.
+        ("glyph-log-off", [
+            "glyph-log-off",
+            "--method", "ButtonView::GetSpriteIDMapForGUID",
+        ]),
         ("rewired-drop", None),  # built below (variable argument list)
     ]
 

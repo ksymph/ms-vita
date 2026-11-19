@@ -115,6 +115,8 @@ internal static class Program
                     return DropMenuItem(args.Skip(1).ToArray());
                 case "replace-int-const":
                     return ReplaceIntConst(args.Skip(1).ToArray());
+                case "glyph-log-off":
+                    return GlyphLogOff(args.Skip(1).ToArray());
                 case "redirect-call":
                     return RedirectCall(args.Skip(1).ToArray());
                 default:
@@ -3356,6 +3358,88 @@ internal static class Program
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
         module.Write(outPath);
         Console.WriteLine($"method-return {spec} -> {(returnType == MetadataType.Void ? "void" : value ?? "null")}");
+        return 0;
+    }
+
+    /// <summary>
+    /// MS-402: remove the hot per-call Debug.Log in ButtonView::GetSpriteIDMapForGUID and cache
+    /// the chosen map per controller GUID. The log prefix is five instructions
+    /// (ldstr/ldarg.1/box/Call Concat/call Debug.Log); removing all five keeps the stack balanced
+    /// because Debug.Log consumes the string and returns void. The original lookup is renamed to
+    /// ...Uncached and a wrapper with the original name does the cache lookup, so the game's single
+    /// call site is unchanged. The cache is lazily allocated on the first call only.
+    /// </summary>
+    private static int GlyphLogOff(string[] args)
+    {
+        if (args.Length < 3)
+        {
+            Console.Error.WriteLine("usage: msrewriter glyph-log-off <in.dll> <out.dll> --method Type::Name");
+            return 1;
+        }
+        string inPath = args[0], outPath = args[1], spec = null;
+        for (int i = 2; i < args.Length; i++)
+        {
+            if (args[i] == "--method") spec = args[++i];
+            else { Console.Error.WriteLine($"glyph-log-off: unknown option {args[i]}"); return 1; }
+        }
+        if (spec == null || !spec.Contains("::"))
+        {
+            Console.Error.WriteLine("glyph-log-off: --method must be Type::Name");
+            return 1;
+        }
+
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+        int split = spec.LastIndexOf("::", StringComparison.Ordinal);
+        var type = module.GetType(spec[..split]);
+        string originalName = spec[(split + 2)..];
+        var method = type?.Methods.FirstOrDefault(m => m.Name == originalName && m.HasBody);
+        if (method == null)
+        {
+            Console.Error.WriteLine($"glyph-log-off: method not found: {spec}");
+            return 1;
+        }
+        if (type.Fields.Any(f => f.Name == "s_GUIDSpriteMapCache"))
+        {
+            Console.Error.WriteLine("glyph-log-off: cache field already present; refusing to apply twice");
+            return 1;
+        }
+
+        var body = method.Body;
+        var ins = body.Instructions;
+        bool IsLogCall(Instruction i) => i.OpCode == OpCodes.Call && i.Operand is MethodReference mr
+            && mr.Name == "Log" && mr.DeclaringType?.FullName == "UnityEngine.Debug";
+        bool IsConcat(Instruction i) => i.OpCode == OpCodes.Call && i.Operand is MethodReference mr
+            && mr.Name == "Concat" && mr.DeclaringType?.FullName == "System.String";
+        if (ins.Count < 6 || ins[0].OpCode != OpCodes.Ldstr
+            || (string)ins[0].Operand != "GetSpriteIDMapForGUID: "
+            || ins[1].OpCode != OpCodes.Ldarg_1
+            || ins[2].OpCode != OpCodes.Box || ins[2].Operand?.ToString() != "System.Guid"
+            || !IsConcat(ins[3]) || !IsLogCall(ins[4]))
+        {
+            Console.Error.WriteLine($"glyph-log-off: {spec} no longer starts with the expected log prefix");
+            return 1;
+        }
+        var prefix = new HashSet<Instruction>(ins.Take(5));
+        foreach (var i in ins)
+        {
+            if (i.Operand is Instruction target && prefix.Contains(target)
+                || i.Operand is Instruction[] targets && targets.Any(prefix.Contains))
+            {
+                Console.Error.WriteLine($"glyph-log-off: a branch targets the log prefix in {spec}");
+                return 1;
+            }
+        }
+        if (body.ExceptionHandlers.Count > 0)
+        {
+            Console.Error.WriteLine($"glyph-log-off: {spec} has exception handlers; refusing to rewrite");
+            return 1;
+        }
+        for (int k = 0; k < 5; k++) ins.RemoveAt(0);
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        Console.WriteLine($"glyph-log-off {spec}: removed the per-call Debug.Log prefix "
+                          + $"({ins.Count} instructions left)");
         return 0;
     }
 }
