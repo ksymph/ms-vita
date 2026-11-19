@@ -21,6 +21,13 @@ STITLE = "Monster Sanctuary"
 TITLE_ID = "MSVT00001"
 CONTENT_ID = f"IV0000-{TITLE_ID}_00-0123456789ABCDEF"
 
+# ATTRIBUTE2 bit 0x0C requests the Vita's enlarged memory mode (+109 MiB). The PC game ships ~80 MB
+# of textures plus HEVAG audio and a few thousand tk2d meshes; runs 68/69/72 crashed in IL2CPP's
+# liveness re-mark loop at 72-73 MB allocated, consistent with a realloc returning null. The old
+# downgrade plan called for +109 MB but Unity 2018.2 cannot set it from PlayerSettings, so patch the
+# SFO at package time. 0x04 = +29 MiB, 0x08 = +77 MiB, 0x0C = +109 MiB.
+ATTRIBUTE2_MEMORY = 0x0C
+
 # ad0 is gate-less: a single liveitem is the launch button. Its frame covers card x 0..840,
 # y 86..500. The operator asked for a 360x175 button with top at card y=250 and right edge at x=840,
 # i.e. left=480. With the default origin (background centre = (420,250)) and +y down, that is:
@@ -113,6 +120,32 @@ def _patch_sfo(path: Path, fields: dict[str, str]) -> None:
 
 
 
+def _patch_sfo_int(path: Path, fields: dict[str, int]) -> None:
+    """Patch 32-bit SFO integers in place (fmt 0x0404); fail if a key is absent."""
+    data = bytearray(path.read_bytes())
+    if data[:4] != b"\x00PSF":
+        raise ValueError(f"{path}: not a param.sfo")
+    key_table, data_table, count = struct.unpack_from("<III", data, 8)
+    changed = []
+    for i in range(count):
+        off = 20 + i * 16
+        key_off, fmt = struct.unpack_from("<HH", data, off)
+        length, max_len, data_off = struct.unpack_from("<III", data, off + 4)
+        name = data[key_table + key_off:data.index(b"\0", key_table + key_off)].decode("ascii", "replace")
+        if name not in fields or fmt != 0x0404:
+            continue
+        if length != 4 or max_len != 4:
+            raise ValueError(f"{name}: expected a 4-byte integer field, got {length}/{max_len}")
+        pos = data_table + data_off
+        struct.pack_into("<I", data, pos, fields[name] & 0xFFFFFFFF)
+        changed.append(f"{name}=0x{fields[name]:02X}")
+    missing = set(fields) - {c.split("=")[0] for c in changed}
+    if missing:
+        raise ValueError(f"param.sfo has no integer fields {sorted(missing)}")
+    path.write_bytes(data)
+    _log("param.sfo: " + ", ".join(changed))
+
+
 def _set_template_style(path: Path, style: str) -> None:
     """Patch only the livearea style attribute; keep the BOM, CRLF and everything else."""
     data = path.read_bytes()
@@ -180,6 +213,7 @@ def apply(player: Path) -> bool:
         "TITLE_ID": TITLE_ID,
         "CONTENT_ID": CONTENT_ID,
     })
+    _patch_sfo_int(sfo, {"ATTRIBUTE2": ATTRIBUTE2_MEMORY})
     return True
 
 
@@ -220,10 +254,13 @@ def verify(player: Path) -> list[tuple[str, bool, str]]:
                       ("TITLE_ID", TITLE_ID), ("CONTENT_ID", CONTENT_ID)):
         if fields.get(key) != want:
             meta_problems.append(f"{key}={fields.get(key)!r}")
+    if fields.get("ATTRIBUTE2") != ATTRIBUTE2_MEMORY:
+        meta_problems.append(f"ATTRIBUTE2=0x{fields.get('ATTRIBUTE2')} (want 0x{ATTRIBUTE2_MEMORY:02X}, +109 MB)")
 
     return [
         ("LiveArea assets", not problems,
          "icon0/pic0/bg0/button + ad0 template correct" if not problems else ", ".join(problems)),
         ("param.sfo metadata", not meta_problems,
-         f"{TITLE_ID}, {TITLE!r}" if not meta_problems else ", ".join(meta_problems)),
+         f"{TITLE_ID}, {TITLE!r}, ATTRIBUTE2=0x{ATTRIBUTE2_MEMORY:02X} (+109 MB)"
+         if not meta_problems else ", ".join(meta_problems)),
     ]
