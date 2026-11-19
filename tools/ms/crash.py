@@ -29,6 +29,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 from bisect import bisect_right
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -177,10 +178,21 @@ class LoadSegment:
     flags: int
 
 
-def read_core(path: Path) -> tuple[dict[str, bytes], list[LoadSegment]]:
+def read_core(path: Path) -> tuple[dict[str, bytes], list[LoadSegment], bool]:
+    """Read a core; return (notes, loads, truncated).
+
+    When the Vita reports "core dump failed" it may leave only the first 16 KB of
+    the gzip stream in a `.psp2dmp.tmp`. gzip.decompress needs the end-of-stream
+    marker, so fall back to a zlib stream that yields the intact prefix.
+    """
     raw = path.read_bytes()
+    truncated = False
     if raw[:2] == b"\x1f\x8b":
-        data = gzip.decompress(raw)
+        try:
+            data = gzip.decompress(raw)
+        except (EOFError, zlib.error):
+            data = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(raw)
+            truncated = True
     else:
         data = raw
     if data[:4] != b"\x7fELF" or data[4] != 1 or data[5] != 1:
@@ -212,7 +224,7 @@ def read_core(path: Path) -> tuple[dict[str, bytes], list[LoadSegment]]:
             loads.append(LoadSegment(p_vaddr, data[p_offset:p_offset + p_filesz], p_flags))
 
     _recover_orphan_notes(data, notes)
-    return notes, loads
+    return notes, loads, truncated
 
 
 # Notes the analysis actually uses. A dump written while the process was dying can lose part of
@@ -243,10 +255,11 @@ def _recover_orphan_notes(data: bytes, notes: dict[str, bytes]) -> None:
             # Sony stores the name size padded up to a 4-byte boundary; accept both forms.
             if namesz < len(marker) or namesz > len(marker) + 4:
                 continue
-            end = i + namesz + descsz
-            if descsz == 0 or end > len(data):
+            if descsz == 0 or i + namesz >= len(data):
                 continue
-            notes[name] = data[i + namesz:end]
+            # A truncated core can cut a note description short. Keep the bytes we have;
+            # parse_threads/parse_stack_usage stop at the first incomplete record.
+            notes[name] = data[i + namesz:i + namesz + descsz]
             break
 
 
@@ -390,15 +403,17 @@ class SymbolTable:
         raw: list[Symbol] = []
         with path.open("r", errors="replace") as fh:
             for line in fh:
-                parts = line.split()
-                if len(parts) < 3 or not re.fullmatch(r"[0-9a-fA-F]{8}", parts[0]):
+                # Keep the rest of the line as the symbol name: C++ names contain spaces
+                # (e.g. `dynamic_array<Il2CppObject*, 4u>*`), so parts[-1] truncates them.
+                parts = line.split(None, 3)
+                if len(parts) < 4 or not re.fullmatch(r"[0-9a-fA-F]{8}", parts[0]):
                     continue
                 try:
                     addr = int(parts[0], 16)
                     size = int(parts[1], 16)
                 except ValueError:
                     continue
-                name = parts[-1]
+                name = parts[3].strip()
                 if name == ".text" and (text_start is None or size > text_end - text_start):
                     # The first .text line is the top-level output section; object-file
                     # .text lines follow with small sizes and must not shrink the range.
@@ -526,7 +541,7 @@ def workspace_root() -> Path:
 
 
 def find_dump(root: Path) -> Path | None:
-    dumps = list((root / "log").glob("*.psp2dmp"))
+    dumps = list(root.glob("log/**/*.psp2dmp")) + list(root.glob("log/**/*.psp2dmp.tmp"))
     return max(dumps, key=lambda p: p.stat().st_mtime) if dumps else None
 
 
@@ -696,6 +711,9 @@ def main() -> int:
     parser.add_argument("--map", help="Il2CppAssemblies.map (default: auto-match the dump)")
     parser.add_argument("--elf", help="ELF for disassembly (default: extract from the matching .suprx)")
     parser.add_argument("--module", default="LIBIL2CPP_PRX", help="module the map belongs to")
+    parser.add_argument("--assume-base", type=lambda s: int(s, 0), metavar="ADDR",
+                        help="for a truncated core with no MODULE_INFO: assume the module's RX "
+                             "base is ADDR (e.g. 0x83b00000); symbol names are then tentative")
     parser.add_argument("--no-symbols", action="store_true", help="skip map/symbol/disassembly")
     parser.add_argument("--no-disasm", action="store_true", help="skip objdump")
     parser.add_argument("--no-stack", action="store_true", help="skip stack scan")
@@ -709,18 +727,35 @@ def main() -> int:
         print(f"error: no dump found (looked in {root / 'log'})", file=sys.stderr)
         return 2
 
-    notes, loads = read_core(dump)
+    notes, loads, truncated = read_core(dump)
     modules = parse_modules(notes["MODULE_INFO"]) if "MODULE_INFO" in notes else []
+    prx: Path | None = None
     threads = parse_threads(notes["THREAD_INFO"], notes.get("THREAD_REG_INFO")) if "THREAD_INFO" in notes else []
     stack_usage = parse_stack_usage(notes.get("STACK_INFO"))
     tty = parse_tty(notes)
 
     print(f"DUMP: {dump}")
     print(f"NOTE: the address in the .psp2dmp filename is not the crash PC; THREAD_REG_INFO has it.")
+    if truncated:
+        print("WARNING: truncated gzip core; salvageable notes kept, but MODULE_INFO/TTY_INFO "
+              "are usually missing")
+    if not modules and threads:
+        print("WARNING: no MODULE_INFO note; addresses are raw unless --assume-base is given")
+        if args.assume_base is not None:
+            maps = list(root.glob("work/**/linkresult_*/Il2CppAssemblies.map"))
+            if maps:
+                chosen = max(maps, key=lambda p: p.stat().st_mtime)
+                prx = chosen.with_name("Il2CppAssemblies.suprx")
+                info = elf_rx_info(prx) if prx.is_file() else None
+                if info:
+                    modules = [Module(0, args.module,
+                                      [Segment(1, SEG_ATTR_RX, args.assume_base, info[0])])]
+                    print(f"WARNING: assumed {args.module} RX base {fmt_hex(args.assume_base)} "
+                          f"(size 0x{info[0]:x}); symbol names are tentative")
     print()
 
-    if not modules or not threads:
-        print("error: dump has no MODULE_INFO/THREAD_INFO notes", file=sys.stderr)
+    if not threads:
+        print("error: dump has no THREAD_INFO note", file=sys.stderr)
         return 1
 
     symbol_module = next((m for m in modules if m.name == args.module), None)
