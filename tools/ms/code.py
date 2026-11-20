@@ -21,6 +21,24 @@ from . import common as C
 
 REWRITER_PROJECT = "tools/rewriter/Rewriter.csproj"
 
+# MS-401: menus that close with `OpeningAnim.Close()` (default `disableGameObject: false`) only
+# tween themselves off-screen; the panel GameObject stays active, and because every panel hangs
+# off the `DontDestroyOnLoad` UIController the first open costs frame time for the rest of the
+# process. Measured on device (run 75, 2026-11-19): Skills, Equipment and Status all lose frame
+# time on first open; MapMenu — the one panel that already passes `true` — does not, and is the
+# control that proves the mechanism. `skillMenu`'s monster-skill screen is the biggest step.
+MENU_CLOSE_PANELS = [
+    ("SkillMenu", "Close"),
+    ("EquipmentMenu", "Close"),
+    ("StatusMenu", "Close"),
+    ("MonsterJournal", "Close"),
+    ("ExpScreen", "Close"),      # post-battle exp screen: the battle step
+    ("OptionsMenu", "Close"),
+    ("DialogueView", "Close"),
+    ("Leaderboard", "Close"),
+    ("OnlineResultScreen", "Close"),
+]
+
 
 def _managed_search_paths() -> list[str]:
     """Host-side folders holding the Unity/PSP2 assemblies the rewriter must resolve.
@@ -194,6 +212,44 @@ def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
             "--method", "MapMenu::Close",
             "--call", "MapMenu::Clear",
         ]),
+        # MS-401: a closed panel must actually deactivate. `UIOpeningAnim.Close(false)` — the
+        # default every menu passes — squashes the panel to zero height and tucks it off screen
+        # but leaves the GameObject active under the DontDestroyOnLoad UIController, so the first
+        # open of Skills (134 objects / 124 renderers), Equipment (192/173), Status (171/158),
+        # the post-battle ExpScreen (76/69) and Options keeps them updating until the app closes.
+        # Pass the `true` MapMenu already uses; `Open()` re-activates the same panel, so reopening
+        # is unchanged. Device evidence: run 75 — Skills/Equipment/Status drop the baseline, the
+        # map (already `true`) does not.
+        ("menu-close-deactivate",
+         ["set-call-bool", "--call", "UIOpeningAnim::Close", "--value", "true"]
+         + [arg for type_name, method_name in MENU_CLOSE_PANELS
+            for arg in ("--method", f"{type_name}::{method_name}")]),
+        # The same lifecycle bug, one level up: a `MenuList` that closes is the screen it lives
+        # on. `MenuList.Awake` guarantees the opening anim's root is the list's own GameObject
+        # (it defaults `RootElement` to `this.gameObject`), so forcing `Close(true)` here
+        # deactivates the panel for every list-driven screen at once — the pause menu, inventory,
+        # equipment, journal, map, team, trade, evolve, name entry and the rest. This is the same
+        # call `MapMenu` and `InventoryMenu` already make explicitly. `Close()` is delayed by
+        # `UIOpeningAnim`'s 0.1 s timer, and `Open()` re-activates the panel and cancels that
+        # timer, so reopening is unchanged. Callers that pass `animate: false` skip the anim
+        # entirely and are not covered (they are listed in the task card for the next pass).
+        ("menu-list-close-deactivate", [
+            "set-call-bool",
+            "--method", "MenuList::Close",
+            "--call", "UIOpeningAnim::Close",
+            "--value", "true",
+        ]),
+        # MS-401, the battle step: `StartCombatMenu` is the pre-combat screen (12 monster
+        # summaries, 429 objects / 353 mesh renderers in the scene). `Open()` activates it and
+        # `Close()` only tweens the VS sprite and each summary off-screen — it never deactivates,
+        # so the first battle leaves ~150-250 renderers active for the rest of the session. (The
+        # post-battle exp/result screens already deactivate themselves.) Appending
+        # `gameObject.SetActive(false)` to `Close()` releases it; `Open()` re-activates and resets
+        # the VS sprite scale, so the next battle is unchanged.
+        ("combat-overlay-deactivate", [
+            "append-deactivate",
+            "--method", "StartCombatMenu::Close",
+        ]),
         ("rewired-drop", None),  # built below (variable argument list)
     ]
 
@@ -272,6 +328,55 @@ def _verify_rewired_surface(out: Path) -> bool:
         return False
     print("[code] Rewired reference surface: 0 unresolved")
     return True
+
+
+def _verify_menu_close_deactivate(out: Path) -> bool:
+    """Fail the stage if any menu-close patch is missing or no longer passes `true`.
+
+    `set-call-bool` already errors when the call site drifts, but a future edit could drop the
+    step itself; read the IL back so the contract is explicit in the build log.
+    """
+    dll = out / "Assembly-CSharp.dll"
+    sites = MENU_CLOSE_PANELS + [("MenuList", "Close")]
+    for type_name, method_name in sites:
+        args = ["dotnet", str(_rewriter_dll()), "il", str(dll), type_name, method_name]
+        cp = C.run_host(args, check=False, timeout=300)
+        text = (cp.stdout or "") + (cp.stderr or "")
+        lines = text.splitlines()
+        ok = False
+        for i, line in enumerate(lines):
+            if i and "UIOpeningAnim::Close" in line and "ldc.i4.1" in lines[i - 1]:
+                ok = True
+                break
+        if not ok:
+            print(f"[code] menu-close-deactivate missing on {type_name}::{method_name}")
+            print(text[-400:])
+            return False
+    print(f"[code] menu-close-deactivate verified: {len(sites)} close paths pass true")
+    return True
+
+
+def _verify_combat_overlay_deactivate(out: Path) -> bool:
+    """`StartCombatMenu::Close` must end with `this.gameObject.SetActive(false)`.
+
+    The method already deactivates children (`WaitForOponnent`, `StartOnlineContainer`), so the
+    check looks for the `this` shape specifically: `ldarg.0; call get_gameObject; ldc.i4.0;
+    callvirt SetActive`.
+    """
+    dll = out / "Assembly-CSharp.dll"
+    args = ["dotnet", str(_rewriter_dll()), "il", str(dll), "StartCombatMenu", "Close"]
+    cp = C.run_host(args, check=False, timeout=300)
+    text = (cp.stdout or "") + (cp.stderr or "")
+    lines = text.splitlines()
+    for i in range(2, len(lines)):
+        if ("Component::get_gameObject" in lines[i - 2]
+                and "ldc.i4.0" in lines[i - 1]
+                and "GameObject::SetActive" in lines[i]):
+            print("[code] combat-overlay-deactivate verified: StartCombatMenu::Close deactivates")
+            return True
+    print("[code] combat-overlay-deactivate missing: StartCombatMenu::Close does not deactivate itself")
+    print(text[-400:])
+    return False
 
 
 def build_rewired_stub() -> Path | None:
@@ -360,6 +465,12 @@ def run(*, force: bool = False) -> bool:
         print("[code] map-cache-clear patch missing: MapMenu::Close does not call MapMenu::Clear")
         return False
     print("[code] map-cache-clear verified: MapMenu::Close calls MapMenu::Clear")
+
+    if not _verify_menu_close_deactivate(out):
+        return False
+
+    if not _verify_combat_overlay_deactivate(out):
+        return False
 
     manifest = {
         "target": C.target_version(),

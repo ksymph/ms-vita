@@ -11,7 +11,7 @@
 //
 // Controls (dev builds only):
 //   L + R + Select        warp to the next packed scene (cycles; wraps)
-//   L + R + Start         dump scene list + particles + asset inventory
+//   L + R + Start         dump scene list + particles + asset inventory + UI census
 //   ux0:data/MonsterSanctuary/warp.txt   first line = a scene name or 1-based index; the dev
 //                                        build warps there once, as soon as the game is playable.
 //                                        Works for any scene in the packed list, without a save.
@@ -32,6 +32,14 @@ namespace MS.Vita
     {
         private const string DataDirectory = "ux0:data/MonsterSanctuary";
         private const int MaxParticleLines = 40;
+
+        /// <summary>Menu panels whose closed state the MS-401 fix changes.</summary>
+        private static readonly string[] MenuPanels =
+        {
+            "Skills", "Equipment", "Status", "MonsterJournal", "ExpScreen", "MapMenu",
+            "OptionsMenu", "MonsterArmy", "Summary", "Main",
+            "StartCombatMenu", "MonsterSelection", "CombatMenu", "ResultScreen", "VictoryScreen",
+        };
 
         private static string[] _scenes;          // scene names, no path, no extension
         private static int _index = -1;
@@ -77,6 +85,7 @@ namespace MS.Vita
                 DumpSceneList();
                 DumpParticles("key L+R+Start");
                 DumpAssets("key L+R+Start");
+                DumpUi("key L+R+Start");
             }
             else if (select)
             {
@@ -130,6 +139,7 @@ namespace MS.Vita
             DumpSceneList();
             DumpParticles("dump.txt");
             DumpAssets("dump.txt");
+            DumpUi("dump.txt");
         }
 
         /// <summary>Called ~2 s after every additively loaded gameplay scene.</summary>
@@ -437,6 +447,99 @@ namespace MS.Vita
             {
                 BootLog.Log("[dev] asset dump failed: " + e.GetType().Name + ": " + e.Message);
             }
+        }
+
+        /// <summary>
+        /// Panel state plus the renderer/particle/camera totals the frame has to service. The
+        /// MS-401 fix deactivates a menu panel when it closes; this is the on-demand proof that
+        /// the panel really is inactive, and it shows what is left alive when frame time does not
+        /// recover. `Renderer.isVisible` is the last rendered frame's state, so it answers "is
+        /// anything still being submitted?" rather than "does an object exist?".
+        /// Called only from the key chord / dump.txt, never per frame, never in a release build.
+        /// </summary>
+        public static void DumpUi(string why)
+        {
+            try
+            {
+                int live = 0, active = 0;
+                var panels = new StringBuilder();
+                var transforms = Resources.FindObjectsOfTypeAll(typeof(Transform));
+                for (int i = 0; i < transforms.Length; i++)
+                {
+                    Transform t = transforms[i] as Transform;
+                    if (t == null) continue;
+                    GameObject go = t.gameObject;
+                    if (go == null || go.hideFlags != HideFlags.None) continue;
+                    if (!go.scene.IsValid()) continue;          // prefab assets, not scene objects
+                    live++;
+                    if (!go.activeInHierarchy) continue;
+                    active++;
+                }
+
+                int rendTotal = 0, rendActive = 0, rendVisible = 0;
+                var renderers = Resources.FindObjectsOfTypeAll(typeof(MeshRenderer));
+                for (int i = 0; i < renderers.Length; i++)
+                {
+                    MeshRenderer r = renderers[i] as MeshRenderer;
+                    if (r == null || r.gameObject == null) continue;
+                    if (r.gameObject.hideFlags != HideFlags.None) continue;
+                    if (!r.gameObject.scene.IsValid()) continue;
+                    rendTotal++;
+                    if (!r.enabled || !r.gameObject.activeInHierarchy) continue;
+                    rendActive++;
+                    if (r.isVisible) rendVisible++;
+                }
+
+                int playing = 0;
+                var particles = Resources.FindObjectsOfTypeAll(typeof(ParticleSystem));
+                for (int i = 0; i < particles.Length; i++)
+                {
+                    ParticleSystem ps = particles[i] as ParticleSystem;
+                    if (ps == null || ps.gameObject == null) continue;
+                    if (ps.gameObject.activeInHierarchy && ps.isPlaying) playing++;
+                }
+
+                int cameras = 0;
+                Camera[] cams = Camera.allCameras;                  // enabled cameras only
+                for (int i = 0; i < cams.Length; i++)
+                {
+                    if (cams[i] != null) cameras++;
+                }
+
+                for (int i = 0; i < MenuPanels.Length; i++)
+                {
+                    GameObject go = FindSceneObject(MenuPanels[i]);
+                    panels.Append(MenuPanels[i]).Append('=')
+                          .Append(go == null ? "absent" : (go.activeInHierarchy ? "1" : "0"))
+                          .Append(' ');
+                }
+
+                BootLog.Log("[dev] ui why='" + why + "' objects=" + live + "/" + active +
+                            " renderers=" + rendTotal + "/" + rendActive + "/" + rendVisible +
+                            " (total/active/visible) particles=" + playing +
+                            " cameras=" + cameras + " panels=" + panels.ToString().TrimEnd());
+            }
+            catch (Exception e)
+            {
+                BootLog.Log("[dev] ui dump failed: " + e.GetType().Name + ": " + e.Message);
+            }
+        }
+
+        /// <summary>First scene GameObject with this name, active or not.</summary>
+        private static GameObject FindSceneObject(string name)
+        {
+            var transforms = Resources.FindObjectsOfTypeAll(typeof(Transform));
+            for (int i = 0; i < transforms.Length; i++)
+            {
+                Transform t = transforms[i] as Transform;
+                if (t == null) continue;
+                GameObject go = t.gameObject;
+                if (go == null || go.name != name) continue;
+                if (go.hideFlags != HideFlags.None) continue;
+                if (!go.scene.IsValid()) continue;
+                return go;
+            }
+            return null;
         }
 
         /// <summary>

@@ -23,6 +23,12 @@
 //   ret-concat <in.dll> <out.dll> --prefix <string> --method Type::Name [--method ...]
 //       Replace each instance `string Method(string)` body with `prefix + arg`. Used to route
 //       SaveGameManager's save paths to the Vita's writable data partition.
+//   set-call-bool <in.dll> <out.dll> --method Type::Name [--method ...] --call Type::Name --value true
+//       Replace the constant boolean argument of a call, e.g. `UIOpeningAnim.Close(false)` ->
+//       `Close(true)`, so a closed menu panel is deactivated instead of left alive off-screen.
+//   append-deactivate <in.dll> <out.dll> --method Type::Name [--method ...]
+//       Append `this.gameObject.SetActive(false)` before the final `ret`. Used for screens that
+//       close by tweening off-screen without ever deactivating (the pre-combat overlay).
 //
 // Exit code 0 on success, 1 on error.
 using System.Text;
@@ -103,6 +109,10 @@ internal static class Program
                     return ReplaceGray(args.Skip(1).ToArray());
                 case "append-call":
                     return AppendCall(args.Skip(1).ToArray());
+                case "set-call-bool":
+                    return SetCallBool(args.Skip(1).ToArray());
+                case "append-deactivate":
+                    return AppendDeactivate(args.Skip(1).ToArray());
                 case "guard":
                     return Guard(args.Skip(1).ToArray());
                 case "method-return":
@@ -2670,6 +2680,252 @@ internal static class Program
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
         module.Write(outPath);
         Console.WriteLine($"append-call {methodSpec} += {callSpec}");
+        return 0;
+    }
+
+    /// <summary>
+    /// Set the boolean argument of one call inside a method body.
+    ///
+    /// A menu closed with `OpeningAnim.Close()` keeps its panel GameObject alive: the default
+    /// `disableGameObject: false` only tweens the panel off-screen. Those panels hang off the
+    /// `DontDestroyOnLoad` `UIController`, so the first open of Skills/Equipment/Status/... keeps
+    /// 76-192 objects updating for the rest of the process (MS-401). `Close(true)` is the call
+    /// MapMenu already makes; here the `ldc.i4.0` immediately before the call becomes
+    /// `ldc.i4.1` (same instruction size, so branch offsets stay valid). The callee is matched
+    /// explicitly, so no other constant in the method can be hit, and the command fails if the
+    /// shape or the call site drifts.
+    ///
+    ///     set-call-bool <in.dll> <out.dll> --method Type::Name [--method ...]
+    ///                   --call Type::Name --value true|false
+    /// </summary>
+    private static int SetCallBool(string[] args)
+    {
+        if (args.Length < 5)
+        {
+            Console.Error.WriteLine("usage: msrewriter set-call-bool <in.dll> <out.dll> "
+                                    + "--method Type::Name [--method ...] "
+                                    + "--call Type::Name --value true|false");
+            return 1;
+        }
+
+        string inPath = args[0], outPath = args[1], callSpec = null;
+        bool value = false;
+        var methodSpecs = new List<string>();
+        for (int i = 2; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--method": methodSpecs.Add(args[++i]); break;
+                case "--call": callSpec = args[++i]; break;
+                case "--value":
+                    string raw = args[++i];
+                    if (!bool.TryParse(raw, out value))
+                    {
+                        Console.Error.WriteLine($"set-call-bool: --value must be true or false, got {raw}");
+                        return 1;
+                    }
+                    break;
+                default:
+                    Console.Error.WriteLine($"set-call-bool: unknown option {args[i]}");
+                    return 1;
+            }
+        }
+        if (methodSpecs.Count == 0 || callSpec == null)
+        {
+            Console.Error.WriteLine("set-call-bool: need at least one --method and --call");
+            return 1;
+        }
+
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+        int callSplit = callSpec.LastIndexOf("::", StringComparison.Ordinal);
+        if (callSplit < 0)
+        {
+            Console.Error.WriteLine($"set-call-bool: expected Type::Method in --call: {callSpec}");
+            return 1;
+        }
+        string callTypeName = callSpec[..callSplit], callName = callSpec[(callSplit + 2)..];
+
+        int patched = 0;
+        foreach (string methodSpec in methodSpecs)
+        {
+            int split = methodSpec.LastIndexOf("::", StringComparison.Ordinal);
+            if (split < 0)
+            {
+                Console.Error.WriteLine($"set-call-bool: expected Type::Method in --method: {methodSpec}");
+                return 1;
+            }
+            var type = module.GetType(methodSpec[..split]);
+            var method = type?.Methods.FirstOrDefault(
+                m => m.Name == methodSpec[(split + 2)..] && m.HasBody);
+            if (method == null)
+            {
+                Console.Error.WriteLine($"set-call-bool: method not found: {methodSpec}");
+                return 1;
+            }
+
+            var calls = method.Body.Instructions
+                .Where(i => (i.OpCode == OpCodes.Call || i.OpCode == OpCodes.Callvirt)
+                            && i.Operand is MethodReference mr
+                            && mr.Name == callName
+                            && mr.DeclaringType.FullName == callTypeName)
+                .ToList();
+            if (calls.Count == 0)
+            {
+                Console.Error.WriteLine(
+                    $"set-call-bool: {methodSpec} does not call {callSpec}");
+                return 1;
+            }
+
+            foreach (var call in calls)
+            {
+                var prev = call.Previous;
+                if (prev == null)
+                {
+                    Console.Error.WriteLine($"set-call-bool: no argument load before {callSpec} in {methodSpec}");
+                    return 1;
+                }
+                if (prev.OpCode == OpCodes.Ldc_I4_0 || prev.OpCode == OpCodes.Ldc_I4_1)
+                {
+                    // 1-byte opcodes: swapping them cannot move any branch target.
+                    prev.OpCode = value ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0;
+                }
+                else if (prev.OpCode == OpCodes.Ldarg_0 || prev.OpCode == OpCodes.Ldarg_1
+                         || prev.OpCode == OpCodes.Ldarg_2 || prev.OpCode == OpCodes.Ldarg_3)
+                {
+                    // The caller forwards its own bool parameter (MenuList::Close passes
+                    // `disableGameObject` straight through). `ldarg.N` and `ldc.i4.N` are both
+                    // one byte, so this is still an in-place swap with no offset change.
+                    prev.OpCode = value ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0;
+                }
+                else if (prev.OpCode == OpCodes.Ldc_I4 && prev.Operand is int n && (n == 0 || n == 1))
+                {
+                    prev.Operand = value ? 1 : 0;
+                }
+                else
+                {
+                    Console.Error.WriteLine(
+                        $"set-call-bool: argument before {callSpec} in {methodSpec} is not a constant "
+                        + $"({prev.OpCode})");
+                    return 1;
+                }
+                patched++;
+            }
+            Console.WriteLine($"set-call-bool {methodSpec}: {callSpec}({(value ? "true" : "false")})");
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        Console.WriteLine($"set-call-bool: {patched} call(s) patched");
+        return 0;
+    }
+
+    /// <summary>
+    /// Append `this.gameObject.SetActive(false)` just before the final `ret` of a method.
+    ///
+    /// For a screen that closes by tweening itself off-screen but never deactivates. The
+    /// pre-combat overlay is the case that matters: `StartCombatMenu.Open()` activates the
+    /// object, `Close()` only tweens the VS sprite and each summary off-screen, so the first
+    /// battle leaves ~150-250 renderers active for the rest of the session (MS-401).
+    ///
+    /// The `Component.get_gameObject` and `GameObject.SetActive` references are taken from the
+    /// module itself (both are used all over the game), so no new assembly reference is needed.
+    ///
+    ///     append-deactivate <in.dll> <out.dll> --method Type::Name [--method ...]
+    /// </summary>
+    private static int AppendDeactivate(string[] args)
+    {
+        if (args.Length < 3)
+        {
+            Console.Error.WriteLine("usage: msrewriter append-deactivate <in.dll> <out.dll> "
+                                    + "--method Type::Name [--method ...]");
+            return 1;
+        }
+
+        string inPath = args[0], outPath = args[1];
+        var methodSpecs = new List<string>();
+        for (int i = 2; i < args.Length; i++)
+        {
+            if (args[i] == "--method") methodSpecs.Add(args[++i]);
+            else
+            {
+                Console.Error.WriteLine($"append-deactivate: unknown option {args[i]}");
+                return 1;
+            }
+        }
+        if (methodSpecs.Count == 0)
+        {
+            Console.Error.WriteLine("append-deactivate: need at least one --method");
+            return 1;
+        }
+
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+
+        MethodReference getGameObject = null, setActive = null;
+        foreach (var type in module.GetTypes())
+        {
+            foreach (var m in type.Methods)
+            {
+                if (!m.HasBody) continue;
+                foreach (var ins in m.Body.Instructions)
+                {
+                    if (ins.Operand is not MethodReference mr) continue;
+                    if (mr.DeclaringType.FullName == "UnityEngine.Component"
+                        && mr.Name == "get_gameObject")
+                    {
+                        getGameObject ??= mr;
+                    }
+                    else if (mr.DeclaringType.FullName == "UnityEngine.GameObject"
+                             && mr.Name == "SetActive" && mr.Parameters.Count == 1)
+                    {
+                        setActive ??= mr;
+                    }
+                }
+            }
+        }
+        if (getGameObject == null || setActive == null)
+        {
+            Console.Error.WriteLine("append-deactivate: could not find "
+                                    + "Component.get_gameObject / GameObject.SetActive in the module");
+            return 1;
+        }
+
+        foreach (string methodSpec in methodSpecs)
+        {
+            int split = methodSpec.LastIndexOf("::", StringComparison.Ordinal);
+            if (split < 0)
+            {
+                Console.Error.WriteLine($"append-deactivate: expected Type::Method: {methodSpec}");
+                return 1;
+            }
+            var type = module.GetType(methodSpec[..split]);
+            var method = type?.Methods.FirstOrDefault(
+                m => m.Name == methodSpec[(split + 2)..] && m.HasBody);
+            if (method == null)
+            {
+                Console.Error.WriteLine($"append-deactivate: method not found: {methodSpec}");
+                return 1;
+            }
+            if (!method.HasThis)
+            {
+                Console.Error.WriteLine($"append-deactivate: {methodSpec} has no `this`");
+                return 1;
+            }
+            var ret = method.Body.Instructions.LastOrDefault(i => i.OpCode == OpCodes.Ret);
+            if (ret == null)
+            {
+                Console.Error.WriteLine($"append-deactivate: {methodSpec} has no ret");
+                return 1;
+            }
+            var il = method.Body.GetILProcessor();
+            il.InsertBefore(ret, Instruction.Create(OpCodes.Ldarg_0));
+            il.InsertBefore(ret, Instruction.Create(OpCodes.Call, getGameObject));
+            il.InsertBefore(ret, Instruction.Create(OpCodes.Ldc_I4_0));
+            il.InsertBefore(ret, Instruction.Create(OpCodes.Callvirt, setActive));
+            Console.WriteLine($"append-deactivate {methodSpec}: gameObject.SetActive(false)");
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
         return 0;
     }
 
