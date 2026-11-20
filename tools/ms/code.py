@@ -182,6 +182,18 @@ def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
             "glyph-log-off",
             "--method", "ButtonView::GetSpriteIDMapForGUID",
         ]),
+        # MS-401: MapMenu.InitMapTiles() instantiates one MinimapTileView per explored map tile
+        # and caches it in persistent MinimapEntry.MinimapTileViews. Each tile has three tk2d
+        # sprites, each with a Mesh flagged DontSave|DontUnloadUnusedAsset (52), so the cache is a
+        # one-way growth of ~750 meshes per large map open and drives the session-long FPS slide.
+        # MapMenu.Clear() destroys the tiles but is never called; append it to Close() so the
+        # cache is released on exit. InitMapTiles checks each entry with UnityEngine.Object's
+        # overloaded == null, so destroyed views are transparently recreated on the next open.
+        ("map-cache-clear", [
+            "append-call",
+            "--method", "MapMenu::Close",
+            "--call", "MapMenu::Clear",
+        ]),
         ("rewired-drop", None),  # built below (variable argument list)
     ]
 
@@ -336,6 +348,18 @@ def run(*, force: bool = False) -> bool:
 
     if not _verify_rewired_surface(out):
         return False
+
+    # MS-401: fail the stage if the map-tile cache cleanup patch is ever dropped. The rewriter's
+    # append-call already errors when MapMenu.Close/Clear go missing, but a future edit could
+    # remove the step itself; this check makes the IL contract explicit.
+    args = ["dotnet", str(_rewriter_dll()), "find-call", str(out / "Assembly-CSharp.dll"),
+            "--method", "MapMenu::Clear"]
+    cp = C.run_host(args, check=False, timeout=300)
+    callers = (cp.stdout or "") + (cp.stderr or "")
+    if "MapMenu::Close" not in callers:
+        print("[code] map-cache-clear patch missing: MapMenu::Close does not call MapMenu::Clear")
+        return False
+    print("[code] map-cache-clear verified: MapMenu::Close calls MapMenu::Clear")
 
     manifest = {
         "target": C.target_version(),
