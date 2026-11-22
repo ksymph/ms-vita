@@ -29,6 +29,13 @@
 //   append-deactivate <in.dll> <out.dll> --method Type::Name [--method ...]
 //       Append `this.gameObject.SetActive(false)` before the final `ret`. Used for screens that
 //       close by tweening off-screen without ever deactivating (the pre-combat overlay).
+//   append-helper-call <in.dll> <out.dll> --method Type::Name --field FieldName
+//                     --helper <helper.dll> --helper-type Namespace.Type --helper-method Name
+//                     [--position start|end]
+//       Insert `Helper.Method(this.FieldName)` at the start (default) or before the final `ret`.
+//       The helper lives in another assembly (MS.Vita.Boot), so its reference is imported with
+//       the target module. Used for MS-202: clear menu preview particles at the start of
+//       UIOpeningAnim.Close and resume them at the end of UIOpeningAnim.Open.
 //
 // Exit code 0 on success, 1 on error.
 using System.Text;
@@ -109,8 +116,14 @@ internal static class Program
                     return ReplaceGray(args.Skip(1).ToArray());
                 case "append-call":
                     return AppendCall(args.Skip(1).ToArray());
+                case "append-helper-call":
+                    return AppendHelperCall(args.Skip(1).ToArray());
                 case "set-call-bool":
                     return SetCallBool(args.Skip(1).ToArray());
+                case "set-call-float":
+                    return SetCallFloat(args.Skip(1).ToArray());
+                case "replace-call-bool":
+                    return ReplaceCallBool(args.Skip(1).ToArray());
                 case "append-deactivate":
                     return AppendDeactivate(args.Skip(1).ToArray());
                 case "guard":
@@ -2684,6 +2697,135 @@ internal static class Program
     }
 
     /// <summary>
+    /// Prepend a call to a static helper in another assembly, passing a field of `this`.
+    ///
+    /// Unlike append-call (which only finds methods in the same module), this imports a
+    /// MethodReference from a second module, so the game assembly can call code in
+    /// MS.Vita.Boot. Used for MS-202: UIOpeningAnim.Close must clear the monster-preview
+    /// particles under its RootElement *before* it starts the close tween. The helper is
+    /// compiled before the game assembly is patched (shim.install runs first in code.py).
+    ///
+    ///     append-helper-call <in.dll> <out.dll> --method Type::Name --field FieldName
+    ///                       --helper <helper.dll> --helper-type Namespace.Type --helper-method Name
+    ///                       [--position start|end]
+    /// </summary>
+    private static int AppendHelperCall(string[] args)
+    {
+        if (args.Length < 4)
+        {
+            Console.Error.WriteLine("usage: msrewriter append-helper-call <in.dll> <out.dll> "
+                + "--method Type::Name --field FieldName --helper <helper.dll> "
+                + "--helper-type Namespace.Type --helper-method Name [--position start|end]");
+            return 1;
+        }
+        string inPath = args[0], outPath = args[1];
+        string methodSpec = null, fieldName = null, helperPath = null, helperType = null, helperMethodName = null;
+        bool atStart = true;
+        bool allRets = false;
+        for (int i = 2; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--method": methodSpec = args[++i]; break;
+                case "--field": fieldName = args[++i]; break;
+                case "--helper": helperPath = args[++i]; break;
+                case "--helper-type": helperType = args[++i]; break;
+                case "--helper-method": helperMethodName = args[++i]; break;
+                case "--position":
+                    string pos = args[++i];
+                    if (pos == "start") atStart = true;
+                    else if (pos == "end") atStart = false;
+                    else if (pos == "all-rets") { atStart = false; allRets = true; }
+                    else { Console.Error.WriteLine($"append-helper-call: --position must be start, end or all-rets, got {pos}"); return 1; }
+                    break;
+                default:
+                    Console.Error.WriteLine($"append-helper-call: unknown option {args[i]}");
+                    return 1;
+            }
+        }
+        if (methodSpec == null || fieldName == null || helperPath == null ||
+            helperType == null || helperMethodName == null)
+        {
+            Console.Error.WriteLine("append-helper-call: need --method, --field, --helper, "
+                + "--helper-type and --helper-method");
+            return 1;
+        }
+
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+        using var helperModule = ModuleDefinition.ReadModule(helperPath, new ReaderParameters { InMemory = true });
+
+        int split = methodSpec.LastIndexOf("::", StringComparison.Ordinal);
+        if (split < 0)
+        {
+            Console.Error.WriteLine($"append-helper-call: bad --method {methodSpec}");
+            return 1;
+        }
+        var type = module.GetType(methodSpec[..split]);
+        var method = type?.Methods.FirstOrDefault(m => m.Name == methodSpec[(split + 2)..] && m.HasBody);
+        if (method == null)
+        {
+            Console.Error.WriteLine($"append-helper-call: method not found {methodSpec}");
+            return 1;
+        }
+
+        var field = type.Fields.FirstOrDefault(f => f.Name == fieldName);
+        if (field == null)
+        {
+            Console.Error.WriteLine($"append-helper-call: field {fieldName} not found on {type.FullName}");
+            return 1;
+        }
+
+        var hType = helperModule.GetType(helperType);
+        var hMethod = hType?.Methods.FirstOrDefault(m => m.Name == helperMethodName && m.IsStatic && m.Parameters.Count == 1);
+        if (hMethod == null)
+        {
+            Console.Error.WriteLine($"append-helper-call: helper not found {helperType}::{helperMethodName}");
+            return 1;
+        }
+
+        var helperRef = module.ImportReference(hMethod);
+        var il = method.Body.GetILProcessor();
+        List<Instruction> anchors;
+        if (atStart)
+        {
+            anchors = new List<Instruction> { method.Body.Instructions[0] };
+        }
+        else if (allRets)
+        {
+            // Insert before *every* return, not just the last one. ScaleBehaviour has two
+            // returns (the num2<1 and num2>=1 branches); "end" would only patch one of them.
+            anchors = method.Body.Instructions.Where(i => i.OpCode == OpCodes.Ret).ToList();
+            if (anchors.Count == 0)
+            {
+                Console.Error.WriteLine($"append-helper-call: {methodSpec} has no ret");
+                return 1;
+            }
+        }
+        else
+        {
+            Instruction anchor = method.Body.Instructions.LastOrDefault(i => i.OpCode == OpCodes.Ret);
+            if (anchor == null)
+            {
+                Console.Error.WriteLine($"append-helper-call: {methodSpec} has no ret");
+                return 1;
+            }
+            anchors = new List<Instruction> { anchor };
+        }
+        foreach (Instruction anchor in anchors)
+        {
+            il.InsertBefore(anchor, Instruction.Create(OpCodes.Ldarg_0));
+            il.InsertBefore(anchor, Instruction.Create(OpCodes.Ldfld, field));
+            il.InsertBefore(anchor, Instruction.Create(OpCodes.Call, helperRef));
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        Console.WriteLine($"append-helper-call {methodSpec} += {helperType}::{helperMethodName}({fieldName})"
+            + (atStart ? "" : allRets ? $" ({anchors.Count} ret(s))" : " (end)"));
+        return 0;
+    }
+
+    /// <summary>
     /// Set the boolean argument of one call inside a method body.
     ///
     /// A menu closed with `OpeningAnim.Close()` keeps its panel GameObject alive: the default
@@ -2816,6 +2958,120 @@ internal static class Program
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
         module.Write(outPath);
         Console.WriteLine($"set-call-bool: {patched} call(s) patched");
+        return 0;
+    }
+
+    /// <summary>
+    /// Set the float argument of one call inside a method body.
+    ///
+    /// `UIOpeningAnim::Close(true)` schedules the panel's deactivation with a 0.1 s Timer on
+    /// the panel's own GameObject. Several screens start a *second* Timer on that same
+    /// GameObject in the very frame they close: ChooseCharacterMenu waits 0.5 s before its
+    /// callback opens name entry, and CostumeMenu waits 1 s / 2 s to apply the new look.
+    /// Unity does not run Update on an inactive GameObject, so deactivating at 0.1 s kills
+    /// those callbacks -- the name-entry keyboard stopped appearing after the menu-close
+    /// deactivation patch (MS-111). Pushing only the deactivation Timer out past the longest
+    /// such callback keeps every close tween at 0.1 s and lets the callbacks fire first.
+    ///
+    /// The float constant is located as the nearest `ldc.r4` before the call, so no other
+    /// float in the method (the two 0.1 s tweens) can be hit. The command fails if the call
+    /// or the constant shape drifts.
+    ///
+    ///     set-call-float <in.dll> <out.dll> --method Type::Name --call Type::Name --value N
+    /// </summary>
+    private static int SetCallFloat(string[] args)
+    {
+        if (args.Length < 4)
+        {
+            Console.Error.WriteLine(
+                "usage: msrewriter set-call-float <in.dll> <out.dll> "
+                + "--method Type::Name --call Type::Name --value N");
+            return 1;
+        }
+        string inPath = args[0], outPath = args[1], methodSpec = null, callSpec = null;
+        float value = 0f;
+        for (int i = 2; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--method": methodSpec = args[++i]; break;
+                case "--call": callSpec = args[++i]; break;
+                case "--value":
+                    if (!float.TryParse(args[++i],
+                            System.Globalization.NumberStyles.Float,
+                            System.Globalization.CultureInfo.InvariantCulture, out value))
+                    {
+                        Console.Error.WriteLine($"set-call-float: bad --value '{args[i]}'");
+                        return 1;
+                    }
+                    break;
+                default:
+                    Console.Error.WriteLine($"set-call-float: unknown option {args[i]}");
+                    return 1;
+            }
+        }
+        if (methodSpec == null || callSpec == null)
+        {
+            Console.Error.WriteLine("set-call-float: need --method and --call");
+            return 1;
+        }
+        int callSplit = callSpec.LastIndexOf("::", StringComparison.Ordinal);
+        int methodSplit = methodSpec.LastIndexOf("::", StringComparison.Ordinal);
+        if (callSplit < 0 || methodSplit < 0)
+        {
+            Console.Error.WriteLine("set-call-float: expected Type::Method in --call and --method");
+            return 1;
+        }
+        string callTypeName = callSpec[..callSplit], callName = callSpec[(callSplit + 2)..];
+        string typeName = methodSpec[..methodSplit], methodName = methodSpec[(methodSplit + 2)..];
+
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+        var type = module.GetType(typeName);
+        var method = type?.Methods.FirstOrDefault(m => m.Name == methodName && m.HasBody);
+        if (method == null)
+        {
+            Console.Error.WriteLine($"set-call-float: method not found: {methodSpec}");
+            return 1;
+        }
+        var calls = method.Body.Instructions
+            .Where(i => (i.OpCode == OpCodes.Call || i.OpCode == OpCodes.Callvirt)
+                        && i.Operand is MethodReference mr
+                        && mr.Name == callName
+                        && mr.DeclaringType.FullName == callTypeName)
+            .ToList();
+        if (calls.Count == 0)
+        {
+            Console.Error.WriteLine($"set-call-float: {methodSpec} does not call {callSpec}");
+            return 1;
+        }
+
+        int patched = 0;
+        foreach (var call in calls)
+        {
+            Instruction floatIns = null;
+            // Walk back through this call's argument pushes only; the delegate construction
+            // (ldarg/ldftn/newobj) and the trailing bool load carry no float, so the nearest
+            // ldc.r4 is the argument we want. Stop at a prior call/ret so a different
+            // statement's constant can never be picked up.
+            for (var p = call.Previous; p != null; p = p.Previous)
+            {
+                if (p.OpCode == OpCodes.Ldc_R4) { floatIns = p; break; }
+                if (p.OpCode == OpCodes.Call || p.OpCode == OpCodes.Callvirt
+                    || p.OpCode == OpCodes.Ret) break;
+            }
+            if (floatIns == null || !(floatIns.Operand is float))
+            {
+                Console.Error.WriteLine(
+                    $"set-call-float: no float argument before {callSpec} in {methodSpec}");
+                return 1;
+            }
+            floatIns.Operand = value;
+            patched++;
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        Console.WriteLine($"set-call-float {methodSpec}: {callSpec} -> {value} ({patched} site(s))");
         return 0;
     }
 
@@ -3410,6 +3666,114 @@ internal static class Program
     ///     redirect-call <in> <out> [--method Type::Name] --call Type::Name
     ///                   --to Type::Name [--helper MS.Vita.Boot.dll]
     /// </summary>
+    /// <summary>
+    ///     replace-call-bool &lt;in.dll&gt; &lt;out.dll&gt; --call Type::Name --value true|false
+    ///                       [--method Type::Name ...]
+    ///     Replace a call returning bool with a constant. Used to force Application.isFocused
+    ///     true in the menu-input methods: on PSP2 the property returns false, so
+    ///     InputController.Update and MouseEventHandler.Update drop every mouse/touch click while
+    ///     PlayerController (world movement) and MapMenu (edge-scroll) keep working.
+    /// </summary>
+    private static int ReplaceCallBool(string[] args)
+    {
+        if (args.Length < 4)
+        {
+            Console.Error.WriteLine("usage: msrewriter replace-call-bool <in.dll> <out.dll> "
+                                    + "--call Type::Name --value true|false [--method Type::Name ...]");
+            return 1;
+        }
+        string inPath = args[0], outPath = args[1], callSpec = null;
+        bool value = false;
+        var methodSpecs = new List<string>();
+        for (int i = 2; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--call": callSpec = args[++i]; break;
+                case "--method": methodSpecs.Add(args[++i]); break;
+                case "--value":
+                    string raw = args[++i];
+                    if (raw != "true" && raw != "false")
+                    {
+                        Console.Error.WriteLine($"replace-call-bool: --value must be true or false, got {raw}");
+                        return 1;
+                    }
+                    value = raw == "true";
+                    break;
+                default:
+                    Console.Error.WriteLine($"replace-call-bool: unknown option {args[i]}");
+                    return 1;
+            }
+        }
+        if (callSpec == null)
+        {
+            Console.Error.WriteLine("replace-call-bool: need --call");
+            return 1;
+        }
+        int split = callSpec.LastIndexOf("::", StringComparison.Ordinal);
+        if (split < 0)
+        {
+            Console.Error.WriteLine($"replace-call-bool: expected Type::Method in --call: {callSpec}");
+            return 1;
+        }
+        string callTypeName = callSpec[..split], callName = callSpec[(split + 2)..];
+
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+        int sites = 0;
+        foreach (var type in module.GetTypes())
+        {
+            foreach (var method in type.Methods)
+            {
+                if (!method.HasBody) continue;
+                if (methodSpecs.Count > 0)
+                {
+                    string fullName = $"{type.FullName}::{method.Name}";
+                    if (!methodSpecs.Contains(fullName)) continue;
+                }
+                var il = method.Body.GetILProcessor();
+                foreach (var instruction in method.Body.Instructions.ToList())
+                {
+                    if (instruction.OpCode != OpCodes.Call && instruction.OpCode != OpCodes.Callvirt) continue;
+                    if (instruction.Operand is not MethodReference target) continue;
+                    if (target.Name != callName) continue;
+                    if (target.DeclaringType.Name != callTypeName &&
+                        target.DeclaringType.FullName != callTypeName) continue;
+                    il.Replace(instruction, Instruction.Create(value ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0));
+                    sites++;
+                    Console.WriteLine($"replace-call-bool {type.FullName}::{method.Name}: "
+                                      + $"{callSpec} -> {(value ? "true" : "false")}");
+                }
+            }
+        }
+        if (sites == 0)
+        {
+            Console.Error.WriteLine($"replace-call-bool: no call to {callSpec} found");
+            return 1;
+        }
+        if (methodSpecs.Count > 0)
+        {
+            foreach (string spec in methodSpecs)
+            {
+                int s = spec.LastIndexOf("::", StringComparison.Ordinal);
+                string typeName = s < 0 ? spec : spec[..s];
+                string methodName = s < 0 ? "" : spec[(s + 2)..];
+                bool found = false;
+                foreach (var type in module.GetTypes())
+                {
+                    if (type.FullName != typeName) continue;
+                    foreach (var method in type.Methods)
+                        if (method.Name == methodName) { found = true; break; }
+                }
+                if (!found) Console.Error.WriteLine($"replace-call-bool: warning: method not found: {spec}");
+            }
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        Console.WriteLine($"replace-call-bool: {sites} site(s) {callSpec} -> {(value ? "true" : "false")}");
+        return 0;
+    }
+
     private static int RedirectCall(string[] args)
     {
         if (args.Length < 6)

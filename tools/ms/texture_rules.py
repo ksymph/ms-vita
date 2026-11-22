@@ -12,8 +12,9 @@ PVRTC test packed 51 × DXT5 + 19 × RGBA32, while ``GetAutomaticFormat("PSP2")`
 An explicit ``PVRTC_RGBA4`` override is accepted by the importer but converted to DXT5 by the
 player build, so **only uncompressed formats survive**. RGBA4444 (format 13) also survives and
 halves the bytes; it is used for the large sprite/monster atlases, which the device pass showed
-render correctly. Backgrounds stay RGBA32 because native 2048² RGBA4444 backgrounds rendered
-black and intermittently hung the additive MainMenu load.
+render correctly. Backgrounds are RGBA32 at native 2048: the 1024 downscale produced visible
+panel seams, and native 2048 RGBA4444 backgrounds rendered black and intermittently hung the
+additive MainMenu load. Device-verified in run 93 (`MS-203`).
 
 The override is written as an explicit ``buildTarget: PSP2`` entry so the choice does not depend
 on the editor's "automatic" table again; the existing ``DefaultTexturePlatform`` entry is kept for
@@ -25,6 +26,8 @@ from __future__ import annotations
 import re
 import struct
 from pathlib import Path
+
+from .splash_rules import CAP as SPLASH_CAP, RESOURCE as SPLASH_RESOURCE
 
 # TextureImporterFormat.RGBA32 / RGBA4444 and TextureImporterCompression.Uncompressed, as
 # written into a .meta. PVRTC/ETC2 are deliberately not used: the PSP2 player build converts
@@ -76,12 +79,14 @@ def _detail_size() -> int:
         return 2048
 
 
-# Background sheets are the exception: native 2048 RGBA4444 backgrounds rendered black and
-# intermittently hung the additive MainMenu load. They stay RGBA32 at 1024.
+# Background sheets: RGBA32 at native 2048. The 1024 downscale left visible seams between
+# panels (the sprite UVs are authored at 2048 with 0-2 px gutters, so a 2x resample puts wrong
+# edge texels at every panel boundary). Native 2048 RGBA4444 rendered black and intermittently
+# hung the additive MainMenu, so the fix is full size in the proven 32-bit format (run 93).
 _BACKGROUND_TEXTURES = {"atlas0_2.png", "atlas0_8.png", "atlas0_20.png"}
-# Splash-only art. The engine draws these before the first scene; the POC does not need them
-# at detail resolution, and the Unity splash bug is tracked separately.
-_SPLASH_TEXTURES = {"MoiRaiLogo.png", "T17 Logo New.png", "LegalLines.png"}
+# Splash-only art. `splash_rules.py` composes the 960x544 side-by-side sheet for MS-101; the cap
+# must be >= the panel width so Unity cannot shrink it back to the generic 512 floor.
+_SPLASH_TEXTURES = {SPLASH_RESOURCE + ".png"}
 # Text/UI and the protagonist keep 32-bit color: 4-bit alpha/color is visible on font edges and
 # the always-on-screen character, and these sheets are small (2 MB or less at native size).
 _RGBA32_KEEP = {"atlas0_12.png", "atlas0_23.png"}
@@ -117,17 +122,20 @@ def _format_map() -> dict[str, tuple[int, int, int | None]]:
 
 
 def _background_size() -> int:
-    """Background sheets are their own case: RGBA32 and at most 1024.
+    """Background sheets are RGBA32 at their native 2048.
 
-    The native 2048 RGBA4444 experiment made the title/game backgrounds render black and
-    intermittently hung the MainMenu load (runs 31/33), while the RGBA32 512 background from the
-    earlier build was visible. 1024 RGBA32 is 2x the old detail and stays in a proven format.
+    The 1024 RGBA32 downscale showed visible seams between background panels: the tk2d sprite
+    rectangles are authored in 2048-texel UVs with 0-2 px gutters, so downscaling leaves wrong
+    edge texels that the Point-filtered pixel camera draws as hard lines. Native 2048 RGBA32 is
+    the proven fix (run 93, two cold boots, no black backgrounds or hang). Do not switch these
+    sheets to RGBA4444: native 2048 RGBA4444 rendered black and intermittently hung the additive
+    MainMenu (runs 31/33).
     """
     import os
     try:
-        return int(os.environ.get("MS_TEXTURE_MAX_BACKGROUND", "1024") or 1024)
+        return int(os.environ.get("MS_TEXTURE_MAX_BACKGROUND", "2048") or 2048)
     except ValueError:
-        return 1024
+        return 2048
 
 
 def _detail_min() -> int:
@@ -145,7 +153,7 @@ def _format_for(png_name: str) -> tuple[int, int, int | None]:
         return override
     base = _max_size()
     if png_name in _SPLASH_TEXTURES:
-        return RGBA32, UNCOMPRESSED, base
+        return RGBA32, UNCOMPRESSED, SPLASH_CAP
     if png_name in _BACKGROUND_TEXTURES:
         return RGBA32, UNCOMPRESSED, max(base, _background_size())
     if png_name.startswith("atlas0"):

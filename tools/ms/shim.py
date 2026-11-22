@@ -69,6 +69,8 @@ def reference_args() -> list[str]:
         tools / "UnityEngine.ImageConversionModule.dll",
         # AudioSource lives here; the boot sink drives the BGM volume directly because the
         # PSP2 backend ignores AudioMixer.SetFloat.
+        # GUI.DrawTexture lives here; the managed full-frame boot splash (MS-101) needs it.
+        tools / "UnityEngine.IMGUIModule.dll",
         tools / "UnityEngine.AudioModule.dll",
         # ParticleSystem lives here; the dev-only particle dump (MS-002) needs the type.
         tools / "UnityEngine.ParticleSystemModule.dll",

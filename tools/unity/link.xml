@@ -10,4 +10,7 @@
 <linker>
   <assembly fullname="MS.Vita.Boot" preserve="all" />
   <assembly fullname="Rewired_Core" preserve="all" />
+  <!-- MS-110: QrPopup has no serialized reference (it installs itself through
+       [RuntimeInitializeOnLoadMethod]), so the linker must not drop the loose script. -->
+  <assembly fullname="Assembly-CSharp" preserve="all" />
 </linker>

@@ -26,7 +26,12 @@ namespace Rewired
         //   D-pad: Up 8, Right 9, Down 10, Left 11   (also a hat on Axis6/Axis7)
         //   Left stick:  X = Axis1 (right +), Y = Axis2 (down +)
         //   Right stick: X = Axis4 (right +), Y = Axis5 (down +)
-        //   Front/rear touch: no events through UnityEngine.Input in this build.
+        //   Front touch (run 84): moves Input.mousePosition, but the PSP2 backend does NOT drive
+        //   Input.GetMouseButton or the "MouseAxis1/2" movement axes from it. The game reads the
+        //   Rewired mouse surface, so touch could move the cursor but never hover or click.
+        //   SamplePointer() therefore synthesizes MouseLeftButton from Input.touchCount and
+        //   MouseHorizontal/Vertical from the Input.mousePosition delta. The game's position math
+        //   (Utils.CalculateRelativeMousePos) still reads Input.mousePosition directly.
         private static readonly string[] ActionNames =
         {
             "Confirm", "Cancel", "Jump", "Interact", "Menu",
@@ -58,6 +63,14 @@ namespace Rewired
 
         private static int _lastFrame = -1;
         private static bool _initialised;
+        // Pointer bridge state (front touch -> Rewired mouse surface), updated once per frame.
+        private static Vector3 _lastPointer;
+        private static bool _havePointer;
+        private static float _pointerDx;
+        private static float _pointerDy;
+        private static int _lastTouchCount = -1;
+        private static bool _lastPointerDown;
+        private static float _nextPointerLog;
         private static readonly bool[] ButtonWasDown = new bool[20];
         private static float _nextAxisLog;
         // The project's InputManager defines Joy1Axis1..29; the D-pad is nowhere in buttons
@@ -79,6 +92,18 @@ namespace Rewired
                 }
             }
             catch (Exception e) { Log("GetJoystickNames failed: " + e.GetType().Name); }
+
+            // Front touch is standard UnityEngine.Input on PSP2 (PSVitaInput only adds the rear
+            // pad). Ask Unity to mirror touch onto the mouse as well, then verify what the backend
+            // actually reports; the synthesis below is independent of this setting.
+            try { Input.simulateMouseWithTouches = true; } catch (Exception) { }
+            try
+            {
+                Log("pointer: touchSupported=" + Input.touchSupported
+                    + " mousePresent=" + Input.mousePresent
+                    + " simulateMouseWithTouches=" + Input.simulateMouseWithTouches);
+            }
+            catch (Exception e) { Log("pointer probe failed: " + e.GetType().Name); }
         }
 
         /// <summary>Value of an action in this frame: axis range for sticks, 1/0 for buttons.</summary>
@@ -249,9 +274,20 @@ namespace Rewired
         private static float Sample(string action)
         {
             if (action == "Horizontal" || action == "Vertical") return DirectionValue(action);
-            if (action == "MouseHorizontal") return MouseAxis("MouseAxis1");
-            if (action == "MouseVertical") return MouseAxis("MouseAxis2");
-            if (action == "MouseLeftButton") return SafeMouseButton(0) ? 1f : 0f;
+            // Prefer the synthesized pointer delta; fall back to the platform mouse axis if the
+            // backend does report it (a real mouse or simulateMouseWithTouches doing the work).
+            if (action == "MouseHorizontal")
+            {
+                float dx = _pointerDx;
+                return dx != 0f ? dx : MouseAxis("MouseAxis1");
+            }
+            if (action == "MouseVertical")
+            {
+                float dy = _pointerDy;
+                return dy != 0f ? dy : MouseAxis("MouseAxis2");
+            }
+            if (action == "MouseLeftButton")
+                return (TouchHeld(0) || SafeMouseButton(0)) ? 1f : 0f;
 
             if (Array.IndexOf(ActionNames, action) < 0)
             {
@@ -361,6 +397,7 @@ namespace Rewired
             _lastFrame = frame;
 
             InputMapper.PumpEvents();
+            SamplePointer();
 
             // Rotate the per-action cache: current becomes previous, next frame refills it.
             var recycled = Previous;
@@ -416,6 +453,97 @@ namespace Rewired
         {
             try { return Input.GetMouseButton(button); }
             catch (Exception) { return false; }
+        }
+
+        private static bool CursorVisible()
+        {
+            try { return Cursor.visible; }
+            catch (Exception) { return false; }
+        }
+
+        private static string TouchPositionText()
+        {
+            try
+            {
+                if (Input.touchCount > 0)
+                {
+                    Touch touch = Input.GetTouch(0);
+                    return touch.position.x.ToString("0") + "," + touch.position.y.ToString("0")
+                           + "/" + touch.phase;
+                }
+            }
+            catch (Exception) { }
+            return "-";
+        }
+
+        /// <summary>
+        /// Track the front touch's position and button state once per frame. The backend updates
+        /// Input.mousePosition from the touch panel but not the mouse button/axes, so this is the
+        /// only reliable source for hover and tap.
+        /// </summary>
+        private static void SamplePointer()
+        {
+            Vector3 pos = Input.mousePosition;
+            if (_havePointer)
+            {
+                _pointerDx = pos.x - _lastPointer.x;
+                _pointerDy = pos.y - _lastPointer.y;
+            }
+            _lastPointer = pos;
+            _havePointer = true;
+
+            int count = SafeTouchCount();
+            bool down = TouchHeld(0);
+            bool mouseDown = SafeMouseButton(0);
+
+            // The PSP2 player's simulated-mouse passthrough appears to run only while a valid
+            // cursor is visible (the all-transparent cursor in run 84 disabled it entirely). The
+            // cursor texture is a single pixel, so keeping the flag on during a touch is invisible
+            // and keeps the engine feeding Input.mousePosition. Pad input still clears the flag
+            // afterwards, so the game's edge-scroll mode stays correct when the finger is away.
+            if (count > 0 || mouseDown)
+            {
+                try { if (!Cursor.visible) Cursor.visible = true; }
+                catch (Exception) { }
+            }
+
+            bool changed = count != _lastTouchCount || down != _lastPointerDown;
+            bool moved = Math.Abs(_pointerDx) + Math.Abs(_pointerDy) > 1f;
+            float now = Time.realtimeSinceStartup;
+            if (changed || (moved && now >= _nextPointerLog))
+            {
+                Log("pointer: touchCount=" + count + " down=" + (down ? 1 : 0)
+                    + " pos=" + pos.x.ToString("0") + "," + pos.y.ToString("0")
+                    + " delta=" + _pointerDx.ToString("0") + "," + _pointerDy.ToString("0")
+                    + " touch=" + TouchPositionText()
+                    + " mouseButton=" + (mouseDown ? 1 : 0)
+                    + " axis=" + MouseAxis("MouseAxis1").ToString("0.00")
+                    + "," + MouseAxis("MouseAxis2").ToString("0.00")
+                    + " visible=" + (CursorVisible() ? 1 : 0));
+                _lastTouchCount = count;
+                _lastPointerDown = down;
+                _nextPointerLog = now + 0.5f;
+            }
+        }
+
+        private static int SafeTouchCount()
+        {
+            try { return Input.touchCount; }
+            catch (Exception) { return 0; }
+        }
+
+        private static bool TouchHeld(int index)
+        {
+            try
+            {
+                if (Input.touchCount > index)
+                {
+                    Touch touch = Input.GetTouch(index);
+                    return touch.phase != TouchPhase.Ended && touch.phase != TouchPhase.Canceled;
+                }
+            }
+            catch (Exception) { }
+            return false;
         }
 
         private static readonly HashSet<string> Logged = new HashSet<string>(StringComparer.Ordinal);

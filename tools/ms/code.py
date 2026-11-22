@@ -239,6 +239,50 @@ def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
             "--call", "UIOpeningAnim::Close",
             "--value", "true",
         ]),
+        # MS-111: the deactivation above is scheduled by `UIOpeningAnim.Close(true)` with a
+        # 0.1 s Timer on the closing panel's own GameObject. Several screens start a second
+        # Timer on that same GameObject in the same frame they close: ChooseCharacterMenu
+        # waits 0.5 s before its callback opens the name-entry keyboard, and CostumeMenu
+        # waits 1 s / 2 s to apply a new look. Update() never runs on an inactive GameObject,
+        # so deactivating at 0.1 s killed those callbacks and the keyboard window stopped
+        # appearing (reported after run 74, before run 83). Push only the deactivation Timer
+        # past the longest such callback; the 0.1 s close tweens are untouched. `Open()`
+        # destroys the pending Timer, so reopening a screen inside the window is unchanged.
+        ("close-deactivate-delay", [
+            "set-call-float",
+            "--method", "UIOpeningAnim::Close",
+            "--call", "Timer::StartTimer",
+            "--value", "2.6",
+        ]),
+        # MS-202: a menu that closes leaves its monster-preview particle systems playing.
+        # They are Local-space children of the preview sprite, so the close tween (scale y->0,
+        # slide 100 units left) flattens them into a bright streak at mid-screen that keeps
+        # emitting until the panel is deactivated at 2.6 s (or forever on overlays that are
+        # never deactivated — the familiar-selection case). Device dump: run 90 lines 128-152
+        # show 24 SaveGameSlot preview systems `sim=Local playing=True active=True` after the
+        # save menu closed. Stop+clear them at the start of every UIOpeningAnim.Close, before the
+        # tween, and Play them again at the end of UIOpeningAnim.Open (a stopped ParticleSystem
+        # does not restart by itself when its GameObject is re-enabled — run 91 shipped the close
+        # half alone and the previews went permanently silent). Neither half deactivates anything;
+        # MonsterVisuals.Init still owns which previews exist. Follower/world effects are never
+        # under a menu panel and are untouched.
+        ("particle-clear", [
+            "append-helper-call",
+            "--method", "UIOpeningAnim::Close",
+            "--field", "RootElement",
+            "--helper", str(out / "MS.Vita.Boot.dll"),
+            "--helper-type", "MS.Vita.VfxCleanup",
+            "--helper-method", "ClearMenuParticles",
+        ]),
+        ("particle-resume", [
+            "append-helper-call",
+            "--method", "UIOpeningAnim::Open",
+            "--field", "RootElement",
+            "--helper", str(out / "MS.Vita.Boot.dll"),
+            "--helper-type", "MS.Vita.VfxCleanup",
+            "--helper-method", "ResumeMenuParticles",
+            "--position", "end",
+        ]),
         # MS-401, the battle step: `StartCombatMenu` is the pre-combat screen (12 monster
         # summaries, 429 objects / 353 mesh renderers in the scene). `Open()` activates it and
         # `Close()` only tweens the VS sprite and each summary off-screen — it never deactivates,
@@ -249,6 +293,19 @@ def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
         ("combat-overlay-deactivate", [
             "append-deactivate",
             "--method", "StartCombatMenu::Close",
+        ]),
+        # MS-112 was dropped 2026-11-22: the authored 960x540 composite on the 960x544 panel is
+        # accepted (a fractional rescale would resample every pixel). No composite-fit patch.
+        # MS-107: Application.isFocused reads false on PSP2. InputController.Update returns
+        # immediately on it, so mouse/touch hover and clicks never run inside menus, while
+        # PlayerController (world movement) and MapMenu (edge-scroll) do not check it and keep
+        # working. Force it true at the two menu-input sites.
+        ("menu-focus", [
+            "replace-call-bool",
+            "--call", "UnityEngine.Application::get_isFocused",
+            "--value", "true",
+            "--method", "InputController::Update",
+            "--method", "MouseEventHandler::Update",
         ]),
         ("rewired-drop", None),  # built below (variable argument list)
     ]
@@ -353,6 +410,56 @@ def _verify_menu_close_deactivate(out: Path) -> bool:
             print(text[-400:])
             return False
     print(f"[code] menu-close-deactivate verified: {len(sites)} close paths pass true")
+    return True
+
+
+def _verify_close_deactivate_delay(out: Path) -> bool:
+    """`UIOpeningAnim::Close` must schedule deactivation after 2.6 s, not 0.1 s.
+
+    `set-call-float` errors if the call/constant drifts, but a future edit could drop the step;
+    read the IL back so the MS-111 contract (screens with their own close Timer live long
+    enough to fire it) is explicit in the build log. The two 0.1 s close tweens are untouched.
+    """
+    dll = out / "Assembly-CSharp.dll"
+    args = ["dotnet", str(_rewriter_dll()), "il", str(dll), "UIOpeningAnim", "Close"]
+    cp = C.run_host(args, check=False, timeout=300)
+    lines = ((cp.stdout or "") + (cp.stderr or "")).splitlines()
+    for i, line in enumerate(lines):
+        if "Timer::StartTimer" not in line:
+            continue
+        for prev in reversed(lines[:i]):
+            if "ldc.r4" in prev:
+                if "2.6" in prev:
+                    print("[code] close-deactivate-delay verified: deactivation at 2.6 s")
+                    return True
+                print(f"[code] close-deactivate-delay wrong value: {prev.strip()}")
+                print("\n".join(lines[max(0, i - 8):i + 2]))
+                return False
+    print("[code] close-deactivate-delay missing: UIOpeningAnim::Close has no Timer::StartTimer")
+    print("\n".join(lines[-10:]))
+    return False
+
+
+def _verify_particle_clear(out: Path) -> bool:
+    """The MS-202 pair must be present: Close clears, Open resumes.
+
+    `append-helper-call` errors if the method/field/helper drift, but a future edit could drop a
+    step; read the IL back so the contract is explicit in the build log. Both halves are required:
+    Close alone leaves the previews stopped forever (run 91).
+    """
+    dll = out / "Assembly-CSharp.dll"
+    for type_name, method_name, helper in (
+        ("UIOpeningAnim", "Close", "ClearMenuParticles"),
+        ("UIOpeningAnim", "Open", "ResumeMenuParticles"),
+    ):
+        args = ["dotnet", str(_rewriter_dll()), "il", str(dll), type_name, method_name]
+        cp = C.run_host(args, check=False, timeout=300)
+        text = (cp.stdout or "") + (cp.stderr or "")
+        if helper not in text:
+            print(f"[code] particle patch missing: {type_name}::{method_name} does not call {helper}")
+            print(text[-400:])
+            return False
+    print("[code] particle-clear verified: Close clears, Open resumes menu particles")
     return True
 
 
@@ -467,6 +574,12 @@ def run(*, force: bool = False) -> bool:
     print("[code] map-cache-clear verified: MapMenu::Close calls MapMenu::Clear")
 
     if not _verify_menu_close_deactivate(out):
+        return False
+
+    if not _verify_close_deactivate_delay(out):
+        return False
+
+    if not _verify_particle_clear(out):
         return False
 
     if not _verify_combat_overlay_deactivate(out):

@@ -26,7 +26,7 @@ GAME_VERSION = "2.2.2.1"
 # Single source of truth for the label, the package gate and the LiveArea/version note:
 # bump it here and record the bump in docs/build-process.md ("Port version"). The PC
 # version above is deliberately left untouched — its own footer stays bottom-right.
-PORT_VERSION = "0.5"
+PORT_VERSION = "1.0"
 
 GAME_STEAM_APPID = "814370"
 GAME_STEAM_BUILDID = "24389781"

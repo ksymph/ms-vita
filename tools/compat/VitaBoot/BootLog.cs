@@ -84,6 +84,7 @@ namespace MS.Vita
                 banner.AppendLine("system     : " + SystemInfo.systemMemorySize + " MB, " + SystemInfo.processorType);
                 banner.AppendLine("graphics   : " + SystemInfo.graphicsDeviceName + " (" + SystemInfo.graphicsDeviceVersion + ")");
                 banner.AppendLine("screen     : " + Screen.width + "x" + Screen.height + " @" + Screen.currentResolution.refreshRate);
+                banner.AppendLine("focused    : " + Application.isFocused);
                 banner.AppendLine("resolutions: " + ResolutionList());
                 banner.AppendLine("persistent : " + Application.persistentDataPath);
                 banner.AppendLine("data path  : " + Application.dataPath);
@@ -729,9 +730,28 @@ namespace MS.Vita
                     Material material = final.sharedMaterial;
                     Color color = material == null ? Color.magenta : material.color;
                     Vector3 scale = final.transform.localScale;
+                    Vector3 local = final.transform.localPosition;
                     text.Append(" final=a").Append(color.a.ToString("0.00"))
                         .Append(",r").Append(color.r.ToString("0.00"))
-                        .Append(",s").Append(scale.x.ToString("0.00"));
+                        .Append(",s").Append(scale.x.ToString("0.00"))
+                        .Append(" fp=").Append(local.x.ToString("0.000000"))
+                        .Append(" fs=").Append(scale.x.ToString("0.000000")).Append("x")
+                        .Append(scale.y.ToString("0.000000"));
+                    Camera finalCam = final.transform.parent == null
+                        ? null : final.transform.parent.GetComponent<Camera>();
+                    if (finalCam != null)
+                    {
+                        Rect pixelRect = finalCam.pixelRect;
+                        Matrix4x4 projection = finalCam.projectionMatrix;
+                        text.Append(" px=").Append(pixelRect.x.ToString("0.0")).Append(",")
+                            .Append(pixelRect.y.ToString("0.0")).Append(",")
+                            .Append(pixelRect.width.ToString("0.0")).Append(",")
+                            .Append(pixelRect.height.ToString("0.0"))
+                            .Append(" proj=").Append(projection.m00.ToString("0.0000")).Append(",")
+                            .Append(projection.m03.ToString("0.0000")).Append(",")
+                            .Append(projection.m11.ToString("0.0000")).Append(",")
+                            .Append(projection.m13.ToString("0.0000"));
+                    }
                 }
 
                 var target = type.GetField("SecondRenderTexture", AnyMember)?.GetValue(camera)

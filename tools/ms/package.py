@@ -21,7 +21,7 @@ import struct
 import zipfile
 from pathlib import Path
 
-from . import common as C, glyph_rules, livearea
+from . import common as C, cursor_rules, glyph_rules, livearea, qr_rules, splash_rules
 
 SELF_MAGIC = b"SCE\0"
 TRIAL_FLAG_OFFSET = 0x80
@@ -213,6 +213,20 @@ def verify_player(player: Path) -> list[C.Check]:
                           f"MainScene reads ms-vita {C.PORT_VERSION}" if footer_ok
                           else f"MISSING or stale - expected ms-vita {C.PORT_VERSION}"))
 
+    # MS-101: the splash sheets must be full-frame, or the PSP2 renderer draws them small in
+    # the lower-left again. The built project is the honest place to check (level/texture data).
+    splash_ok, splash_detail = splash_rules.verify(C.project_dir())
+    checks.append(C.Check("full-screen boot splash", splash_ok, splash_detail))
+
+    # MS-107: the default cursor is drawn under the finger; it must ship transparent.
+    cursor_ok, cursor_detail = cursor_rules.verify(C.project_dir())
+    checks.append(C.Check("on-screen cursor hidden", cursor_ok, cursor_detail))
+
+    # MS-110: the five social QR sheets must be generated, Point-filtered, and the popup script
+    # installed. A missing texture would make the popup draw nothing at runtime.
+    qr_ok, qr_detail = qr_rules.verify(C.project_dir())
+    checks.append(C.Check("social QR sheets", qr_ok, qr_detail))
+
     # MS-106: every supplied glyph PNG must be reflected in the built sprite collection.
     for name, ok, detail in glyph_rules.verify(C.project_dir()):
         checks.append(C.Check(name, ok, detail))
@@ -233,11 +247,33 @@ def verify_player(player: Path) -> list[C.Check]:
         checks.append(C.Check("Rewired shim compiled in", b"shim initialised" in blob,
                               "found 'shim initialised'" if b"shim initialised" in blob
                               else "MISSING - Rewired_Core shim not in the player"))
+        # MS-107: front touch moves Input.mousePosition but not the mouse button/axes; without the
+        # bridge the cursor moves and taps do nothing. The diagnostic string is a stable marker.
+        checks.append(C.Check("touch->mouse bridge compiled in", b"pointer: touchCount=" in blob,
+                              "found 'pointer: touchCount='" if b"pointer: touchCount=" in blob
+                              else "MISSING - touch bridge not in the player"))
+        # MS-101: the managed full-frame splash lives in MS.Vita.Boot; without it the engine splash
+        # would be disabled with nothing replacing it, so this is a hard gate.
+        checks.append(C.Check("managed splash compiled in", b"[boot] splash: done" in blob,
+                              "found '[boot] splash: done'" if b"[boot] splash: done" in blob
+                              else "MISSING - SplashOverlay not in the player"))
+        # MS-110: the social popup is a loose script; its build log line proves Assembly-CSharp
+        # made it into the player and the linker kept the class.
+        checks.append(C.Check("social QR popup compiled in", b"[qr] popup built" in blob,
+                              "found '[qr] popup built'" if b"[qr] popup built" in blob
+                              else "MISSING - QrPopup not in the player"))
         # The frame-time ring is expected in every build (MS-002): the perf line is the evidence
         # the performance gate depends on, so its absence is a regression, not a style choice.
         checks.append(C.Check("perf ring compiled in", b"perf: n=" in blob,
                               "found 'perf: n='" if b"perf: n=" in blob
                               else "MISSING - PerfProbe not in the player"))
+        # MS-112 was dropped 2026-11-22: the authored framing has no composite-fit gate.
+        # MS-202: menu-preview particles are cleared on close and resumed on open. Both helper
+        # names are in IL2CPP metadata, so this catches a rebuilt player that lost either patch.
+        particle_pair = b"ClearMenuParticles" in blob and b"ResumeMenuParticles" in blob
+        checks.append(C.Check("menu particle clear compiled in", particle_pair,
+                              "found ClearMenuParticles + ResumeMenuParticles" if particle_pair
+                              else "MISSING - VfxCleanup pair not in the player"))
         # MS-402: the hot per-call glyph log must never come back. The string literal lives in
         # IL2CPP's metadata, so its absence is an honest gate rather than a source-code check.
         glyph_log_absent = GLYPH_LOG_TEXT not in blob

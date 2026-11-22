@@ -14,7 +14,7 @@ from . import code as code_mod
 from . import common as C
 from . import doctor as doctor_mod
 from . import package as package_mod
-from . import audio_rules, glyph_rules, platform_setup, rip as rip_mod, scene_coverage, scene_rules, shader_rules, sprite_color_rules, texture_rules, yaml_rules
+from . import audio_rules, cursor_rules, glyph_rules, platform_setup, qr_rules, rip as rip_mod, scene_coverage, scene_rules, shader_rules, splash_rules, sprite_color_rules, texture_rules, yaml_rules
 
 STAGES = ("rip", "code", "link", "project", "build", "package")
 
@@ -191,7 +191,7 @@ def stage_project(**_) -> bool:
     link_src = C.repo_root() / "tools" / "unity" / "link.xml"
     link_dst = out / "Assets" / "link.xml"
     shutil.copy2(link_src, link_dst)
-    _log("project", f"installed {link_dst.relative_to(out)} (preserves MS.Vita.Boot, Rewired_Core)")
+    _log("project", f"installed {link_dst.relative_to(out)} (preserves MS.Vita.Boot, Rewired_Core, Assembly-CSharp)")
 
     # Unity YAML: quoting fixes AssetRipper's unquoted ' #' scalars, which Unity's reader would
     # truncate at the comment marker (duplicate loca key -> GameController.Awake throws).
@@ -210,6 +210,27 @@ def stage_project(**_) -> bool:
     # definition is kept consistent with them. No art supplied is a valid no-op.
     if not glyph_rules.apply(out):
         _log("project", "glyph art injection failed; refusing to ship an inconsistent UI atlas")
+        return False
+
+    # Boot splash (MS-101): recompose the three logo sheets into full-frame 960x544 art so the
+    # PSP2 splash renderer cannot draw them small in the lower-left. Must run before texture
+    # rules, which read the final PNG sizes when writing the PSP2 import caps.
+    if not splash_rules.apply(out):
+        _log("project", "splash rule failed; refusing to ship the small lower-left logos")
+        return False
+
+    # Cursor (MS-107): the shipped default cursor is drawn under the finger on the touchscreen.
+    # Make the texture transparent; leave Cursor.visible alone because the game uses it as a mode
+    # flag for touch edge-scrolling.
+    if not cursor_rules.apply(out):
+        _log("project", "cursor rule failed; the on-screen cursor would remain visible")
+        return False
+
+    # Social links (MS-110): render the five QR codes from qr-art/ into Resources and install the
+    # popup behaviour as a loose script. Must run before texture rules so the generated PNGs get
+    # their PSP2 format caps.
+    if not qr_rules.apply(out):
+        _log("project", "QR rule failed; refusing to ship a social popup without its codes")
         return False
 
     # Texture rules: Unity resolves "automatic" to BC7 for PSP2, which the Vita cannot sample,

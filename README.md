@@ -2,13 +2,14 @@
 
 A port of the owned PC build of **Monster Sanctuary 2.2.2.1** (Unity 2018.4.30f1, Mono) to the
 **PlayStation Vita** using Unity’s PS Vita build support. The VPK boots on retail hardware, renders
-the title and gameplay, accepts Vita input, plays HEVAG audio, round-trips saves/options, and passes
-an 8-minute soak.
+the title and gameplay, accepts Vita input, plays HEVAG audio, and round-trips saves/options. All
+**524 scenes** are packed.
 
-The project is moving from the proof of concept to **1.0**: all game scenes, console-complete
-UI/input/touch/LiveArea, presentation fixes, and stable performance/memory. The plan and release
-gate are in [`../docs/roadmap.md`](../docs/roadmap.md); current state in
-[`../docs/status.md`](../docs/status.md).
+The port is at **1.0 release-candidate** status: console-complete UI/input/touch/LiveArea, accepted
+presentation fixes, and stable memory (an 8-minute soak has passed; the 15-minute release soak is
+the remaining gate). Work is frozen at the 2026-11-22 scope decision — only final verification and
+packaging remain. The plan and release gate are in [`../docs/roadmap.md`](../docs/roadmap.md);
+current state in [`../docs/status.md`](../docs/status.md).
 
 ## Documentation
 
@@ -23,6 +24,7 @@ this package):
 - [`../docs/port-rules.md`](../docs/port-rules.md) — the patch catalogue
 - [`../docs/testing.md`](../docs/testing.md) — device-run protocol and regression suite
 - [`../docs/blueprint.md`](../docs/blueprint.md) — generalizable Unity → PS Vita playbook
+- [`../docs/release-cleanup.md`](../docs/release-cleanup.md) — release candidate identity and the cleanup checklist
 
 ## Layout
 
@@ -41,11 +43,13 @@ tools/ms/
   shader_rules.py        # install authored shaders, remap built-ins
   audio_rules.py         # HEVAG import overrides, preload/streaming
   scene_rules.py         # dropped components, asset→scene cycles
+  qr_rules.py            # social-link QR art → scaled Resources textures + popup script
   shim.py                # build the Rewired shim and the boot log sink
   package.py             # .self -> eboot.bin (trial flag) -> VPK
 tools/rewriter/          # Mono.Cecil tool: rename/stub/drop/guard/method ops/resolve
 tools/compat/            # RewiredShim (Rewired_Core replacement), VitaBoot (log sink)
 tools/unity/BuildPSP2.cs # editor-side PSP2 build entry point (C# 4)
+tools/unity/QrPopup.cs   # social QR popup (loose script, MS-110)
 ```
 
 Generated output lives **outside** this repo, in the staging workspace: `work/` (rips,
@@ -83,11 +87,13 @@ packing scenes. Progress comes from `artifacts/unity-build-status.txt`; set
 `MS_BUILD_LOG_FILTER=1` for phase lines, or `MS_LOG_FILE=...` for the raw log.
 
 Environment overrides: `MS_GAME`, `MS_WORKSPACE`, `MS_WINE_PREFIX`, `MS_TARGET`, `MS_WORK`,
-`MS_BUILDS`, `MS_ARTIFACTS`, `MS_SCENE_LIMIT` (unset = the seven `_POC_SCENES`; `0` = all 524),
-`MS_SCRIPTING_BACKEND` (`IL2CPP` is supported), `MS_TEXTURE_MAX` (512),
-`MS_TEXTURE_MAX_DETAIL` (2048), `MS_TEXTURE_MAX_BACKGROUND` (1024), `MS_AUDIO_STREAM_KB` (512),
-`MS_LOG_FILE`, `MS_BUILD_LOG_FILTER`, `MS_DEV_BUILD`, `MS_GUARD_INIT`, `MS_GUARD_COMPONENTS`.
-The full table is in [`../docs/build-process.md`](../docs/build-process.md#9-environment-variables-and-knobs).
+`MS_BUILDS`, `MS_ARTIFACTS`, `MS_SCENE_MODE` (`poc` = 7 scenes, `all` = 524, `list` = generated
+coverage list — use `list` for release builds), `MS_SCENE_REGIONS`, `MS_SCENE_LIMIT` (experiments
+only), `MS_SCRIPTING_BACKEND` (`IL2CPP` is the only supported backend), `MS_TEXTURE_MAX` (512),
+`MS_TEXTURE_MAX_DETAIL` (2048), `MS_TEXTURE_MAX_BACKGROUND` (2048), `MS_AUDIO_STREAM_KB` (512),
+`MS_LOG_FILE`, `MS_BUILD_LOG_FILTER`, `MS_DEV_BUILD`, `MS_DEV_DIAG`, `MS_GUARD_INIT`,
+`MS_GUARD_COMPONENTS`. The full table is in
+[`../docs/build-process.md`](../docs/build-process.md#9-environment-variables-and-knobs).
 
 ## Licences
 
