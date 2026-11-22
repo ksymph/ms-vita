@@ -1,0 +1,137 @@
+#!/bin/bash
+# One-command release build: an owned PC game folder -> a distributable VPK.
+#
+# The script owns the whole chain (preflight -> setup -> rip -> code -> project -> build ->
+# package) so a builder does not have to know the stages, env vars or the detached-build rule.
+# It NEVER writes inside the game folder and NEVER downloads or installs anything.
+#
+# Prerequisites (one-time, not redistributable — see docs/build-process.md §2):
+#   - an owned copy of Monster Sanctuary 2.2.2.1 (Steam)
+#   - AssetRipper 2.0.0 Free (MS_ASSETRIPPER overrides its location)
+#   - a prepared Wine prefix with Unity 2018.2.19f1 + PSP2 module, Sony SDK 3.570 and
+#     Publishing Tools (MS_WINE_PREFIX overrides its location)
+#   - ~20 GiB free disk
+#
+# Usage:
+#   ./build-vpk.sh [GAME_DIR] [OUTPUT_VPK]
+#   MS_ASSETRIPPER=/path/to/AssetRipper.GUI.Free ./build-vpk.sh /games/Monster\ Sanctuary ./ms.vpk
+#   ./build-vpk.sh --reuse-rip            # skip the AssetRipper export if the rip exists
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$0")" && pwd)"
+WS="${MS_WORKSPACE:-$(dirname "$REPO")}"
+
+usage() {
+  sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+  exit 0
+}
+
+GAME=""
+OUT=""
+REUSE_RIP=0
+DRY_RUN=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage ;;
+    --reuse-rip) REUSE_RIP=1; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    --) shift; GAME="${GAME:-${1:-}}"; [ $# -gt 0 ] && shift; OUT="${OUT:-${1:-}}"; [ $# -gt 0 ] && shift ;;
+    -*) echo "unknown option: $1 (try --help)" >&2; exit 2 ;;
+    *) if [ -z "$GAME" ]; then GAME="$1"; elif [ -z "$OUT" ]; then OUT="$1"; else echo "too many arguments (try --help)" >&2; exit 2; fi; shift ;;
+  esac
+done
+
+# Ask common.py for paths so this script has no second copy of the pinned layout.
+py() { python3 -c "import sys; sys.path.insert(0, sys.argv[1]); from ms import common as C; print($1)" "$REPO/tools"; }
+
+GAME="${GAME:-${MS_GAME:-$WS/Monster Sanctuary}}"
+if [ ! -d "$GAME/Monster Sanctuary_Data" ]; then
+  echo "error: not an owned Monster Sanctuary PC folder (no Monster Sanctuary_Data): $GAME" >&2
+  echo "       pass the folder as the first argument or set MS_GAME" >&2
+  exit 1
+fi
+GAME="$(cd "$GAME" && pwd)"
+
+if [ -z "$OUT" ]; then
+  OUT="$WS/builds/ms-2018.2.19f1-vita-$(py 'C.PORT_VERSION').vpk"
+fi
+OUT="$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$OUT")"
+
+# The game folder is read-only input. Refuse layouts that would write into it.
+for p in "$OUT" "${MS_WORK:-$WS/work}" "${MS_BUILDS:-$WS/builds}" "${MS_ARTIFACTS:-$WS/artifacts}"; do
+  case "$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$p")" in
+    "$GAME"|"$GAME"/*) echo "error: generated output would land inside the game folder: $p" >&2; exit 1 ;;
+  esac
+done
+mkdir -p "$(dirname "$OUT")"
+
+export MS_GAME="$GAME"
+export MS_WORKSPACE="$WS"
+export MS_SCENE_MODE=list            # the generated 524-scene coverage list = release build
+export MS_SCRIPTING_BACKEND=IL2CPP   # the only supported backend
+
+run_stage() {
+  echo
+  echo "==================== $1 ===================="
+  if [ "$DRY_RUN" -eq 1 ]; then echo "[dry-run] python3 $REPO/build.py $*"; return 0; fi
+  python3 "$REPO/build.py" "$@"
+}
+
+run_stage setup          # idempotent Wine stubs; refuses to create a missing prefix
+run_stage preflight      # environment checks that do not need a rip yet
+if [ "$REUSE_RIP" -eq 1 ] && [ -d "$(py 'C.rip_project_dir()')" ]; then
+  echo "==================== rip (reused) ===================="
+else
+  run_stage rip
+fi
+run_stage code           # Cecil IL patches + shims + manifest
+run_stage project        # assemble the Unity project, preserve Library/ cache, apply asset rules
+
+echo
+echo "==================== build (IL2CPP, PSP2) ===================="
+if [ "$DRY_RUN" -eq 1 ]; then
+  echo "[dry-run] host build via tools/build-host.sh or build.py build"
+elif [ -f /.flatpak-info ]; then
+  # Agent sandbox: a plain `build.py build` would be reaped with the shell. Start it detached
+  # on the host through the wrapper and follow the status file until it finishes.
+  "$REPO/tools/build-host.sh"
+  STATUS="$WS/artifacts/unity-build-status.txt"
+  DEADLINE=$((SECONDS + 3600))
+  LAST=""
+  while :; do
+    if [ -f "$STATUS" ]; then
+      DONE="$(grep -m1 'done exitCode=' "$STATUS" || true)"
+      NOW="$(tail -n 1 "$STATUS")"
+      if [ "$NOW" != "$LAST" ]; then echo "  $NOW"; LAST="$NOW"; fi
+      if [ -n "$DONE" ]; then
+        case "$DONE" in
+          *"exitCode=0"*) break ;;
+          *) echo "error: Unity build failed ($DONE)" >&2; exit 1 ;;
+        esac
+      fi
+    fi
+    if [ "$SECONDS" -ge "$DEADLINE" ]; then
+      echo "error: build timed out after 60 min; see $STATUS and artifacts/unity-build-runner.stdout" >&2
+      exit 1
+    fi
+    sleep 10
+  done
+else
+  python3 "$REPO/build.py" build    # synchronous on a real host
+fi
+
+run_stage package
+
+CANON="$(py 'C.vpk_path()')"
+if [ "$DRY_RUN" -eq 1 ]; then
+  echo "[dry-run] cp $CANON $OUT"
+  echo "[dry-run] print size and sha256"
+  exit 0
+fi
+cp "$CANON" "$OUT"
+echo
+echo "==================== done ===================="
+echo "VPK:    $OUT"
+echo "size:   $(stat -c '%s' "$OUT") B"
+echo "sha256: $(sha256sum "$OUT" | cut -d' ' -f1)"
+echo "Install with VitaShell FTP (1337) or vitacompanion (1338); see docs/testing.md."

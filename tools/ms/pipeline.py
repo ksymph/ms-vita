@@ -48,6 +48,15 @@ def stage_doctor(**_) -> bool:
     return doctor_mod.run()
 
 
+def stage_preflight(**_) -> bool:
+    """Environment checks for a first build, before the rip exists.
+
+    ``doctor`` also verifies the exported rip, which a fresh checkout does not have yet;
+    `build-vpk.sh` runs this stage first and the full `doctor` after the rip stage.
+    """
+    return doctor_mod.run(include_rip=False)
+
+
 def stage_setup(**_) -> bool:
     return platform_setup.run()
 
@@ -432,6 +441,7 @@ def stage_package(**_) -> bool:
 
 DISPATCH = {
     "doctor": stage_doctor,
+    "preflight": stage_preflight,
     "setup": stage_setup,
     "rip": stage_rip,
     "code": stage_code,

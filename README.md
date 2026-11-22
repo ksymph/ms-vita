@@ -68,6 +68,10 @@ Inside the OpenCode Flatpak sandbox, host commands are relayed automatically wit
 ## Usage
 
 ```bash
+./build-vpk.sh                   # one command: owned game folder -> packaged VPK (+ size/sha256)
+./build-vpk.sh --dry-run         # show the resolved plan without running anything
+
+# Or run the stages by hand:
 python3 build.py doctor          # verify game, Wine prefix, SDK, stubs, HEVAG encoder, disk
 python3 build.py setup           # (re)inject the Wine stubs, idempotently
 python3 build.py rip             # AssetRipper export at TargetVersion=2018.2.19f1
@@ -94,6 +98,18 @@ only), `MS_SCRIPTING_BACKEND` (`IL2CPP` is the only supported backend), `MS_TEXT
 `MS_LOG_FILE`, `MS_BUILD_LOG_FILTER`, `MS_DEV_BUILD`, `MS_DEV_DIAG`, `MS_GUARD_INIT`,
 `MS_GUARD_COMPONENTS`. The full table is in
 [`../docs/build-process.md`](../docs/build-process.md#9-environment-variables-and-knobs).
+
+## Distribution
+
+`build-vpk.sh` is the one-command build: it takes an owned game folder and produces a versioned VPK
+in `builds/`, with all IL/asset/packaging rules applied. It never writes inside the game folder or
+downloads anything. See [`../docs/build-process.md`](../docs/build-process.md#one-command-build-for-distribution-build-vpksh)
+for the exact prerequisites and stage order.
+
+A VPK contains the game's data, and the Unity PSP2 module and Sony SDK are licensed, so end users
+must supply their own game copy and a prepared build host; they cannot build a VPK from the script
+alone. Distribute the finished VPK to players, and this repository (pipeline + original art) to
+other builders. Never commit or redistribute game data, SDK files, rips, players or VPKs.
 
 ## Licences
 

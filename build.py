@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Monster Sanctuary -> PS Vita POC pipeline.
 
-    uv run build.py doctor
-    uv run build.py setup
-    uv run build.py rip
-    uv run build.py project
-    uv run build.py build
-    uv run build.py package
-    uv run build.py all
+    python3 build.py doctor          # full environment check (needs an existing rip)
+    python3 build.py preflight       # same checks minus the rip, for a first build
+    python3 build.py setup
+    python3 build.py rip
+    python3 build.py code
+    python3 build.py project
+    python3 build.py build           # prefer tools/build-host.sh when calling from a sandbox
+    python3 build.py package
+    python3 build.py all             # setup -> preflight -> rip -> code -> project -> build -> package
+
+For the one-command flow see `build-vpk.sh` (docs/build-process.md §3).
 
 Environment overrides (all optional):
     MS_GAME         game folder           (default: <workspace>/Monster Sanctuary)
@@ -55,7 +59,7 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["MS_SCRIPTING_BACKEND"] = args.backend
 
     if args.stage == "all":
-        for stage in ("setup", "rip", "project", "build", "package"):
+        for stage in ("setup", "preflight", "rip", "code", "project", "build", "package"):
             print(f"\n=== {stage} ===")
             if not pipeline.run(stage, force=args.force):
                 print(f"\nstage {stage} failed")
