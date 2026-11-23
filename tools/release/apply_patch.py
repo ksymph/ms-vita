@@ -481,9 +481,14 @@ def apply(patch_path: Path, game: Path, out_zip: Path, *, progress: bool = True)
         try:
             writer.zip.close()
         except Exception:
-            pass
+            # A full disk makes close() fail too; detach the handle so ZipFile.__del__ does
+            # not retry at interpreter shutdown and print a second, confusing traceback.
+            writer.zip.fp = None
         if partial.exists():
-            partial.unlink()
+            try:
+                partial.unlink()
+            except OSError:
+                pass
         raise
 
     if idx != len(target):
