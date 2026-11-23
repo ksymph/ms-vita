@@ -464,6 +464,10 @@ Steps
    Copy the folder as-is. "Media" is the name the game looks for; renaming it or
    moving its contents makes the game fail to start.
 
+   Copying 1,115 files over USB is slow. If you prefer one transfer, zip the
+   MSVT00001 folder *itself* (not the files inside it) on the PC and extract that
+   zip on the Vita with VitaShell into ux0:app/ - the result is the same tree.
+
 3. Launch the game.
 
 Troubleshooting
