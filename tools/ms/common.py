@@ -326,8 +326,12 @@ def vpk_path() -> Path:
 
 
 def shell_vpk_path() -> Path:
-    """Release VPK: same app, no ``Media/`` - the data arrives from the patch bundle."""
-    return builds_dir() / f"ms-{target_version()}-vita-shell.vpk"
+    """Release VPK: same app, no ``Media/`` - the data arrives from the patch bundle.
+
+    Named for humans: ``msvita-<port version>.vpk`` is what a player downloads and installs.
+    The self-contained ``ms-<target>-vita.vpk`` stays the builder/device artifact.
+    """
+    return builds_dir() / f"msvita-{PORT_VERSION}.vpk"
 
 
 def patch_dir() -> Path:

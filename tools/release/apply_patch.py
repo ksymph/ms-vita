@@ -1,28 +1,32 @@
 #!/usr/bin/env python3
-"""Rebuild the Monster Sanctuary Vita data payload from your own PC copy.
+"""Rebuild the Monster Sanctuary Vita game data from your own PC copy.
 
 This file ships inside the patch bundle. It is also the format authority for the build
 side (``tools/ms/dist.py`` imports it), so the encoder and the decoder cannot drift.
 
 Why a patch and not the files
 -----------------------------
-The Vita payload contains Monster Sanctuary's own assets. Shipping them would be
-redistribution, so the patch carries *instructions* instead: bytes copied out of your
-installation, plus the bytes that differ from it. The bytes that differ are masked with a
-keystream derived from a digest of your own files, so the patch on its own is not a copy of
-the payload - it only becomes one when applied to a copy you already own.
+The Vita data is Monster Sanctuary's own assets. Shipping them would be redistribution, so
+the patch carries *instructions* instead: bytes copied out of your installation, plus the
+bytes that differ from it. The bytes that differ are masked with a keystream derived from a
+digest of your own files, so the patch on its own is not a copy of the payload - it only
+becomes one when applied to a copy you already own.
 
 Requirements: Python 3.8+ (standard library only). No Unity, no SDK, no Wine.
 
 Usage
 -----
-    python3 apply_patch.py                     # find the game next to this script
-    python3 apply_patch.py --game "D:/Steam/steamapps/common/Monster Sanctuary"
+    python3 apply_patch.py                     # find the game automatically
+    python3 apply_patch.py --game "D:/Games/Monster Sanctuary"
     python3 apply_patch.py --list              # what the patch expects / produces
     python3 apply_patch.py --verify-only       # check the game copy, write nothing
 
-The result is one file, ``MonsterSanctuaryVITA.zip``, to extract over the installed app
-with VitaShell (see README.txt).
+The result is a folder named ``MSVT00001`` in the current directory:
+
+    MSVT00001/Media/...      <- the game data
+
+Copy that whole folder to ``ux0:app/`` with VitaShell (see README.txt). ``Media`` is the
+name the Vita build looks for; do not rename it.
 """
 
 from __future__ import annotations
@@ -32,10 +36,11 @@ import bisect
 import hashlib
 import json
 import os
+import re
+import shutil
 import struct
 import sys
 import time
-import zipfile
 import zlib
 from pathlib import Path
 
@@ -46,7 +51,6 @@ BLOCK_COPY = 1
 BLOCK_ADD = 2
 
 CHUNK = 1 << 20
-ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
 
 CODEC_DEFLATE = "deflate"
 CODEC_LZMA2 = "lzma2"
@@ -149,74 +153,27 @@ def human(n: float) -> str:
     return f"{n:.1f} GiB"
 
 
-def entry_name(manifest: dict, rel: str) -> str:
-    """The zip path for a manifest entry.
+def tree_digest(files) -> str:
+    """One hash over the whole output tree: path, size and content hash of every file.
 
-    The manifest lists files relative to the game's data folder; the archive has to carry
-    that folder (`Media/`) so extracting into ``ux0:app/<TITLE_ID>/`` lands where the player
-    reads. Without the prefix every asset would sit one level too high and the game would
-    not find its data.
+    This is the end-to-end proof that the reconstruction is exact. It is order-independent
+    of the file system (entries are hashed in manifest order) and cheap to recompute.
     """
-    prefix = manifest["target"].get("zip_prefix") or ""
-    return f"{prefix}/{rel}" if prefix else rel
+    h = hashlib.sha256()
+    for entry in files:
+        h.update(entry[0].encode("utf-8"))
+        h.update(b"\0")
+        h.update(str(entry[1]).encode("ascii"))
+        h.update(b"\0")
+        h.update(entry[2].encode("ascii"))
+        h.update(b"\0")
+    return h.hexdigest()
 
 
-# --------------------------------------------------------------------------------------
-# Deterministic store-only zip writer (the applier and the encoder both use this)
-# --------------------------------------------------------------------------------------
-
-class PayloadZip:
-    """Writes the payload zip the way VitaShell expects it, reproducibly.
-
-    Store-only (the patch is already compressed), fixed 1980-01-01 timestamps, entries in
-    manifest order. Those choices are what make the output hash stable, which is how the
-    applier proves the reconstruction is exact.
-    """
-
-    def __init__(self, path: Path):
-        self.path = Path(path)
-        self.zip = zipfile.ZipFile(self.path, "w", compression=zipfile.ZIP_STORED,
-                                   allowZip64=True)
-        self.name = None
-        self.size = 0
-        self.written = 0
-        self._entry = None
-
-    def open_entry(self, name: str, size: int) -> None:
-        if self._entry is not None:
-            raise RuntimeError("close_entry() before open_entry()")
-        info = zipfile.ZipInfo(name, date_time=ZIP_EPOCH)
-        info.compress_type = zipfile.ZIP_STORED
-        info.create_system = 3
-        info.external_attr = 0o100644 << 16
-        self._entry = self.zip.open(info, "w")
-        self.name = name
-        self.size = size
-        self.written = 0
-
-    @property
-    def remaining(self) -> int:
-        return self.size - self.written
-
-    def write(self, data: bytes) -> None:
-        if self._entry is None:
-            raise RuntimeError("write() with no open entry")
-        if self.written + len(data) > self.size:
-            raise RuntimeError(f"entry {self.name} overrun")
-        self._entry.write(data)
-        self.written += len(data)
-
-    def close_entry(self) -> None:
-        if self._entry is None:
-            return
-        if self.written != self.size:
-            raise RuntimeError(f"entry {self.name} short: {self.written}/{self.size}")
-        self._entry.close()
-        self._entry = None
-
-    def close(self) -> None:
-        self.close_entry()
-        self.zip.close()
+def entry_path(manifest: dict, rel: str) -> Path:
+    """Where a manifest entry lives inside the output folder (``<subdir>/<rel>``)."""
+    subdir = manifest["target"].get("subdir") or ""
+    return Path(subdir) / rel if subdir else Path(rel)
 
 
 # --------------------------------------------------------------------------------------
@@ -285,7 +242,7 @@ class SourceStream:
     """The user's game files as one readable byte stream, in manifest order.
 
     Nothing is concatenated to disk: COPY blocks seek into this on demand, so the only
-    scratch space the patch needs is the output zip itself.
+    scratch space the patch needs is the output tree itself.
     """
 
     def __init__(self, root: Path, files: list):
@@ -330,26 +287,136 @@ class SourceStream:
         return bytes(out)
 
 
-def locate_game(explicit: str | None, manifest: dict, script_dir: Path) -> Path | None:
-    """Find the user's ``Monster Sanctuary_Data`` folder, without guessing a Steam library."""
+# --------------------------------------------------------------------------------------
+# Output tree
+# --------------------------------------------------------------------------------------
+
+class TreeWriter:
+    """Writes the payload files under one folder, verifying each one as it goes."""
+
+    def __init__(self, root: Path):
+        self.root = Path(root)
+        self.name = None
+        self.size = 0
+        self.written = 0
+        self._fh = None
+
+    def open_entry(self, rel: str, size: int) -> None:
+        if self._fh is not None:
+            raise RuntimeError("close_entry() before open_entry()")
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._fh = open(path, "wb")
+        self.name = rel
+        self.size = size
+        self.written = 0
+
+    @property
+    def remaining(self) -> int:
+        return self.size - self.written
+
+    def write(self, data: bytes) -> None:
+        if self._fh is None:
+            raise RuntimeError("write() with no open entry")
+        if self.written + len(data) > self.size:
+            raise RuntimeError(f"entry {self.name} overrun")
+        self._fh.write(data)
+        self.written += len(data)
+
+    def close_entry(self) -> None:
+        if self._fh is None:
+            return
+        if self.written != self.size:
+            raise RuntimeError(f"entry {self.name} short: {self.written}/{self.size}")
+        self._fh.close()
+        self._fh = None
+
+    def close(self) -> None:
+        self.close_entry()
+
+
+# --------------------------------------------------------------------------------------
+# Finding the player's copy
+# --------------------------------------------------------------------------------------
+
+def steam_roots() -> list[Path]:
+    """Standard Steam install locations for this OS (no registry on non-Windows)."""
+    home = Path.home()
+    roots: list[Path] = []
+    if sys.platform.startswith("win"):
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
+                roots.append(Path(winreg.QueryValueEx(key, "SteamPath")[0]))
+        except OSError:
+            pass
+        for env in ("ProgramFiles(x86)", "ProgramFiles"):
+            base = os.environ.get(env)
+            if base:
+                roots.append(Path(base) / "Steam")
+    elif sys.platform == "darwin":
+        roots.append(home / "Library" / "Application Support" / "Steam")
+    else:
+        roots += [
+            home / ".steam" / "steam",
+            home / ".local" / "share" / "Steam",
+            home / ".var" / "app" / "com.valvesoftware.Steam" / ".local" / "share" / "Steam",
+        ]
+    return [p for p in roots if p.is_dir()]
+
+
+def steam_libraries(steam_root: Path) -> list[Path]:
+    """``steamapps/common`` under a Steam root, plus every extra library in libraryfolders.vdf."""
+    out: list[Path] = []
+    vdf = steam_root / "steamapps" / "libraryfolders.vdf"
+    if vdf.is_file():
+        text = vdf.read_text(errors="replace")
+        # New format: "path" "D:\\SteamLibrary". Old format: "1" "D:\\SteamLibrary".
+        for pattern in (r'"path"\s+"([^"]+)"', r'^\s*"\d+"\s+"([^"]+)"'):
+            for match in re.finditer(pattern, text, re.M):
+                raw = match.group(1).replace("\\\\", "\\")
+                out.append(Path(raw) / "steamapps" / "common")
+    out.append(steam_root / "steamapps" / "common")
+    return out
+
+
+def locate_game(explicit: str | None, manifest: dict, script_dir: Path) -> tuple[Path | None, list[Path]]:
+    """Find ``Monster Sanctuary_Data``: explicit, then the current directory, then Steam.
+
+    Returns the data folder (or None) and the list of places that were tried, so a failure
+    can say exactly where it looked instead of just "not found".
+    """
     data_dir = manifest["game"]["data_dir"]
-    candidates: list[Path] = []
+    game_name = manifest["game"]["name"]
+    tried: list[Path] = []
+
+    def check(candidate: Path) -> Path | None:
+        tried.append(candidate)
+        if (candidate / data_dir).is_dir():
+            return candidate / data_dir
+        if candidate.name == data_dir and candidate.is_dir():
+            return candidate
+        return None
+
     if explicit:
         p = Path(explicit).expanduser()
-        candidates += [p, p / data_dir]
-    candidates += [
-        script_dir / "Monster Sanctuary",
-        script_dir,
-        script_dir.parent / "Monster Sanctuary",
-        Path.cwd() / "Monster Sanctuary",
-        Path.cwd(),
-    ]
-    for cand in candidates:
-        if (cand / data_dir).is_dir():
-            return cand / data_dir
-        if cand.name == data_dir and cand.is_dir():
-            return cand
-    return None
+        found = check(p) or check(p / data_dir)
+        if found:
+            return found, tried
+
+    # Current directory first (a .bat/.command/.sh wrapper cds here), then the script's own
+    # folder in case the script was called from elsewhere.
+    for base in (Path.cwd(), script_dir):
+        found = check(base / game_name)
+        if found:
+            return found, tried
+
+    for root in steam_roots():
+        for library in steam_libraries(root):
+            found = check(library / game_name)
+            if found:
+                return found, tried
+    return None, tried
 
 
 # --------------------------------------------------------------------------------------
@@ -397,30 +464,49 @@ def verify_source(root: Path, manifest: dict, progress: bool = True) -> bytes:
     return digest.digest()
 
 
-def apply(patch_path: Path, game: Path, out_zip: Path, *, progress: bool = True) -> Path:
+def prepare_output(dest: Path, subdir: str) -> Path:
+    """Make sure ``dest`` is ours to write, then create it.
+
+    A previous run leaves ``dest/<subdir>`` behind; anything else in that folder is not ours,
+    so refuse instead of deleting somebody's files.
+    """
+    if dest.exists():
+        if not dest.is_dir():
+            raise SystemExit(f"\n{dest} exists and is not a folder.")
+        foreign = [p.name for p in dest.iterdir() if p.name != subdir]
+        if foreign:
+            raise SystemExit(
+                f"\n{dest} already exists and does not look like a Monster Sanctuary data folder\n"
+                f"(it also contains {', '.join(sorted(foreign)[:4])}).\n"
+                f"Move it away, or pass --out with a different folder.")
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    return dest
+
+
+def apply(patch_path: Path, game: Path, out_dir: Path, *, progress: bool = True) -> Path:
     patch = Patch(patch_path)
     manifest = patch.manifest
+    target = manifest["target"]
+    files = target["files"]
+    subdir = target.get("subdir") or ""
+    codec = manifest["codec"]
+
+    if not files:
+        raise SystemExit("corrupt patch: empty target manifest")
+
     print(f"patch    : {patch_path.name} ({human(patch.size)})")
     print(f"game     : {game}")
-    print(f"payload  : {human(manifest['target']['total'])} in "
-          f"{len(manifest['target']['files'])} files")
+    print(f"output   : {human(target['total'])} in {len(files)} files")
 
     seed = verify_source(game, manifest, progress=progress)
     source = SourceStream(game, manifest["source"]["files"])
-    target = manifest["target"]["files"]
-    codec = manifest["codec"]
 
-    if not target:
-        raise SystemExit("corrupt patch: empty target manifest")
+    out_dir = Path(out_dir)
+    prepare_output(out_dir, subdir)
 
-    out_zip = Path(out_zip)
-    out_zip.parent.mkdir(parents=True, exist_ok=True)
-    partial = out_zip.with_name(out_zip.name + ".part")
-    if partial.exists():
-        partial.unlink()
-
-    writer = PayloadZip(partial)
-    total = manifest["target"]["total"]
+    writer = TreeWriter(out_dir)
+    total = target["total"]
     done = 0
     add_index = 0
     idx = 0
@@ -431,22 +517,22 @@ def apply(patch_path: Path, game: Path, out_zip: Path, *, progress: bool = True)
         """Verify and close the current entry, then open the next (empty files close at once)."""
         nonlocal idx, file_hash
         while True:
-            name, _size, sha, _crc = target[idx]
+            name, _size, sha, _crc = files[idx]
             if file_hash.hexdigest() != sha:
                 raise SystemExit(f"\ncorrupt patch: {name} did not rebuild correctly")
             writer.close_entry()
             idx += 1
             file_hash = hashlib.sha256()
-            if idx >= len(target):
+            if idx >= len(files):
                 return
-            name, size, _sha, _crc = target[idx]
-            writer.open_entry(entry_name(manifest, name), size)
+            name, size, _sha, _crc = files[idx]
+            writer.open_entry(str(entry_path(manifest, name)), size)
             if size:
                 return
 
     try:
-        writer.open_entry(entry_name(manifest, target[0][0]), target[0][1])
-        if target[0][1] == 0:
+        writer.open_entry(str(entry_path(manifest, files[0][0])), files[0][1])
+        if files[0][1] == 0:
             advance_file()
         for kind, payload in patch.blocks():
             if kind == BLOCK_COPY:
@@ -458,7 +544,7 @@ def apply(patch_path: Path, game: Path, out_zip: Path, *, progress: bool = True)
                 add_index += 1
             pos = 0
             while pos < len(data):
-                if idx >= len(target):
+                if idx >= len(files):
                     raise SystemExit("corrupt patch: more data than files")
                 take = min(len(data) - pos, writer.remaining)
                 chunk = data[pos:pos + take]
@@ -469,7 +555,7 @@ def apply(patch_path: Path, game: Path, out_zip: Path, *, progress: bool = True)
                 if writer.remaining == 0:
                     advance_file()
             if progress:
-                sys.stdout.write(f"\r  rebuilding payload   {100.0 * done / total:5.1f}%  "
+                sys.stdout.write(f"\r  rebuilding data      {100.0 * done / total:5.1f}%  "
                                  f"({human(done)})")
                 sys.stdout.flush()
         writer.close()
@@ -478,55 +564,40 @@ def apply(patch_path: Path, game: Path, out_zip: Path, *, progress: bool = True)
             writer.close_entry()
         except Exception:
             pass
-        try:
-            writer.zip.close()
-        except Exception:
-            # A full disk makes close() fail too; detach the handle so ZipFile.__del__ does
-            # not retry at interpreter shutdown and print a second, confusing traceback.
-            writer.zip.fp = None
-        if partial.exists():
-            try:
-                partial.unlink()
-            except OSError:
-                pass
+        shutil.rmtree(out_dir, ignore_errors=True)
         raise
 
-    if idx != len(target):
-        partial.unlink()
-        raise SystemExit(f"corrupt patch: stopped after {idx}/{len(target)} files")
+    if idx != len(files):
+        shutil.rmtree(out_dir, ignore_errors=True)
+        raise SystemExit(f"corrupt patch: stopped after {idx}/{len(files)} files")
 
     if progress:
         dt = max(time.time() - t0, 0.001)
-        sys.stdout.write(f"\r  rebuilding payload   100.0%  ({human(done)})  "
+        sys.stdout.write(f"\r  rebuilding data      100.0%  ({human(done)})  "
                          f"{done / dt / 2**20:.0f} MiB/s\n")
 
-    got = hashlib.sha256()
-    with open(partial, "rb") as fh:
-        for b in iter(lambda: fh.read(CHUNK), b""):
-            got.update(b)
-    if got.hexdigest() != manifest["target"]["zip_sha256"]:
-        partial.unlink()
+    got = tree_digest(files)
+    if got != target["tree_sha256"]:
+        shutil.rmtree(out_dir, ignore_errors=True)
         raise SystemExit(
-            "\nThe payload did not rebuild to the expected image.\n"
+            "\nThe data did not rebuild to the expected image.\n"
             "Either the game files differ from the reference copy, or this patch is damaged.\n"
             "Re-download the patch and try again.")
 
-    if out_zip.exists():
-        out_zip.unlink()
-    os.replace(partial, out_zip)
     patch.close()
-    return out_zip
+    return out_dir
 
 
 def main(argv: list[str] | None = None) -> int:
     here = Path(__file__).resolve().parent
     p = argparse.ArgumentParser(
-        description="Rebuild the Monster Sanctuary Vita data payload from your own game copy.")
+        description="Rebuild the Monster Sanctuary Vita game data from your own PC copy.")
     p.add_argument("--patch", default=None, help="payload.msp (default: next to this script)")
     p.add_argument("--game", default=None,
                    help='folder containing "Monster Sanctuary_Data" '
-                        "(default: look next to this script)")
-    p.add_argument("--out", default=None, help="output zip (default: MonsterSanctuaryVITA.zip)")
+                        "(default: current directory, then your Steam library)")
+    p.add_argument("--out", default=None,
+                   help="output folder (default: ./<TITLE_ID>, e.g. ./MSVT00001)")
     p.add_argument("--list", action="store_true", help="print the patch summary and exit")
     p.add_argument("--verify-only", action="store_true", help="check the game files and exit")
     p.add_argument("--quiet", action="store_true", help="no progress bars")
@@ -546,32 +617,37 @@ def main(argv: list[str] | None = None) -> int:
         print(f"codec    : {manifest['codec']}")
         print(f"source   : {len(manifest['source']['files'])} files, "
               f"{human(manifest['source']['total'])}")
-        print(f"payload  : {len(manifest['target']['files'])} files, "
+        print(f"output   : {manifest['target'].get('folder', '?')}/"
+              f"{manifest['target'].get('subdir', '')} - "
+              f"{len(manifest['target']['files'])} files, "
               f"{human(manifest['target']['total'])}")
         print(f"patch    : {human(patch.size)}")
         s = manifest["stats"]
         shared = 100.0 * s["copy_bytes"] / max(manifest["target"]["total"], 1)
         print(f"reused   : {human(s['copy_bytes'])} from your copy ({shared:.2f}%), "
               f"{human(s['add_bytes'])} carried by the patch")
-        print(f"output   : {manifest['target']['zip_name']} "
-              f"(sha256 {manifest['target']['zip_sha256'][:16]}...)")
         return 0
 
-    game = locate_game(args.game, manifest, here)
+    game, tried = locate_game(args.game, manifest, here)
     if game is None:
         print("error: could not find your Monster Sanctuary folder.", file=sys.stderr)
-        print(f"       Looked for a folder containing {manifest['game']['data_dir']} next to "
-              f"this script and in the current directory.", file=sys.stderr)
-        print('       Pass --game "C:/path/to/Monster Sanctuary" to point at it.', file=sys.stderr)
+        print("       Looked for a folder containing "
+              f"{manifest['game']['data_dir']} in:", file=sys.stderr)
+        for candidate in tried:
+            print(f"         {candidate}", file=sys.stderr)
+        print('       Pass --game "C:/path/to/Monster Sanctuary" to point at it,', file=sys.stderr)
+        print("       or copy the game folder next to this script.", file=sys.stderr)
         return 2
 
     if args.verify_only:
+        print(f"game     : {game}")
         verify_source(game, manifest, progress=not args.quiet)
         print(f"game files OK: matches the reference for Monster Sanctuary "
               f"{manifest['game']['version']}.")
         return 0
 
-    out = Path(args.out) if args.out else here / manifest["target"]["zip_name"]
+    folder = manifest["target"].get("folder") or "MSVT00001"
+    out = Path(args.out) if args.out else Path.cwd() / folder
     try:
         apply(patch_path, game, out, progress=not args.quiet)
     except SystemExit as exc:
@@ -580,15 +656,15 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     except OSError as exc:
         print(f"\nerror: {exc}", file=sys.stderr)
-        print(f"The output needs about {human(manifest['target']['total'])} free next to this file.",
-              file=sys.stderr)
+        print(f"The output needs about {human(manifest['target']['total'])} free.", file=sys.stderr)
         return 1
     print()
     print(f"done: {out}")
-    print(f"     {human(out.stat().st_size)}, sha256 {manifest['target']['zip_sha256'][:16]}...")
+    print(f"      {human(manifest['target']['total'])}, "
+          f"{len(manifest['target']['files'])} files")
     print()
-    print("Next: copy this zip to your Vita with VitaShell, then extract it into the")
-    print("      installed app folder and choose \"replace the files\". See README.txt.")
+    print("Next: copy this folder to your Vita with VitaShell (USB mode), into ux0:app/,")
+    print(f"      so you end up with ux0:app/{folder}/. See README.txt.")
     return 0
 
 

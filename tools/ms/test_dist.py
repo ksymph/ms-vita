@@ -4,8 +4,9 @@
     python3 tools/ms/test_dist.py
 
 Builds a synthetic "game" and "payload", encodes a patch with dist.encode(), then applies
-it with the *shipped* applier as a subprocess - the same path a user runs. Also checks that
-a tampered source is rejected, which is the ownership gate doing its job.
+it with the *shipped* applier as a subprocess - the same path a user runs. Also checks the
+output layout (``MSVT00001/Media/...``), the Steam lookup, and that a tampered source is
+rejected, which is the ownership gate doing its job.
 
 This is deliberately small (a few hundred KB) so it runs in seconds; the real end-to-end
 proof is the `patch` stage's round trip against the actual 870 MB payload.
@@ -19,13 +20,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
 from ms import dist  # noqa: E402
+
+TITLE_ID = "MSVT00001"
 
 
 def _write(path: Path, data: bytes) -> None:
@@ -34,7 +36,7 @@ def _write(path: Path, data: bytes) -> None:
 
 
 def _make_fixture(root: Path) -> tuple[Path, Path]:
-    game = root / "game"
+    game = root / "Monster Sanctuary"
     data = game / "Monster Sanctuary_Data"
     payload = root / "payload" / "Media"
 
@@ -77,6 +79,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="ms-dist-") as tmp:
         root = Path(tmp)
         data, payload = _make_fixture(root)
+        game = data.parent
 
         # --- encoder -------------------------------------------------------------------
         sources, seed = dist.source_entries(data)
@@ -86,63 +89,94 @@ def main() -> int:
         check("seed is not in the manifest",
               all(seed.hex() != e[2] for e in sources), "stream digest differs from file digests")
 
-        ref = root / "reference.zip"
-        zip_sha = dist.write_reference_zip(payload, targets, ref)
-        check("reference zip is deterministic", dist.write_reference_zip(payload, targets, ref) == zip_sha)
+        tree_sha = dist.tree_digest(targets)
+        check("tree digest is stable", dist.tree_digest(targets) == tree_sha)
 
         bundle = root / "bundle"
         bundle.mkdir()
         shutil.copy2(HERE.parent / "release" / "apply_patch.py", bundle / "apply_patch.py")
         patch = bundle / "payload.msp"
-        manifest = dist.encode(data, payload, sources, seed, targets, zip_sha, patch)
+        manifest = dist.encode(data, payload, sources, seed, targets, tree_sha, TITLE_ID, patch)
         stats = manifest["stats"]
         check("patch encoded", patch.stat().st_size > 0, f"{patch.stat().st_size:,} B")
         check("identical file is reused", stats["copy_bytes"] >= 10 * 1024,
               f"copy {stats['copy_bytes']:,} B / add {stats['add_bytes']:,} B")
+        check("manifest names the output layout",
+              manifest["target"]["folder"] == TITLE_ID
+              and manifest["target"]["subdir"] == "Media",
+              f"{manifest['target']['folder']}/{manifest['target']['subdir']}/")
 
         # --- applier -------------------------------------------------------------------
-        out = root / "out.zip"
-        proc = _apply(bundle, data.parent, out)
+        out = root / "out" / TITLE_ID
+        proc = _apply(bundle, game, out)
         check("applier succeeds", proc.returncode == 0,
               (proc.stderr or proc.stdout).strip().splitlines()[-1] if proc.returncode else "")
         if proc.returncode == 0:
-            check("output hash matches", hashlib.sha256(out.read_bytes()).hexdigest() == zip_sha)
-            with zipfile.ZipFile(out) as zf:
-                names = zf.namelist()
-                check("zip entries", sorted(names) == sorted("Media/" + t[0] for t in targets),
-                      f"{len(names)} entries")
-                check("entries are rooted at Media/",
-                      all(n.startswith("Media/") for n in names) and len(names) > 0,
-                      "extracting into ux0:app/<TITLE_ID>/ must produce .../Media/<file>")
-                check("empty file preserved", zf.read("Media/empty.bin") == b"")
-                check("payload content",
-                      zf.read("Media/new_asset.resource") == (payload / "new_asset.resource").read_bytes())
-                check("copy block content",
-                      zf.read("Media/shared.bin") == (payload / "shared.bin").read_bytes())
-                check("add block content",
-                      zf.read("Media/rewritten.bin") == (payload / "rewritten.bin").read_bytes(),
-                      "partially changed file")
+            files = [p.relative_to(out / "Media").as_posix()
+                     for p in (out / "Media").rglob("*") if p.is_file()]
+            check("output layout is <TITLE_ID>/Media/",
+                  (out / "Media").is_dir() and len(files) == len(targets),
+                  f"{len(files)} files under {out.name}/Media/")
+            check("payload content",
+                  (out / "Media" / "new_asset.resource").read_bytes()
+                  == (payload / "new_asset.resource").read_bytes())
+            check("copy block content",
+                  (out / "Media" / "shared.bin").read_bytes() == (payload / "shared.bin").read_bytes())
+            check("add block content",
+                  (out / "Media" / "rewritten.bin").read_bytes()
+                  == (payload / "rewritten.bin").read_bytes(),
+                  "partially changed file")
+            check("empty file preserved", (out / "Media" / "empty.bin").read_bytes() == b"")
 
-        # --- rebuild with the same source: must be byte-identical ----------------------
-        out2 = root / "out2.zip"
-        proc = _apply(bundle, data.parent, out2)
-        check("second run reproduces the same zip",
-              proc.returncode == 0 and out2.read_bytes() == out.read_bytes())
+        # --- rebuild over the previous output: same bytes, no leftovers ---------------
+        proc = _apply(bundle, game, out)
+        same = proc.returncode == 0 and (out / "Media" / "shared.bin").read_bytes() == (payload / "shared.bin").read_bytes()
+        check("second run replaces the previous output", same)
+
+        # --- an unrelated folder at --out must not be deleted -------------------------
+        victim = root / "victim"
+        _write(victim / "my-notes.txt", b"do not delete me")
+        proc = _apply(bundle, game, victim)
+        stderr = (proc.stderr or "") + (proc.stdout or "")
+        check("refuses to overwrite an unrelated folder",
+              proc.returncode != 0 and (victim / "my-notes.txt").is_file(),
+              stderr.strip().splitlines()[-1] if stderr.strip() else "no message")
+
+        # --- automatic game lookup: no --game, run from a directory holding the game ---
+        here = root / "cwd"
+        shutil.copytree(game, here / "Monster Sanctuary")
+        proc = subprocess.run(
+            [sys.executable, str(bundle / "apply_patch.py"), "--quiet",
+             "--out", str(here / "found")],
+            cwd=here, capture_output=True, text=True)
+        check("finds the game in the current directory", proc.returncode == 0,
+              (proc.stderr or proc.stdout).strip().splitlines()[-1] if proc.returncode else "applied")
+
+        # --- Steam library parsing (pure) --------------------------------------------
+        A = dist._applier()
+        steam = root / "steam"
+        _write(steam / "steamapps" / "libraryfolders.vdf",
+               b'"libraryfolders"\n{\n\t"0"\n\t{\n\t\t"path"\t\t"/games/SteamLibrary"\n\t}\n}\n')
+        libs = [str(p) for p in A.steam_libraries(steam)]
+        check("parses libraryfolders.vdf",
+              any("SteamLibrary/steamapps/common" in p for p in libs)
+              and any(p.endswith("steam/steamapps/common") for p in libs),
+              f"{len(libs)} libraries")
 
         # --- corrupting one byte of the source must be rejected ----------------------
         victim = data / "rewritten.bin"
         original = victim.read_bytes()
         victim.write_bytes(original[:100] + bytes([original[100] ^ 0xFF]) + original[101:])
-        proc = _apply(bundle, data.parent, root / "out3.zip")
+        proc = _apply(bundle, game, root / "out3" / TITLE_ID)
         stderr = (proc.stderr or "") + (proc.stdout or "")
         check("tampered source is rejected", proc.returncode != 0 and "do not match" in stderr,
               stderr.strip().splitlines()[-1] if stderr.strip() else "no message")
-        check("no partial output left behind", not (root / "out3.zip").exists())
+        check("no partial output left behind", not (root / "out3" / TITLE_ID).exists())
         victim.write_bytes(original)
 
         # --- a different game version (size change) must be rejected ------------------
         (data / "shared.bin").write_bytes(original[:10])
-        proc = _apply(bundle, data.parent, root / "out4.zip")
+        proc = _apply(bundle, game, root / "out4" / TITLE_ID)
         stderr = (proc.stderr or "") + (proc.stdout or "")
         check("wrong version is rejected", proc.returncode != 0 and "expected" in stderr,
               stderr.strip().splitlines()[-1] if stderr.strip() else "no message")
@@ -152,11 +186,12 @@ def main() -> int:
         patched = bytearray(patch.read_bytes())
         patched[len(patched) // 2] ^= 0xFF
         (bundle / "payload.msp").write_bytes(bytes(patched))
-        proc = _apply(bundle, data.parent, root / "out5.zip")
+        proc = _apply(bundle, game, root / "out5" / TITLE_ID)
         stderr = (proc.stderr or "") + (proc.stdout or "")
         check("damaged patch is rejected", proc.returncode != 0,
               stderr.strip().splitlines()[-1] if stderr.strip() else "")
-        check("no partial output from the damaged patch", not (root / "out5.zip").exists())
+        check("no partial output from the damaged patch",
+              not (root / "out5" / TITLE_ID).exists())
 
     print()
     print("all good" if not failures else f"{failures} check(s) failed")

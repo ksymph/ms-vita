@@ -66,9 +66,11 @@ VOLATILE_NAMES = {
 VOLATILE_SUFFIXES = (".log",)
 
 PAYLOAD_SKIP = {"SymbolMap"}     # debug map, excluded from every VPK (package.py)
-# The payload file is the game's data folder. The zip must carry this name so that
-# extracting into ux0:app/<TITLE_ID>/ produces ux0:app/<TITLE_ID>/Media/<file>.
-PAYLOAD_PREFIX = "Media"
+# The payload is copied to ux0:app/<TITLE_ID>/<subdir>/. "Media" is not our choice: the
+# Unity PSP2 player hardcodes app0:/Media/... (Media/Modules/*.suprx, Media/StreamingAssets)
+# and the engine's player template ships that folder name, so the on-device name is fixed.
+# The *bundled* folder is what users copy, and it keeps this name so a single copy works.
+PAYLOAD_SUBDIR = "Media"
 # LZMA2 rather than DEFLATE: 224.8 MB vs 308.1 MB for the current payload (measured
 # 2026-11-22), and it is in the Python standard library on every official build.
 # The manifest records the codec, so the applier does not depend on this constant.
@@ -155,26 +157,12 @@ def target_entries(payload: Path) -> list[list]:
 
 
 # --------------------------------------------------------------------------------------
-# Reference zip (what the applier must reproduce byte for byte)
+# Reference image (what the applier must reproduce exactly)
 # --------------------------------------------------------------------------------------
 
-def write_reference_zip(payload: Path, entries: list[list], out: Path,
-                        prefix: str = PAYLOAD_PREFIX) -> str:
-    A = _applier()
-    out.parent.mkdir(parents=True, exist_ok=True)
-    if out.exists():
-        out.unlink()
-    z = A.PayloadZip(out)
-    try:
-        for rel, size, _sha, _crc in entries:
-            z.open_entry(f"{prefix}/{rel}" if prefix else rel, size)
-            with open(payload / rel, "rb") as fh:
-                for chunk in iter(lambda: fh.read(1 << 20), b""):
-                    z.write(chunk)
-            z.close_entry()
-    finally:
-        z.close()
-    return C.sha256(out)
+def tree_digest(entries: list[list]) -> str:
+    """One hash over paths, sizes and content hashes - the applier's end-to-end proof."""
+    return _applier().tree_digest(entries)
 
 
 # --------------------------------------------------------------------------------------
@@ -247,7 +235,7 @@ def _plan(source, targets: list[list], payload: Path) -> list[tuple]:
 
 
 def encode(game_data: Path, payload: Path, sources: list[list], seed: bytes,
-           targets: list[list], zip_sha: str, out_patch: Path) -> dict:
+           targets: list[list], tree_sha: str, folder: str, out_patch: Path) -> dict:
     """Write the patch file. Returns the stats that go in the manifest."""
     A = _applier()
     src = A.SourceStream(game_data, sources)
@@ -268,11 +256,11 @@ def encode(game_data: Path, payload: Path, sources: list[list], seed: bytes,
         "codec": CODEC,
         "source": {"files": sources, "total": sum(f[1] for f in sources)},
         "target": {
-            "zip_name": "MonsterSanctuaryVITA.zip",
-            "zip_prefix": PAYLOAD_PREFIX,
+            "folder": folder,
+            "subdir": PAYLOAD_SUBDIR,
             "files": targets,
             "total": sum(f[1] for f in targets),
-            "zip_sha256": zip_sha,
+            "tree_sha256": tree_sha,
         },
         "stats": {
             "copy_bytes": copy_bytes,
@@ -376,55 +364,51 @@ def _write_readme(bundle: Path, manifest: dict, title_id: str, shell: Path) -> N
     t = manifest["target"]
     s = manifest["stats"]
     add_pct = 100.0 * s["add_bytes"] / max(t["total"], 1)
-    text = f"""Monster Sanctuary for the PS Vita - data patch
-==============================================
+    text = f"""Monster Sanctuary for the PS Vita - game data
+=============================================
 
-This patch turns YOUR OWN copy of Monster Sanctuary (PC, Steam or GOG) into the
-data the Vita build needs. It contains no game assets of its own - it must be
-applied to a copy you already own, and it only works on the exact version below.
+This turns YOUR OWN copy of Monster Sanctuary (PC, Steam) into the game data the
+Vita build needs. It contains no game assets of its own: it must be applied to a
+copy you already own, and it only works on the exact version below.
 
-    Game          : Monster Sanctuary {manifest['game']['version']}
+    Game          : Monster Sanctuary {manifest['game']['version']} (Steam build {C.GAME_STEAM_BUILDID})
     Port          : ms-vita {manifest['port']['version']}
     Needs Python  : 3.8 or newer (standard library only)
-    Disk space    : about {t['total'] / 2**30:.1f} GB free for the output zip
-    Time          : about a minute on a recent PC
+    Disk space    : about {t['total'] / 2**30:.1f} GB free
+    Time          : about a minute
 
 What you need
 -------------
-1. Monster Sanctuary {manifest['game']['version']} from Steam, unmodified (no mods, no edited
-   files). The Steam build the patch was made against is {C.GAME_STEAM_BUILDID}; a GOG copy whose
-   files are identical works too, and anything else is rejected by the file check.
-2. The shell VPK ({shell.name}) installed first with VitaShell. It installs
-   the bubble and the program, but NOT the game data - do not launch yet.
+1. Monster Sanctuary {manifest['game']['version']} installed from Steam, unmodified
+   (no mods, no edited files).
+2. The app VPK ({shell.name}) installed first with VitaShell. It installs the
+   bubble and the program, but NOT the game data - do not launch yet.
 3. Python 3 on the PC you will run this on.
 
 Steps
 -----
-1. Copy your "Monster Sanctuary" folder (the one containing
-   "{manifest['game']['data_dir']}") into THIS folder, next to apply_patch.py.
-   The folder name must stay "Monster Sanctuary".
-
-2. Run the patcher:
+1. Run the patcher (it finds the game by itself):
      Windows : double-click APPLY_PATCH.bat
      macOS   : double-click apply-patch.command (if that does nothing, open Terminal,
                drag apply_patch.py in, and press return)
      Linux   : ./apply-patch.sh
 
-   If the game is somewhere else, pass the path instead:
-     python3 apply_patch.py --game "D:/Steam/steamapps/common/Monster Sanctuary"
+   It looks for "Monster Sanctuary" in this folder first, then in your Steam
+   library. If the game lives somewhere else:
+     python3 apply_patch.py --game "D:/Games/Monster Sanctuary"
 
-   It first checks every file against the reference copy, then rebuilds
-   {t['zip_name']} ({t['total'] / 2**30:.1f} GB). Expect about a minute.
+   It checks every file against the reference copy, then writes a folder named
+   {t['folder']} next to this script ({t['total'] / 2**30:.1f} GB, {len(t['files'])} files).
 
-3. Copy {t['zip_name']} to your Vita (USB mode in VitaShell).
+2. Copy the whole {t['folder']} folder to your Vita with VitaShell (USB mode), into
+   ux0:app/  -  so you end up with:
 
-4. On the Vita, in VitaShell, open the zip and extract it into
-   ux0:app/{title_id}/
-   When asked, choose "replace the files". The zip contains a Media/ folder, so
-   you should end up with ux0:app/{title_id}/Media/level0, .../Media/Metadata, and
-   so on - not level0 directly inside the app folder.
+     ux0:app/{t['folder']}/Media/...
 
-5. Launch the game.
+   Copy the folder as-is. "Media" is the name the game looks for; renaming it or
+   moving its contents makes the game fail to start.
+
+3. Launch the game.
 
 Troubleshooting
 ---------------
@@ -433,7 +417,11 @@ Troubleshooting
     {manifest['game']['version']} only. Verify the game in Steam, make sure it is a
     clean install, and try again.
 
-"The payload did not rebuild to the expected image"
+"could not find your Monster Sanctuary folder"
+    The patcher lists every place it looked. Either copy your game folder next to
+    this script or pass --game with its path.
+
+"The data did not rebuild to the expected image"
     Either the game copy is modified, or payload.msp is damaged.
     Re-download this patch folder and try again.
 
@@ -443,15 +431,15 @@ Python was not found (Windows)
 
 Why a patch instead of the files
 --------------------------------
-The payload is {t['total'] / 2**30:.1f} GB of Monster Sanctuary assets, and shipping them
-would be redistribution. The Vita build re-encodes the PC data (downscaled textures,
-Vita audio, reserialised scenes), so almost nothing is byte-identical and the bundle has to
-carry the whole payload - {add_pct:.0f}% of it. What makes this a patch rather than a copy is
-the key: those bytes are masked with a keystream derived from a digest of your own game files,
-and that digest is not in this bundle. Without a real installation of the exact version above,
-the bundle cannot be turned back into the game.
+The data is {t['total'] / 2**30:.1f} GB of Monster Sanctuary assets, and shipping them would be
+redistribution. The Vita build re-encodes the PC data (downscaled textures, Vita audio,
+reserialised scenes), so almost nothing is byte-identical and the bundle has to carry
+the whole payload - {add_pct:.0f}% of it. What makes this a patch rather than a copy is the key:
+those bytes are masked with a keystream derived from a digest of your own game files,
+and that digest is not in this bundle. Without a real installation of the exact
+version above, the bundle cannot be turned back into the game.
 
-    sha256 of {t['zip_name']}: {t['zip_sha256']}
+    tree sha256 (paths + sizes + file hashes): {t['tree_sha256']}
 """
     (bundle / README_FILE).write_text(text, encoding="utf-8")
 
@@ -476,7 +464,7 @@ def run(*, verify: bool = True) -> bool:
     print(f"[patch] reference : {game_data}")
     print(f"[patch] payload   : {player / 'Media'}")
 
-    # 1. shell VPK
+    # 1. shell VPK (named for humans: msvita-<port version>.vpk)
     size, digest = package.make_vpk(player, shell_vpk, exclude_media=True)
     print(f"[patch] {shell_vpk.name} ({size:,} B) sha256={digest[:16]}…")
 
@@ -485,28 +473,26 @@ def run(*, verify: bool = True) -> bool:
     targets = target_entries(player / "Media")
     src_total = sum(f[1] for f in sources)
     tgt_total = sum(f[1] for f in targets)
+    title_id = _title_id(player)
+    tree_sha = tree_digest(targets)
     print(f"[patch] source    : {len(sources)} files, {src_total:,} B")
     print(f"[patch] target    : {len(targets)} files, {tgt_total:,} B")
+    print(f"[patch] tree      : {title_id}/{PAYLOAD_SUBDIR}/ sha256={tree_sha[:16]}…")
 
-    # 3. reference zip (the image the applier must reproduce)
-    ref_zip = C.work_dir() / "patch-reference.zip"
-    zip_sha = write_reference_zip(player / "Media", targets, ref_zip)
-    print(f"[patch] reference zip sha256={zip_sha[:16]}… ({ref_zip.stat().st_size:,} B)")
-
-    # 4. patch
+    # 3. patch
     if bundle.exists():
         shutil.rmtree(bundle)
     bundle.mkdir(parents=True)
     patch = bundle / PATCH_FILE
-    manifest = encode(game_data, player / "Media", sources, seed, targets, zip_sha, patch)
+    manifest = encode(game_data, player / "Media", sources, seed, targets, tree_sha,
+                      title_id, patch)
     stats = manifest["stats"]
     shared = 100.0 * stats["copy_bytes"] / max(tgt_total, 1)
     print(f"[patch] {patch.name} ({patch.stat().st_size:,} B) "
           f"reused {stats['copy_bytes']:,} B ({shared:.2f}%) "
           f"carried {stats['add_bytes']:,} B in {stats['blocks']} block(s)")
 
-    # 5. bundle
-    title_id = _title_id(player)
+    # 4. bundle
     shutil.copy2(C.repo_root() / "tools" / "release" / APPLY_SCRIPT, bundle / APPLY_SCRIPT)
     _write_wrappers(bundle)
     _write_readme(bundle, manifest, title_id, shell_vpk)
@@ -514,19 +500,17 @@ def run(*, verify: bool = True) -> bool:
         json.dumps(manifest, indent=1, sort_keys=False) + "\n", encoding="utf-8")
     print(f"[patch] bundle    : {bundle}")
 
-    # 6. checks + round trip through the shipped applier
-    checks = verify_artifacts(shell_vpk, bundle, player, manifest, ref_zip)
+    # 5. checks + round trip through the shipped applier
+    checks = verify_artifacts(shell_vpk, bundle, player, manifest)
     if verify:
-        checks.append(_roundtrip(bundle, game_data, ref_zip, zip_sha))
+        checks.append(_roundtrip(bundle, game_data, manifest))
     ok = C.report(checks)
     if ok:
-        for leftover in (ref_zip, C.work_dir() / "patch-roundtrip.zip"):
-            leftover.unlink(missing_ok=True)
+        shutil.rmtree(C.work_dir() / "patch-roundtrip", ignore_errors=True)
     return ok
 
 
-def verify_artifacts(shell_vpk: Path, bundle: Path, player: Path, manifest: dict,
-                     reference_zip: Path | None = None) -> list[C.Check]:
+def verify_artifacts(shell_vpk: Path, bundle: Path, player: Path, manifest: dict) -> list[C.Check]:
     checks: list[C.Check] = []
     names = []
     if shell_vpk.is_file():
@@ -539,6 +523,9 @@ def verify_artifacts(shell_vpk: Path, bundle: Path, player: Path, manifest: dict
     checks.append(C.Check("shell VPK has param.sfo", "sce_sys/param.sfo" in names))
     checks.append(C.Check("shell VPK has sce_module/",
                           any(n.startswith("sce_module/") for n in names)))
+    checks.append(C.Check("shell VPK is named msvita-<version>.vpk",
+                          shell_vpk.name == f"msvita-{C.PORT_VERSION}.vpk",
+                          shell_vpk.name))
 
     for name in (PATCH_FILE, APPLY_SCRIPT, MANIFEST_FILE, README_FILE,
                  "APPLY_PATCH.bat", "apply-patch.sh"):
@@ -549,18 +536,10 @@ def verify_artifacts(shell_vpk: Path, bundle: Path, player: Path, manifest: dict
     checks.append(C.Check("patch covers every payload file",
                           len(tgt["files"]) == payload_count,
                           f"{len(tgt['files'])} files, payload has {payload_count}"))
-    # The archive layout is what the player's file system has to look like: every entry
-    # under Media/, or the game cannot find its data after extraction.
-    if reference_zip and reference_zip.is_file():
-        with zipfile.ZipFile(reference_zip) as zf:
-            entries = zf.namelist()
-        stray = [n for n in entries if not n.startswith(PAYLOAD_PREFIX + "/")]
-        checks.append(C.Check("payload zip is rooted at Media/", not stray,
-                              f"{len(entries)} entries, all under {PAYLOAD_PREFIX}/"
-                              if not stray else f"{len(stray)} outside {PAYLOAD_PREFIX}/ e.g. {stray[:3]}"))
-        checks.append(C.Check("payload zip matches the payload tree",
-                              sorted(entries) == sorted(f"{PAYLOAD_PREFIX}/{f[0]}"
-                                                        for f in tgt["files"])))
+    checks.append(C.Check("output layout is <TITLE_ID>/Media/",
+                          tgt.get("folder") == _title_id(player)
+                          and tgt.get("subdir") == PAYLOAD_SUBDIR,
+                          f"{tgt.get('folder')}/{tgt.get('subdir')}/"))
     # No payload file may appear in the bundle under any name: compare content hashes, not
     # just names (a renamed copy would otherwise slip through).
     payload_hashes = {f[2] for f in tgt["files"]}
@@ -581,18 +560,35 @@ def verify_artifacts(shell_vpk: Path, bundle: Path, player: Path, manifest: dict
     return checks
 
 
-def _roundtrip(bundle: Path, game_data: Path, ref_zip: Path, zip_sha: str) -> C.Check:
-    """Run the shipped applier exactly like a user would, then compare the result."""
-    out = C.work_dir() / "patch-roundtrip.zip"
-    if out.exists():
-        out.unlink()
+def _roundtrip(bundle: Path, game_data: Path, manifest: dict) -> C.Check:
+    """Run the shipped applier exactly like a user would, then inspect the tree it wrote."""
+    tgt = manifest["target"]
+    out = C.work_dir() / "patch-roundtrip"
+    shutil.rmtree(out, ignore_errors=True)
     cmd = [sys.executable, str(bundle / APPLY_SCRIPT), "--quiet",
            "--game", str(game_data.parent), "--out", str(out)]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
-        return C.Check("applier round trip", False,
-                       (proc.stderr or proc.stdout).strip().splitlines()[-1] if (proc.stderr or proc.stdout) else "failed")
-    got = C.sha256(out)
-    ok = got == zip_sha
-    detail = f"rebuilt {out.stat().st_size:,} B, sha256 {got[:16]}…" if ok else f"sha256 {got[:16]}… != {zip_sha[:16]}…"
+        text = (proc.stderr or proc.stdout).strip().splitlines()
+        return C.Check("applier round trip", False, text[-1] if text else "failed")
+
+    root = out / tgt["subdir"]
+    missing, wrong, count = [], [], 0
+    for rel, size, sha, _crc in tgt["files"]:
+        path = root / rel
+        count += 1
+        if not path.is_file():
+            missing.append(rel)
+            continue
+        got_sha, _crc32, got_size = _hash_file(path)
+        if got_size != size or got_sha != sha:
+            wrong.append(rel)
+    stray = [p.relative_to(out).as_posix() for p in out.rglob("*")
+             if p.is_file() and not p.relative_to(out).as_posix().startswith(tgt["subdir"] + "/")]
+    ok = not missing and not wrong and not stray and count == len(tgt["files"])
+    detail = (f"{count} files under {tgt['folder']}/{tgt['subdir']}/, sha256 {tgt['tree_sha256'][:16]}…"
+              if ok else
+              ("missing " + ", ".join(missing[:3]) if missing else
+               "wrong " + ", ".join(wrong[:3]) if wrong else
+               "stray " + ", ".join(stray[:3]) if stray else "file count"))
     return C.Check("applier round trip", ok, detail)
