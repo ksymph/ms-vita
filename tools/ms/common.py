@@ -32,6 +32,20 @@ GAME_STEAM_APPID = "814370"
 GAME_STEAM_BUILDID = "24389781"
 GAME_UNITY_VERSION = "2018.4.30f1"
 
+# The Windows embeddable CPython that ships inside the release patch bundle, so a player needs
+# no Python installation. Pinned by version/size/sha256; the sha256 matches the "CPython" package
+# checksum in python.org's own SPDX manifest for this artifact
+# (https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip.spdx.json) and the
+# MD5 on the 3.12.10 release page. It includes _lzma.pyd and _hashlib.pyd, which the applier needs.
+# PSF licence: python/LICENSE.txt travels with it. MS_PYTHON_EMBED overrides the cache directory.
+PYTHON_EMBED = {
+    "version": "3.12.10",
+    "archive": "python-3.12.10-embed-amd64.zip",
+    "url": "https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip",
+    "size": 11133606,
+    "sha256": "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3",
+}
+
 GAME_DLL_SHA256 = {
     "Assembly-CSharp.dll": "1b20cca3cbacbd397077c89f1d718025c8f0529e6439db8a87ba6e55491da9e1",
     "Assembly-CSharp-firstpass.dll": "bce600aaa70f5469a65b08942a3c12807737e164c3189d012cfcde921302ee52",

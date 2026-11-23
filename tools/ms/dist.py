@@ -41,10 +41,12 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import shutil
 import struct
 import subprocess
 import sys
+import urllib.request
 import zipfile
 import zlib
 from pathlib import Path
@@ -308,6 +310,54 @@ def _title_id(player: Path) -> str:
     return str(package.read_sfo(sfo).get("TITLE_ID") or "MSVT00001")
 
 
+def windows_python() -> Path:
+    """The Windows embeddable CPython that ships in the bundle, cached in ``work/tools``.
+
+    Players on Windows need no Python installation. The artifact is pinned by size + sha256 and
+    re-verified on every fetch; ``MS_PYTHON_EMBED`` can point at an already-extracted copy for an
+    offline build.
+    """
+    override = os.environ.get("MS_PYTHON_EMBED")
+    if override:
+        path = Path(override).expanduser()
+        if not (path / "python.exe").is_file():
+            raise SystemExit(f"MS_PYTHON_EMBED={path} has no python.exe")
+        return path
+
+    pin = C.PYTHON_EMBED
+    cache = C.work_dir() / "tools" / f"python-{pin['version']}-embed-amd64"
+    if (cache / "python.exe").is_file():
+        return cache
+
+    archive = cache.parent / pin["archive"]   # keep the real python.org file name
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    if not archive.is_file() or archive.stat().st_size != pin["size"]:
+        print(f"[patch] fetching {pin['archive']} ({pin['size'] / 2**20:.1f} MiB)")
+        tmp = archive.with_suffix(".part")
+        try:
+            with urllib.request.urlopen(pin["url"], timeout=120) as src, open(tmp, "wb") as dst:
+                shutil.copyfileobj(src, dst, 1 << 20)
+        except OSError as exc:
+            raise SystemExit(f"could not download {pin['url']}: {exc}\n"
+                             f"Fetch it manually and pass MS_PYTHON_EMBED=<extracted folder>.")
+        if tmp.stat().st_size != pin["size"]:
+            tmp.unlink()
+            raise SystemExit(f"{pin['archive']}: size mismatch")
+        os.replace(tmp, archive)
+    got = C.sha256(archive)
+    if got != pin["sha256"]:
+        archive.unlink()
+        raise SystemExit(f"{pin['archive']}: sha256 {got[:16]}… does not match the pin")
+
+    tmp_dir = cache.with_name(cache.name + ".tmp")
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    with zipfile.ZipFile(archive) as zf:
+        zf.extractall(tmp_dir)
+    shutil.rmtree(cache, ignore_errors=True)
+    tmp_dir.rename(cache)
+    return cache
+
+
 def _write_wrappers(bundle: Path) -> None:
     (bundle / "APPLY_PATCH.bat").write_text(
         "@echo off\r\n"
@@ -315,11 +365,16 @@ def _write_wrappers(bundle: Path) -> None:
         "cd /d \"%~dp0\"\r\n"
         "echo Monster Sanctuary for PS Vita - data patch\r\n"
         "echo:\r\n"
-        "rem Find a real Python 3. \"python\" may be the Microsoft Store alias stub,\r\n"
-        "rem so each candidate has to actually execute something.\r\n"
+        "rem Use the bundled interpreter; only fall back to a system one if it is missing.\r\n"
+        "rem A system \"python\" may be the Microsoft Store alias stub, so each candidate has\r\n"
+        "rem to actually execute something before it is accepted.\r\n"
         "set \"PYCMD=\"\r\n"
-        "for %%C in (\"py -3\" \"python\" \"python3\") do (\r\n"
-        "    if not defined PYCMD %%~C -c \"import sys\" >nul 2>nul && set \"PYCMD=%%~C\"\r\n"
+        "rem The bundle ships its own interpreter; nothing needs to be installed.\r\n"
+        "if exist \"python\\python.exe\" set \"PYCMD=python\\python.exe\"\r\n"
+        "if not defined PYCMD (\r\n"
+        "    for %%C in (\"py -3\" \"python\" \"python3\") do (\r\n"
+        "        if not defined PYCMD %%~C -c \"import sys\" >nul 2>nul && set \"PYCMD=%%~C\"\r\n"
+        "    )\r\n"
         ")\r\n"
         "if not defined PYCMD goto nopython\r\n"
         "%PYCMD% apply_patch.py %*\r\n"
@@ -327,10 +382,9 @@ def _write_wrappers(bundle: Path) -> None:
         "if errorlevel 1 echo The patch did not complete - read the message above.\r\n"
         "goto end\r\n"
         ":nopython\r\n"
-        "echo Python 3 was not found.\r\n"
-        "echo Install it from https://www.python.org/downloads/ and tick \"Add Python to PATH\",\r\n"
-        "echo or run: winget install Python.Python.3.12\r\n"
-        "echo Then run this file again.\r\n"
+        "echo No Python found. This folder should contain a python\\ subfolder.\r\n"
+        "echo Re-extract the whole patch archive (do not move files out of it), or install\r\n"
+        "echo Python 3 from https://www.python.org/downloads/ and run this file again.\r\n"
         ":end\r\n"
         "echo:\r\n"
         "pause\r\n",
@@ -373,7 +427,8 @@ copy you already own, and it only works on the exact version below.
 
     Game          : Monster Sanctuary {manifest['game']['version']} (Steam build {C.GAME_STEAM_BUILDID})
     Port          : ms-vita {manifest['port']['version']}
-    Needs Python  : 3.8 or newer (standard library only)
+    Needs Python  : none on Windows (a bundled interpreter is in the python/ folder);
+                    macOS/Linux: Python 3.8 or newer (standard library only)
     Disk space    : about {t['total'] / 2**30:.1f} GB free
     Time          : about a minute
 
@@ -383,12 +438,13 @@ What you need
    (no mods, no edited files).
 2. The app VPK ({shell.name}) installed first with VitaShell. It installs the
    bubble and the program, but NOT the game data - do not launch yet.
-3. Python 3 on the PC you will run this on.
+3. Windows needs nothing else. On macOS/Linux you need Python 3.8+ (standard
+   library only; "python3 --version" to check).
 
 Steps
 -----
 1. Run the patcher (it finds the game by itself):
-     Windows : double-click APPLY_PATCH.bat
+     Windows : double-click APPLY_PATCH.bat (uses the bundled Python - nothing to install)
      macOS   : double-click apply-patch.command (if that does nothing, open Terminal,
                drag apply_patch.py in, and press return)
      Linux   : ./apply-patch.sh
@@ -425,9 +481,10 @@ Troubleshooting
     Either the game copy is modified, or payload.msp is damaged.
     Re-download this patch folder and try again.
 
-Python was not found (Windows)
-    Install Python 3 from https://www.python.org/downloads/ and tick
-    "Add Python to PATH", or run: winget install Python.Python.3.12
+"No Python found" (Windows)
+    The python\\ subfolder is missing, which means the archive was not fully
+    extracted or files were moved out of it. Re-extract the whole patch folder.
+    (As a fallback, installing Python 3 also works.)
 
 Why a patch instead of the files
 --------------------------------
@@ -440,6 +497,10 @@ and that digest is not in this bundle. Without a real installation of the exact
 version above, the bundle cannot be turned back into the game.
 
     tree sha256 (paths + sizes + file hashes): {t['tree_sha256']}
+
+The python/ folder is the official Windows embeddable CPython {C.PYTHON_EMBED['version']}
+(python.org, PSF licence in python/LICENSE.txt), unmodified, so this runs without
+installing anything.
 """
     (bundle / README_FILE).write_text(text, encoding="utf-8")
 
@@ -494,6 +555,11 @@ def run(*, verify: bool = True) -> bool:
 
     # 4. bundle
     shutil.copy2(C.repo_root() / "tools" / "release" / APPLY_SCRIPT, bundle / APPLY_SCRIPT)
+    interp = windows_python()
+    shutil.copytree(interp, bundle / "python")
+    interpreter_bytes = sum(p.stat().st_size for p in (bundle / "python").rglob("*") if p.is_file())
+    print(f"[patch] python/   : CPython {C.PYTHON_EMBED['version']} embeddable, "
+          f"{interpreter_bytes / 2**20:.1f} MiB (no install needed on Windows)")
     _write_wrappers(bundle)
     _write_readme(bundle, manifest, title_id, shell_vpk)
     (bundle / MANIFEST_FILE).write_text(
@@ -530,6 +596,15 @@ def verify_artifacts(shell_vpk: Path, bundle: Path, player: Path, manifest: dict
     for name in (PATCH_FILE, APPLY_SCRIPT, MANIFEST_FILE, README_FILE,
                  "APPLY_PATCH.bat", "apply-patch.sh"):
         checks.append(C.Check(f"bundle {name}", (bundle / name).is_file()))
+
+    # Windows needs no Python installation: the bundle carries its own interpreter.
+    pydir = bundle / "python"
+    needed = ["python.exe", "python3.dll", "python312.dll", "python312.zip",
+              "_lzma.pyd", "_hashlib.pyd", "LICENSE.txt"]
+    missing = [n for n in needed if not (pydir / n).is_file()]
+    checks.append(C.Check("bundled Windows interpreter", not missing,
+                          f"CPython {C.PYTHON_EMBED['version']}, {len(list(pydir.glob('*')))} files"
+                          if not missing else f"missing {', '.join(missing)}"))
 
     tgt = manifest["target"]
     payload_count = len(_walk(player / "Media", PAYLOAD_SKIP))

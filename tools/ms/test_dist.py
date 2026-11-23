@@ -95,6 +95,12 @@ def main() -> int:
         bundle = root / "bundle"
         bundle.mkdir()
         shutil.copy2(HERE.parent / "release" / "apply_patch.py", bundle / "apply_patch.py")
+        dist._write_wrappers(bundle)
+        bat = (bundle / "APPLY_PATCH.bat").read_text()
+        check("Windows wrapper prefers the bundled interpreter",
+              'if exist "python\\python.exe"' in bat
+              and 0 < bat.index("python\\python.exe") < bat.index('\"py -3\"'),
+              "python\\python.exe before any system fallback")
         patch = bundle / "payload.msp"
         manifest = dist.encode(data, payload, sources, seed, targets, tree_sha, TITLE_ID, patch)
         stats = manifest["stats"]
