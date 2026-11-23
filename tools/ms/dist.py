@@ -66,6 +66,9 @@ VOLATILE_NAMES = {
 VOLATILE_SUFFIXES = (".log",)
 
 PAYLOAD_SKIP = {"SymbolMap"}     # debug map, excluded from every VPK (package.py)
+# The payload file is the game's data folder. The zip must carry this name so that
+# extracting into ux0:app/<TITLE_ID>/ produces ux0:app/<TITLE_ID>/Media/<file>.
+PAYLOAD_PREFIX = "Media"
 # LZMA2 rather than DEFLATE: 224.8 MB vs 308.1 MB for the current payload (measured
 # 2026-11-22), and it is in the Python standard library on every official build.
 # The manifest records the codec, so the applier does not depend on this constant.
@@ -155,7 +158,8 @@ def target_entries(payload: Path) -> list[list]:
 # Reference zip (what the applier must reproduce byte for byte)
 # --------------------------------------------------------------------------------------
 
-def write_reference_zip(payload: Path, entries: list[list], out: Path) -> str:
+def write_reference_zip(payload: Path, entries: list[list], out: Path,
+                        prefix: str = PAYLOAD_PREFIX) -> str:
     A = _applier()
     out.parent.mkdir(parents=True, exist_ok=True)
     if out.exists():
@@ -163,7 +167,7 @@ def write_reference_zip(payload: Path, entries: list[list], out: Path) -> str:
     z = A.PayloadZip(out)
     try:
         for rel, size, _sha, _crc in entries:
-            z.open_entry(rel, size)
+            z.open_entry(f"{prefix}/{rel}" if prefix else rel, size)
             with open(payload / rel, "rb") as fh:
                 for chunk in iter(lambda: fh.read(1 << 20), b""):
                     z.write(chunk)
@@ -265,6 +269,7 @@ def encode(game_data: Path, payload: Path, sources: list[list], seed: bytes,
         "source": {"files": sources, "total": sum(f[1] for f in sources)},
         "target": {
             "zip_name": "MonsterSanctuaryVITA.zip",
+            "zip_prefix": PAYLOAD_PREFIX,
             "files": targets,
             "total": sum(f[1] for f in targets),
             "zip_sha256": zip_sha,
@@ -415,7 +420,9 @@ Steps
 
 4. On the Vita, in VitaShell, open the zip and extract it into
    ux0:app/{title_id}/
-   When asked, choose "replace the files".
+   When asked, choose "replace the files". The zip contains a Media/ folder, so
+   you should end up with ux0:app/{title_id}/Media/level0, .../Media/Metadata, and
+   so on - not level0 directly inside the app folder.
 
 5. Launch the game.
 
@@ -508,7 +515,7 @@ def run(*, verify: bool = True) -> bool:
     print(f"[patch] bundle    : {bundle}")
 
     # 6. checks + round trip through the shipped applier
-    checks = verify_artifacts(shell_vpk, bundle, player, manifest)
+    checks = verify_artifacts(shell_vpk, bundle, player, manifest, ref_zip)
     if verify:
         checks.append(_roundtrip(bundle, game_data, ref_zip, zip_sha))
     ok = C.report(checks)
@@ -518,7 +525,8 @@ def run(*, verify: bool = True) -> bool:
     return ok
 
 
-def verify_artifacts(shell_vpk: Path, bundle: Path, player: Path, manifest: dict) -> list[C.Check]:
+def verify_artifacts(shell_vpk: Path, bundle: Path, player: Path, manifest: dict,
+                     reference_zip: Path | None = None) -> list[C.Check]:
     checks: list[C.Check] = []
     names = []
     if shell_vpk.is_file():
@@ -541,6 +549,18 @@ def verify_artifacts(shell_vpk: Path, bundle: Path, player: Path, manifest: dict
     checks.append(C.Check("patch covers every payload file",
                           len(tgt["files"]) == payload_count,
                           f"{len(tgt['files'])} files, payload has {payload_count}"))
+    # The archive layout is what the player's file system has to look like: every entry
+    # under Media/, or the game cannot find its data after extraction.
+    if reference_zip and reference_zip.is_file():
+        with zipfile.ZipFile(reference_zip) as zf:
+            entries = zf.namelist()
+        stray = [n for n in entries if not n.startswith(PAYLOAD_PREFIX + "/")]
+        checks.append(C.Check("payload zip is rooted at Media/", not stray,
+                              f"{len(entries)} entries, all under {PAYLOAD_PREFIX}/"
+                              if not stray else f"{len(stray)} outside {PAYLOAD_PREFIX}/ e.g. {stray[:3]}"))
+        checks.append(C.Check("payload zip matches the payload tree",
+                              sorted(entries) == sorted(f"{PAYLOAD_PREFIX}/{f[0]}"
+                                                        for f in tgt["files"])))
     # No payload file may appear in the bundle under any name: compare content hashes, not
     # just names (a renamed copy would otherwise slip through).
     payload_hashes = {f[2] for f in tgt["files"]}

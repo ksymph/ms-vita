@@ -109,12 +109,18 @@ def main() -> int:
             check("output hash matches", hashlib.sha256(out.read_bytes()).hexdigest() == zip_sha)
             with zipfile.ZipFile(out) as zf:
                 names = zf.namelist()
-                check("zip entries", sorted(names) == sorted(t[0] for t in targets), f"{len(names)} entries")
-                check("empty file preserved", zf.read("empty.bin") == b"")
-                check("payload content", zf.read("new_asset.resource") == (payload / "new_asset.resource").read_bytes())
-                check("copy block content", zf.read("shared.bin") == (payload / "shared.bin").read_bytes())
+                check("zip entries", sorted(names) == sorted("Media/" + t[0] for t in targets),
+                      f"{len(names)} entries")
+                check("entries are rooted at Media/",
+                      all(n.startswith("Media/") for n in names) and len(names) > 0,
+                      "extracting into ux0:app/<TITLE_ID>/ must produce .../Media/<file>")
+                check("empty file preserved", zf.read("Media/empty.bin") == b"")
+                check("payload content",
+                      zf.read("Media/new_asset.resource") == (payload / "new_asset.resource").read_bytes())
+                check("copy block content",
+                      zf.read("Media/shared.bin") == (payload / "shared.bin").read_bytes())
                 check("add block content",
-                      zf.read("rewritten.bin") == (payload / "rewritten.bin").read_bytes(),
+                      zf.read("Media/rewritten.bin") == (payload / "rewritten.bin").read_bytes(),
                       "partially changed file")
 
         # --- rebuild with the same source: must be byte-identical ----------------------

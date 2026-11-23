@@ -149,6 +149,18 @@ def human(n: float) -> str:
     return f"{n:.1f} GiB"
 
 
+def entry_name(manifest: dict, rel: str) -> str:
+    """The zip path for a manifest entry.
+
+    The manifest lists files relative to the game's data folder; the archive has to carry
+    that folder (`Media/`) so extracting into ``ux0:app/<TITLE_ID>/`` lands where the player
+    reads. Without the prefix every asset would sit one level too high and the game would
+    not find its data.
+    """
+    prefix = manifest["target"].get("zip_prefix") or ""
+    return f"{prefix}/{rel}" if prefix else rel
+
+
 # --------------------------------------------------------------------------------------
 # Deterministic store-only zip writer (the applier and the encoder both use this)
 # --------------------------------------------------------------------------------------
@@ -428,12 +440,12 @@ def apply(patch_path: Path, game: Path, out_zip: Path, *, progress: bool = True)
             if idx >= len(target):
                 return
             name, size, _sha, _crc = target[idx]
-            writer.open_entry(name, size)
+            writer.open_entry(entry_name(manifest, name), size)
             if size:
                 return
 
     try:
-        writer.open_entry(target[0][0], target[0][1])
+        writer.open_entry(entry_name(manifest, target[0][0]), target[0][1])
         if target[0][1] == 0:
             advance_file()
         for kind, payload in patch.blocks():
