@@ -166,6 +166,34 @@ def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
             "--from", "4",
             "--to", "3",
         ]),
+        # MS-114: "Advanced Game Modes" is the only value row without a Confirm handler.
+        # `OptionsMenu.Update` changes a value row with Left/Right, but on this port the
+        # horizontal edge is consumed by the options `MenuList` before OptionsMenu sees it, so
+        # that row could not be enabled at all (operator report 2026-11-23: Cross changes every
+        # other row, D-pad Left/Right changes none). Prepend the same toggle
+        # `ChangeCurrentValue`'s "NGOptions" case performs, so Confirm works like it does on
+        # Screen Shake, Preview Dodge Chance and Timer. Nothing else moves: the NG+ branch still
+        # disables the row, and the row keeps its Left/Right path.
+        ("options-advanced-modes-confirm", [
+            "options-row-confirm",
+            "--method", "OptionsMenu::OnOptionsSelected",
+            "--row", "NGOptions",
+            "--field", "AlternateGameModes",
+        ]),
+        # MS-116: `MenuList.Update` reads the D-pad Left/Right edge unconditionally, and the
+        # `InputEntry` edge is single-consumer (`InputConsumed`), so a screen that reads the same
+        # edge in its own `Update` loses the press whenever the list's `Update` runs first. That
+        # is why *no* option value could be changed with the pad: `BaseOptions` has no
+        # `ConnectedMenuLeft`/`Right`, `SpecialBehaviorOnHorizontalBounds` is false and it is a
+        # single-list menu, so `ChangeSelectionHorizontaly` provably does nothing — but it still
+        # ate the edge before `OptionsMenu.Update`. Skip the block when the list has nothing to
+        # switch to. Nothing else changes: StatusMenu sets the neighbours, PagedMenuList and the
+        # ingame summary set the special behaviour, and multi-list screens have `ActiveListCount`
+        # > 1, so all of them still navigate. `code` re-reads the IL to keep the contract.
+        ("horizontal-nav-guard", [
+            "guard-horizontal-nav",
+            "--method", "MenuList::Update",
+        ]),
         # The PC title menu ends with an Exit item. A Vita game is left through the PS button's
         # LiveArea menu, and every native exit tried here tore the process down inside Unity's
         # pthread.suprx (runs 50-52), so the item is gone rather than wired to the kernel:
@@ -440,6 +468,67 @@ def _verify_close_deactivate_delay(out: Path) -> bool:
     return False
 
 
+def _verify_options_advanced_modes(out: Path) -> bool:
+    """`OptionsMenu::OnOptionsSelected` must toggle Advanced Game Modes on Confirm.
+
+    `options-row-confirm` errors when the row/flag members drift, but a future edit could drop
+    the step; read the IL back so the MS-114 contract is explicit in the build log. The row is
+    the only value row whose Left/Right path is unreachable on this port, so losing this patch
+    silently makes the setting read-only again.
+    """
+    dll = out / "Assembly-CSharp.dll"
+    args = ["dotnet", str(_rewriter_dll()), "il", str(dll), "OptionsMenu", "OnOptionsSelected"]
+    cp = C.run_host(args, check=False, timeout=300)
+    lines = ((cp.stdout or "") + (cp.stderr or "")).splitlines()
+    for i, line in enumerate(lines):
+        if '"NGOptions"' not in line and "NGOptions" not in line:
+            continue
+        window = "\n".join(lines[i:i + 16])
+        if "AlternateGameModes" in window and "RefreshPage" in window:
+            print("[code] options-advanced-modes-confirm verified: Confirm toggles NGOptions")
+            return True
+    print("[code] options-advanced-modes-confirm missing: OnOptionsSelected does not handle NGOptions")
+    print("\n".join(lines[:20]))
+    return False
+
+
+def _verify_horizontal_nav_guard(out: Path) -> bool:
+    """`MenuList::Update` must test the list's horizontal controls before consuming the edge.
+
+    `guard-horizontal-nav` errors when the block shape drifts, but a future edit could drop the
+    step; read the IL back so the MS-116 contract is explicit in the build log. The guard has to
+    run *before* `GetHorizontalAxisContinuous`, and the "no vertical edge" branch must enter it
+    (not jump past it to the block).
+    """
+    dll = out / "Assembly-CSharp.dll"
+    args = ["dotnet", str(_rewriter_dll()), "il", str(dll), "MenuList", "Update"]
+    cp = C.run_host(args, check=False, timeout=300)
+    lines = ((cp.stdout or "") + (cp.stderr or "")).splitlines()
+    horizontal = None
+    for i, line in enumerate(lines):
+        if "GetHorizontalAxisContinuous" in line:
+            horizontal = i
+            break
+    if horizontal is None:
+        print("[code] horizontal-nav-guard missing: MenuList::Update has no horizontal block")
+        print("\n".join(lines[-10:]))
+        return False
+    before = "\n".join(lines[max(0, horizontal - 24):horizontal])
+    for member in ("ConnectedMenuLeft", "ConnectedMenuRight", "SpecialBehaviorOnHorizontalBounds",
+                   "ActiveListCount"):
+        if member not in before:
+            print(f"[code] horizontal-nav-guard missing: {member} is not tested before the edge")
+            print(before)
+            return False
+    # The vertical-zero branch must land on the guard, otherwise the block still runs always.
+    for line in lines[max(0, horizontal - 26):horizontal]:
+        if "brfalse" in line and "ldarg.0" in line:
+            print("[code] horizontal-nav-guard verified: the edge is only read when the list can use it")
+            return True
+    print("[code] horizontal-nav-guard missing: the vertical-zero branch does not enter the guard")
+    return False
+
+
 def _verify_particle_clear(out: Path) -> bool:
     """The MS-202 pair must be present: Close clears, Open resumes.
 
@@ -561,6 +650,21 @@ def run(*, force: bool = False) -> bool:
     if not _verify_rewired_surface(out):
         return False
 
+    # Run 103 shipped a hand-built `List<string>::get_Item` reference (concrete `string` return
+    # instead of the compiler's `!0`). Cecil wrote it happily and IL2CPP only complained on the
+    # console: `Error: called non-existent method List`1<string>::get_Item`, which killed the whole
+    # `OptionsMenu.OnOptionsSelected` call for every row. Fail the stage here instead.
+    lint = ["dotnet", str(_rewriter_dll()), "lint-generic-members",
+            str(out / "Assembly-CSharp.dll")]
+    for p in _managed_search_paths():
+        lint += ["--path", p]
+    cp = C.run_host(lint, check=False, timeout=600)
+    print((cp.stdout or "").strip() or (cp.stderr or "").strip())
+    if cp.returncode != 0:
+        print("[code] lint-generic-members failed: a member reference on a generic instance is "
+              "not compiler-shaped; IL2CPP will throw 'called non-existent method' on device")
+        return False
+
     # MS-401: fail the stage if the map-tile cache cleanup patch is ever dropped. The rewriter's
     # append-call already errors when MapMenu.Close/Clear go missing, but a future edit could
     # remove the step itself; this check makes the IL contract explicit.
@@ -577,6 +681,12 @@ def run(*, force: bool = False) -> bool:
         return False
 
     if not _verify_close_deactivate_delay(out):
+        return False
+
+    if not _verify_options_advanced_modes(out):
+        return False
+
+    if not _verify_horizontal_nav_guard(out):
         return False
 
     if not _verify_particle_clear(out):

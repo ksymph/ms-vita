@@ -313,7 +313,9 @@ namespace MS.Vita
 
             // A cutscene/level that loads but draws nothing is indistinguishable from one that
             // never loaded once the transition fade is up: the music keeps playing in both
-            // cases. A per-scene frame dump answers that question from the log alone.
+            // cases. A per-scene frame dump answers that question from the log alone — but it is
+            // a back-buffer readback plus a PNG encode of 960x544, which costs a visible stutter
+            // (~1.7 s in run 99) every time the player walks into a new area. Dev builds only.
             if (scene.name == "MainMenu" || scene.name == "MainScene") return;
             if (!ProbedScenes.Add(scene.name)) return;
             StartCoroutine(SceneProbe(scene.name));
@@ -331,8 +333,10 @@ namespace MS.Vita
             {
                 BootLog.Log("scene[" + name + "] settled probe failed: " + e.GetType().Name);
             }
-            Frame("scene-" + Sanitize(name), ProbeCols, ProbeRows);
 #if MS_DEV_DIAG
+            // Dev only: the `frame[scene-…]` luminance map and PNG. The readback is the whole
+            // cost of the settled probe, so it must never run in a shipped build.
+            Frame("scene-" + Sanitize(name), ProbeCols, ProbeRows);
             // Dev only: what particles survived the transition and what this scene keeps resident.
             DevDiag.OnSceneSettled(name);
 #endif
@@ -650,7 +654,9 @@ namespace MS.Vita
             Renderer[] renderers = UnityEngine.Object.FindObjectsOfType<Renderer>();
             DumpCameras(renderers);
             ProbeMenuState();
+#if MS_DEV_DIAG
             Frame("title", ProbeCols, ProbeRows);
+#endif
         }
 
         /// <summary>Camera and scene facts. Read-only — nothing here changes what is rendered.</summary>
@@ -864,6 +870,11 @@ namespace MS.Vita
             }
         }
 
+        // Dev builds only: a 960x544 back-buffer readback, `GetPixels32` and a PNG encode cost a
+        // visible stutter on the device (run 99 logged a 1.76 s frame on every area load), and a
+        // shipped game must not hitch when the player walks into a new room. The cheap scene
+        // summary, camera dump and `pixelcam:` line still ship in release (MS-115).
+#if MS_DEV_DIAG
         /// <summary>
         /// Capture the finished frame as a PNG next to the log, plus a coarse luminance map.
         /// `ReadPixels` from the back buffer is the only way to see what the console really shows.
@@ -954,6 +965,7 @@ namespace MS.Vita
         {
             return (color.r * 30 + color.g * 59 + color.b * 11) / 100;
         }
+#endif
     }
 
     /// <summary>

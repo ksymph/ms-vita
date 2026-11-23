@@ -132,6 +132,12 @@ internal static class Program
                     return MethodReturn(args.Skip(1).ToArray());
                 case "skip-option-rows":
                     return SkipOptionRows(args.Skip(1).ToArray());
+                case "options-row-confirm":
+                    return OptionsRowConfirm(args.Skip(1).ToArray());
+                case "lint-generic-members":
+                    return LintGenericMembers(args.Skip(1).ToArray());
+                case "guard-horizontal-nav":
+                    return GuardHorizontalNav(args.Skip(1).ToArray());
                 case "inject-pinvoke":
                     return InjectPInvoke(args.Skip(1).ToArray());
                 case "drop-menu-item":
@@ -3363,6 +3369,507 @@ internal static class Program
 
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
         module.Write(outPath);
+        return 0;
+    }
+
+    /// <summary>
+    /// Resolver for the lint: indexes every `*.dll` in the search directories by **assembly
+    /// name**, not file name. The staging folder is renamed late (`Assembly-CSharp.dll` holds the
+    /// assembly `MS.Vita.Game`, `Assembly-CSharp-firstpass.dll` holds `MS.Vita.Firstpass`), so
+    /// Cecil's file-name-based default resolver cannot find the second one mid-stage.
+    /// </summary>
+    private sealed class DirectoryAssemblyResolver : BaseAssemblyResolver
+    {
+        private readonly Dictionary<string, string> _map =
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        public void Index(string directory)
+        {
+            if (string.IsNullOrEmpty(directory) || !Directory.Exists(directory)) return;
+            foreach (var file in Directory.GetFiles(directory, "*.dll"))
+            {
+                try
+                {
+                    using var probe = AssemblyDefinition.ReadAssembly(
+                        file, new ReaderParameters { ReadSymbols = false });
+                    _map[probe.Name.Name] = file;
+                }
+                catch (Exception)
+                {
+                    // Not a managed assembly (or a corrupt one); the resolver will report it if
+                    // the module actually needs it.
+                }
+            }
+        }
+
+        public override AssemblyDefinition Resolve(AssemblyNameReference name, ReaderParameters parameters)
+        {
+            if (_map.TryGetValue(name.Name, out var path))
+            {
+                return AssemblyDefinition.ReadAssembly(path, parameters);
+            }
+            return base.Resolve(name, parameters);
+        }
+    }
+
+    /// <summary>
+    /// guard-horizontal-nav — a `MenuList` must not swallow D-pad Left/Right it cannot use.
+    ///
+    /// `MenuList.Update` unconditionally reads the horizontal edge
+    /// (`InputController.GetHorizontalAxisContinuous()`), and `InputEntry.GetKeyDown` marks the
+    /// crossing `InputConsumed`, so any screen that reads the same edge in its own `Update` loses
+    /// it whenever the list's `Update` runs first. That was the options menu: `BaseOptions` has no
+    /// `ConnectedMenuLeft`/`Right`, `SpecialBehaviorOnHorizontalBounds` is false and it is a
+    /// single-list menu, so `ChangeSelectionHorizontaly` provably does nothing — yet it ate the
+    /// press, and `OptionsMenu.Update` could never change a value with the pad (MS-116).
+    ///
+    /// Skip the whole horizontal block when the list has nothing to do with the edge:
+    ///
+    ///     if (ConnectedMenuLeft != null || ConnectedMenuRight != null ||
+    ///         SpecialBehaviorOnHorizontalBounds || ActiveListCount > 1) {
+    ///         …original GetHorizontalAxisContinuous block…
+    ///     }
+    ///
+    /// The controls are unchanged: `StatusMenu` sets the neighbours, `PagedMenuList` and the
+    /// ingame summary set the special behaviour, and multi-list screens (input page, skills) have
+    /// `ActiveListCount > 1`. Screens that read the edge themselves (Options, Map, Trade) now get
+    /// it, which is what the PC build does.
+    ///
+    ///     guard-horizontal-nav <in> <out> --method MenuList::Update
+    /// </summary>
+    private static int GuardHorizontalNav(string[] args)
+    {
+        if (args.Length < 3)
+        {
+            Console.Error.WriteLine("usage: msrewriter guard-horizontal-nav <in.dll> <out.dll> "
+                                    + "--method Type::Name");
+            return 1;
+        }
+        string inPath = args[0], outPath = args[1], methodSpec = null;
+        for (int i = 2; i < args.Length; i++)
+        {
+            if (args[i] == "--method") methodSpec = args[++i];
+            else
+            {
+                Console.Error.WriteLine($"guard-horizontal-nav: unknown option {args[i]}");
+                return 1;
+            }
+        }
+        if (methodSpec == null)
+        {
+            Console.Error.WriteLine("guard-horizontal-nav: need --method");
+            return 1;
+        }
+
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+        int split = methodSpec.LastIndexOf("::", StringComparison.Ordinal);
+        var type = split < 0 ? null : module.GetType(methodSpec[..split]);
+        var method = type?.Methods.FirstOrDefault(m => m.Name == methodSpec[(split + 2)..] && m.HasBody);
+        if (type == null || method == null)
+        {
+            Console.Error.WriteLine($"guard-horizontal-nav: method not found: {methodSpec}");
+            return 1;
+        }
+
+        var instructions = method.Body.Instructions;
+        int horizontal = -1;
+        for (int i = 0; i < instructions.Count; i++)
+        {
+            if (instructions[i].Operand is MethodReference callee &&
+                callee.Name == "GetHorizontalAxisContinuous")
+            {
+                if (horizontal >= 0)
+                {
+                    Console.Error.WriteLine($"guard-horizontal-nav: {methodSpec} has two "
+                                            + "GetHorizontalAxisContinuous calls");
+                    return 1;
+                }
+                horizontal = i;
+            }
+        }
+        if (horizontal < 1 || instructions[horizontal - 1].Operand is not MethodReference owner ||
+            owner.Name != "get_Instance")
+        {
+            Console.Error.WriteLine($"guard-horizontal-nav: {methodSpec} has no horizontal block");
+            return 1;
+        }
+
+        // The block must end with `callvirt ChangeSelectionHorizontaly; ret` — the guard jumps
+        // straight to that ret when the list cannot use the edge.
+        int change = -1;
+        for (int i = horizontal + 1; i < instructions.Count; i++)
+        {
+            if (instructions[i].Operand is MethodReference changed &&
+                changed.Name == "ChangeSelectionHorizontaly")
+            {
+                change = i;
+                break;
+            }
+        }
+        if (change < 0 || change + 1 >= instructions.Count ||
+            instructions[change + 1].OpCode != OpCodes.Ret)
+        {
+            Console.Error.WriteLine($"guard-horizontal-nav: {methodSpec} does not end its "
+                                    + "horizontal block with ChangeSelectionHorizontaly; ret");
+            return 1;
+        }
+
+        var leftGetter = type.Methods.FirstOrDefault(m => m.Name == "get_ConnectedMenuLeft");
+        var rightGetter = type.Methods.FirstOrDefault(m => m.Name == "get_ConnectedMenuRight");
+        var listCountGetter = type.Methods.FirstOrDefault(m => m.Name == "get_ActiveListCount");
+        var special = type.Fields.FirstOrDefault(f => f.Name == "SpecialBehaviorOnHorizontalBounds");
+        if (leftGetter == null || rightGetter == null || listCountGetter == null || special == null)
+        {
+            Console.Error.WriteLine("guard-horizontal-nav: cannot resolve "
+                                    + "ConnectedMenuLeft/ConnectedMenuRight/ActiveListCount/"
+                                    + "SpecialBehaviorOnHorizontalBounds");
+            return 1;
+        }
+
+        var start = instructions[horizontal - 1];
+        var end = instructions[change + 1];
+        // Idempotent: the guard's own field read sits right before the block.
+        for (int i = Math.Max(0, horizontal - 20); i < horizontal; i++)
+        {
+            if (instructions[i].Operand is FieldReference f && f.Name == "SpecialBehaviorOnHorizontalBounds")
+            {
+                Console.WriteLine($"guard-horizontal-nav {methodSpec}: already applied");
+                Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+                module.Write(outPath);
+                return 0;
+            }
+        }
+
+        var il = method.Body.GetILProcessor();
+        var allowed = start;   // branch target: the original block
+        var guardStart = Instruction.Create(OpCodes.Ldarg_0);
+        var inserted = new List<Instruction>
+        {
+            guardStart,
+            Instruction.Create(OpCodes.Call, leftGetter),
+            Instruction.Create(OpCodes.Brtrue, allowed),
+            Instruction.Create(OpCodes.Ldarg_0),
+            Instruction.Create(OpCodes.Call, rightGetter),
+            Instruction.Create(OpCodes.Brtrue, allowed),
+            Instruction.Create(OpCodes.Ldarg_0),
+            Instruction.Create(OpCodes.Ldfld, special),
+            Instruction.Create(OpCodes.Brtrue, allowed),
+            Instruction.Create(OpCodes.Ldarg_0),
+            Instruction.Create(OpCodes.Call, listCountGetter),
+            Instruction.Create(OpCodes.Ldc_I4_1),
+            Instruction.Create(OpCodes.Cgt),
+            Instruction.Create(OpCodes.Brtrue, allowed),
+            Instruction.Create(OpCodes.Br, end),
+        };
+
+        // Retarget every *existing* branch that entered the horizontal block so it enters the
+        // guard instead. Without this the "vertical == 0" fall-through (`brfalse start`) jumps
+        // past the guard and the block runs unconditionally, which is exactly the bug being fixed
+        // — the guard has to run on the ordinary no-vertical-edge frame.
+        int retargeted = 0;
+        foreach (var instruction in instructions)
+        {
+            if (!(instruction.Operand is Instruction target) || !ReferenceEquals(target, start)) continue;
+            instruction.Operand = guardStart;
+            retargeted++;
+        }
+        if (retargeted == 0)
+        {
+            Console.Error.WriteLine($"guard-horizontal-nav: {methodSpec} has no branch into the "
+                                    + "horizontal block; the guard would never run");
+            return 1;
+        }
+
+        foreach (var instruction in inserted)
+        {
+            il.InsertBefore(start, instruction);
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        Console.WriteLine($"guard-horizontal-nav {methodSpec}: skips the horizontal edge when the "
+                          + $"list has no neighbours, no special behaviour and one list "
+                          + $"({retargeted} entry branch(es) moved)");
+        return 0;
+    }
+
+    /// <summary>
+    /// lint-generic-members — reject member references that IL2CPP cannot resolve.
+    ///
+    /// A `MemberRef` whose declaring type is a generic **instance** (`List<string>`) must carry
+    /// the generic parameter form in its signature (`!0 get_Item(int32)`), which is what every
+    /// C# compiler emits and what IL2CPP instantiates. A hand-built Cecil reference that writes
+    /// the *concrete* type instead (`string get_Item(int32)`) resolves fine at build time and
+    /// then throws on device: `Error: called non-existent method
+    /// List`1<string>::get_Item(System.Int32)` (run 103, `MS-114`).
+    ///
+    /// The check: for every method reference on a generic instance, resolve the method on the
+    /// generic type definition and require that any position the definition declares as a generic
+    /// parameter is also a generic parameter in the reference. `GenericInstanceMethod` refs
+    /// (`Enumerable.Any<T>`) legitimately carry concrete arguments and are skipped.
+    ///
+    ///     msrewriter lint-generic-members <in.dll> [--path DIR]...
+    /// </summary>
+    private static int LintGenericMembers(string[] args)
+    {
+        if (args.Length < 1)
+        {
+            Console.Error.WriteLine("usage: msrewriter lint-generic-members <in.dll> [--path DIR]...");
+            return 1;
+        }
+
+        var resolver = new DirectoryAssemblyResolver();
+        resolver.Index(Path.GetDirectoryName(Path.GetFullPath(args[0]))!);
+        for (int i = 1; i < args.Length; i++)
+        {
+            if (args[i] == "--path" && i + 1 < args.Length) resolver.Index(args[i + 1]);
+        }
+        using var module = ModuleDefinition.ReadModule(
+            args[0], new ReaderParameters { InMemory = true, AssemblyResolver = resolver });
+        int checkedRefs = 0, findings = 0;
+        foreach (var reference in module.GetMemberReferences())
+        {
+            if (!(reference is MethodReference mr) || mr is GenericInstanceMethod) continue;
+            if (!(mr.DeclaringType is GenericInstanceType instance)) continue;
+            var definitionType = instance.ElementType.Resolve();
+            if (definitionType == null) continue;
+            var definition = definitionType.Methods.FirstOrDefault(
+                m => m.Name == mr.Name && m.Parameters.Count == mr.Parameters.Count);
+            if (definition == null)
+            {
+                Console.Error.WriteLine($"UNDEFINED {mr.FullName} (no matching method on "
+                                        + $"{definitionType.FullName})");
+                findings++;
+                continue;
+            }
+            checkedRefs++;
+            if (IsMismatch(definition.ReturnType, mr.ReturnType))
+            {
+                Console.Error.WriteLine($"CONCRETE {mr.FullName}: return type is a generic parameter "
+                                        + $"in {definitionType.Name}.{definition.Name}");
+                findings++;
+                continue;
+            }
+            for (int i = 0; i < definition.Parameters.Count; i++)
+            {
+                if (IsMismatch(definition.Parameters[i].ParameterType, mr.Parameters[i].ParameterType))
+                {
+                    Console.Error.WriteLine($"CONCRETE {mr.FullName}: parameter {i} is a generic "
+                                            + $"parameter in {definitionType.Name}.{definition.Name}");
+                    findings++;
+                    break;
+                }
+            }
+        }
+
+        if (findings > 0)
+        {
+            Console.Error.WriteLine($"lint-generic-members: {findings} unresolvable member "
+                                    + $"reference(s) in {Path.GetFileName(args[0])}");
+            return 1;
+        }
+        Console.WriteLine($"lint-generic-members: {checkedRefs} generic-instance member "
+                          + "reference(s) are compiler-shaped");
+        return 0;
+
+        // A reference type is wrong when the definition declares a generic parameter but the
+        // reference substituted a concrete (or differently-shaped) type. Arrays/byrefs of a
+        // generic parameter are fine too.
+        static bool IsMismatch(TypeReference definition, TypeReference reference)
+        {
+            if (definition is GenericParameter)
+            {
+                return !(reference is GenericParameter);
+            }
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// options-row-confirm — give a value row that has no confirm handler a Confirm path.
+    ///
+    /// `OptionsMenu.Update` changes a value row with Left/Right only, and `ChangeCurrentValue`
+    /// already has a case for every row it shows. `OnOptionsSelected` (the Confirm handler) has a
+    /// case for every boolean except `NGOptions` ("Advanced Game Modes"), so that row is the only
+    /// one a pad cannot change on this port: the horizontal edge is consumed by the options
+    /// `MenuList` before `OptionsMenu.Update` sees it (device report 2026-11-23, MS-114).
+    ///
+    /// This prepends the exact toggle the Left/Right path performs, so Confirm works on that row
+    /// like it does on Screen Shake / Preview Dodge Chance / Timer. Nothing else changes: the
+    /// NG+ branch still disables the row (`MenuList.ItemSelected` returns before this code), and
+    /// the row keeps its Left/Right path for builds where horizontal input reaches it.
+    ///
+    /// The row name is read from the method's **own first local** (`string text =
+    /// optionNames[GetCurrentOptionIndex()];`, emitted as `... callvirt get_Item; stloc.0`).
+    /// Do not re-read the list here: a hand-built `MethodReference` to
+    /// `List<string>::get_Item` resolves at build time but IL2CPP then throws
+    /// "called non-existent method List`1<string>::get_Item" at runtime (run 103), because the
+    /// compiler emits `!0 get_Item(int32)` on the generic *instance* and a concrete
+    /// `string get_Item(int32)` is not the same method. `ldloc.0` + `string::op_Equality` has no
+    /// generic surface at all.
+    ///
+    ///     if (text == row) {
+    ///         OptionsManager.Instance.OptionsData.AlternateGameModes = !…;
+    ///         RefreshPage();
+    ///         return;
+    ///     }
+    ///
+    ///     options-row-confirm <in> <out> --method Type::Name --row "NGOptions" --field Field
+    /// </summary>
+    private static int OptionsRowConfirm(string[] args)
+    {
+        if (args.Length < 4)
+        {
+            Console.Error.WriteLine("usage: msrewriter options-row-confirm <in.dll> <out.dll> "
+                                    + "--method Type::Name --row \"NGOptions\" --field FieldName");
+            return 1;
+        }
+
+        string inPath = args[0], outPath = args[1], methodSpec = null, row = null, fieldName = null;
+        for (int i = 2; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--method": methodSpec = args[++i]; break;
+                case "--row": row = args[++i]; break;
+                case "--field": fieldName = args[++i]; break;
+                default:
+                    Console.Error.WriteLine($"options-row-confirm: unknown option {args[i]}");
+                    return 1;
+            }
+        }
+        if (methodSpec == null || row == null || fieldName == null)
+        {
+            Console.Error.WriteLine("options-row-confirm: need --method, --row and --field");
+            return 1;
+        }
+
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+        int split = methodSpec.LastIndexOf("::", StringComparison.Ordinal);
+        var type = split < 0 ? null : module.GetType(methodSpec[..split]);
+        var method = type?.Methods.FirstOrDefault(m => m.Name == methodSpec[(split + 2)..] && m.HasBody);
+        if (type == null || method == null)
+        {
+            Console.Error.WriteLine($"options-row-confirm: method not found: {methodSpec}");
+            return 1;
+        }
+        if (method.Parameters.Count != 1 || method.ReturnType.MetadataType != MetadataType.Void)
+        {
+            Console.Error.WriteLine($"options-row-confirm: {methodSpec} is not void(MenuListItem)");
+            return 1;
+        }
+        if (method.Body.Variables.Count == 0 ||
+            method.Body.Variables[0].VariableType.MetadataType != MetadataType.String)
+        {
+            Console.Error.WriteLine($"options-row-confirm: {methodSpec} local 0 is not a string");
+            return 1;
+        }
+        if (method.Body.HasExceptionHandlers)
+        {
+            // Inserting before the body cannot disturb handler boundaries: Cecil keeps them tied
+            // to instruction objects, so a try/finally (the Resolution foreach) simply starts
+            // after this prologue. Note it so the build log says why.
+            Console.WriteLine($"options-row-confirm {methodSpec}: {method.Body.ExceptionHandlers.Count} "
+                              + "exception handler(s); inserting before the try region");
+        }
+
+        var managerType = module.GetType(type.Namespace == null || type.Namespace.Length == 0
+            ? "OptionsManager" : $"{type.Namespace}.OptionsManager");
+        var instanceGetter = managerType?.Properties.FirstOrDefault(p => p.Name == "Instance")?.GetMethod;
+        var optionsData = managerType?.Fields.FirstOrDefault(f => f.Name == "OptionsData");
+        var dataType = optionsData?.FieldType.Resolve();
+        var flagField = dataType?.Fields.FirstOrDefault(f => f.Name == fieldName);
+        var refresh = type.Methods.FirstOrDefault(m => m.Name == "RefreshPage"
+                                                     && m.Parameters.Count == 0
+                                                     && m.ReturnType.MetadataType == MetadataType.Void);
+        if (refresh == null || instanceGetter == null || optionsData == null || flagField == null ||
+            flagField.FieldType.MetadataType != MetadataType.Boolean)
+        {
+            Console.Error.WriteLine($"options-row-confirm: cannot resolve the members "
+                                    + $"(RefreshPage={refresh != null}, OptionsManager.Instance={instanceGetter != null}, "
+                                    + $"OptionsData={optionsData != null}, {fieldName}={flagField != null})");
+            return 1;
+        }
+        // The row name must be the one the value-change path switches on, or the injected branch
+        // would silently never match.
+        var changeMethod = type.Methods.FirstOrDefault(m => m.Name == "ChangeCurrentValue");
+        if (changeMethod == null || !changeMethod.Body.Instructions.Any(i => i.OpCode == OpCodes.Ldstr && (string)i.Operand == row))
+        {
+            Console.Error.WriteLine($"options-row-confirm: ChangeCurrentValue has no '{row}' case");
+            return 1;
+        }
+
+        var textLocal = method.Body.Variables[0];
+        // Anchor on the original store of the row name, and require the compiler shape in front
+        // of it: ldarg.0; ldfld optionNames; …; callvirt get_Item; stloc.0 (`stloc.0` is its own
+        // single-byte opcode with no operand).
+        int storeIndex = -1;
+        for (int i = 0; i < method.Body.Instructions.Count; i++)
+        {
+            var candidate = method.Body.Instructions[i];
+            bool storesText = candidate.OpCode == OpCodes.Stloc_0 ||
+                              ((candidate.OpCode == OpCodes.Stloc || candidate.OpCode == OpCodes.Stloc_S) &&
+                               ReferenceEquals(candidate.Operand, textLocal));
+            if (!storesText) continue;
+            storeIndex = i;
+            break;
+        }
+        if (storeIndex < 4 ||
+            method.Body.Instructions[storeIndex - 1].OpCode != OpCodes.Callvirt ||
+            !(method.Body.Instructions[storeIndex - 1].Operand is MethodReference getItem) ||
+            getItem.Name != "get_Item")
+        {
+            Console.Error.WriteLine($"options-row-confirm: {methodSpec} does not start with "
+                                    + "`text = optionNames[GetCurrentOptionIndex()]`");
+            return 1;
+        }
+
+        // Idempotent: look for the row literal our branch adds.
+        if (method.Body.Instructions.Take(storeIndex + 24).Any(
+                i => i.OpCode == OpCodes.Ldstr && (string)i.Operand == row))
+        {
+            Console.WriteLine($"options-row-confirm {methodSpec}: already applied");
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+            module.Write(outPath);
+            return 0;
+        }
+
+        var stringType = module.TypeSystem.String;
+        var equality = new MethodReference("op_Equality", module.TypeSystem.Boolean, stringType)
+        {
+            HasThis = false,
+        };
+        equality.Parameters.Add(new ParameterDefinition(stringType));
+        equality.Parameters.Add(new ParameterDefinition(stringType));
+
+        var il = method.Body.GetILProcessor();
+        var after = method.Body.Instructions[storeIndex + 1];
+        var inserted = new List<Instruction>
+        {
+            Instruction.Create(OpCodes.Ldloc, textLocal),
+            Instruction.Create(OpCodes.Ldstr, row),
+            Instruction.Create(OpCodes.Call, equality),
+            Instruction.Create(OpCodes.Brfalse, after),
+            // Same objects the NG+ branch reads: OptionsManager.Instance.OptionsData.
+            Instruction.Create(OpCodes.Call, instanceGetter),
+            Instruction.Create(OpCodes.Ldfld, optionsData),
+            Instruction.Create(OpCodes.Dup),
+            Instruction.Create(OpCodes.Ldfld, flagField),
+            Instruction.Create(OpCodes.Ldc_I4_0),
+            Instruction.Create(OpCodes.Ceq),
+            Instruction.Create(OpCodes.Stfld, flagField),
+            Instruction.Create(OpCodes.Ldarg_0),
+            Instruction.Create(OpCodes.Call, refresh),
+            Instruction.Create(OpCodes.Ret),
+        };
+        foreach (var instruction in inserted)
+        {
+            il.InsertBefore(after, instruction);
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        Console.WriteLine($"options-row-confirm {methodSpec}: '{row}' also toggles on confirm");
         return 0;
     }
 
