@@ -325,6 +325,16 @@ def vpk_path() -> Path:
     return builds_dir() / f"ms-{target_version()}-vita.vpk"
 
 
+def shell_vpk_path() -> Path:
+    """Release VPK: same app, no ``Media/`` - the data arrives from the patch bundle."""
+    return builds_dir() / f"ms-{target_version()}-vita-shell.vpk"
+
+
+def patch_dir() -> Path:
+    """The release bundle a user downloads (applier, manifest, payload delta, README)."""
+    return builds_dir() / f"ms-{target_version()}-vita-patch"
+
+
 # --------------------------------------------------------------------------------------
 # Small utilities
 # --------------------------------------------------------------------------------------

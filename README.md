@@ -46,6 +46,10 @@ tools/ms/
   qr_rules.py            # social-link QR art → scaled Resources textures + popup script
   shim.py                # build the Rewired shim and the boot log sink
   package.py             # .self -> eboot.bin (trial flag) -> VPK
+  dist.py                # shell VPK + ownership-gated data patch (release artifacts)
+  test_dist.py           # patch-format round trip in seconds, no game copy needed
+tools/release/
+  apply_patch.py         # the applier that ships to players (stdlib only; format authority)
 tools/rewriter/          # Mono.Cecil tool: rename/stub/drop/guard/method ops/resolve
 tools/compat/            # RewiredShim (Rewired_Core replacement), VitaBoot (log sink)
 tools/unity/BuildPSP2.cs # editor-side PSP2 build entry point (C# 4)

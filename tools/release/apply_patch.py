@@ -1,0 +1,579 @@
+#!/usr/bin/env python3
+"""Rebuild the Monster Sanctuary Vita data payload from your own PC copy.
+
+This file ships inside the patch bundle. It is also the format authority for the build
+side (``tools/ms/dist.py`` imports it), so the encoder and the decoder cannot drift.
+
+Why a patch and not the files
+-----------------------------
+The Vita payload contains Monster Sanctuary's own assets. Shipping them would be
+redistribution, so the patch carries *instructions* instead: bytes copied out of your
+installation, plus the bytes that differ from it. The bytes that differ are masked with a
+keystream derived from a digest of your own files, so the patch on its own is not a copy of
+the payload - it only becomes one when applied to a copy you already own.
+
+Requirements: Python 3.8+ (standard library only). No Unity, no SDK, no Wine.
+
+Usage
+-----
+    python3 apply_patch.py                     # find the game next to this script
+    python3 apply_patch.py --game "D:/Steam/steamapps/common/Monster Sanctuary"
+    python3 apply_patch.py --list              # what the patch expects / produces
+    python3 apply_patch.py --verify-only       # check the game copy, write nothing
+
+The result is one file, ``MonsterSanctuaryVITA.zip``, to extract over the installed app
+with VitaShell (see README.txt).
+"""
+
+from __future__ import annotations
+
+import argparse
+import bisect
+import hashlib
+import json
+import os
+import struct
+import sys
+import time
+import zipfile
+import zlib
+from pathlib import Path
+
+MAGIC = b"MSVPATCH"
+FORMAT_VERSION = 1
+
+BLOCK_COPY = 1
+BLOCK_ADD = 2
+
+CHUNK = 1 << 20
+ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
+
+CODEC_DEFLATE = "deflate"
+CODEC_LZMA2 = "lzma2"
+# Wire constant: the LZMA2 preset fixes dictionary size and lc/lp/pb, so the decoder must use
+# the same value. Changing it invalidates every patch already published.
+COMPRESS_LEVEL = 6
+
+
+# --------------------------------------------------------------------------------------
+# Format primitives (shared with the build side)
+# --------------------------------------------------------------------------------------
+
+def pack_varint(value: int) -> bytes:
+    """Base-128, most-significant group first, high bit = continuation."""
+    if value < 0:
+        raise ValueError("varint must be non-negative")
+    groups = []
+    while True:
+        groups.append(value & 0x7F)
+        value >>= 7
+        if not value:
+            break
+    groups.reverse()
+    return bytes([g | 0x80 for g in groups[:-1]] + [groups[-1]])
+
+
+def unpack_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    value = 0
+    while True:
+        if pos >= len(buf):
+            raise ValueError("truncated varint")
+        byte = buf[pos]
+        pos += 1
+        value = (value << 7) | (byte & 0x7F)
+        if not byte & 0x80:
+            return value, pos
+
+
+def keystream(seed: bytes, index: int, length: int) -> bytes:
+    """SHAKE-256 keystream for ADD block ``index``.
+
+    ``seed`` is the SHA-256 of the whole source stream. It is never published - it can only
+    be produced by hashing the real game files - so the patch alone does not contain the
+    payload. This is not encryption (there is no secret to crack); it is what makes the
+    patch useless without the copy it was built from.
+    """
+    return hashlib.shake_256(seed + struct.pack("<Q", index)).digest(length)
+
+
+def xor_bytes(data: bytes, stream: bytes) -> bytes:
+    """XOR via big integers: the whole block is one C-level operation."""
+    if not data:
+        return b""
+    a = int.from_bytes(data, "big")
+    b = int.from_bytes(stream, "big")
+    return (a ^ b).to_bytes(len(data), "big")
+
+
+def mask_block(seed: bytes, index: int, data: bytes) -> bytes:
+    """Symmetric: masking and unmasking are the same operation."""
+    return xor_bytes(data, keystream(seed, index, len(data)))
+
+
+def compress(codec: str, data: bytes, level: int = COMPRESS_LEVEL) -> bytes:
+    if codec == CODEC_DEFLATE:
+        c = zlib.compressobj(level, zlib.DEFLATED, -15)
+        return c.compress(data) + c.flush()
+    if codec == CODEC_LZMA2:
+        import lzma
+        c = lzma.LZMACompressor(format=lzma.FORMAT_RAW,
+                                filters=[{"id": lzma.FILTER_LZMA2, "preset": level}])
+        return c.compress(data) + c.flush()
+    raise SystemExit(f"unknown codec {codec!r}")
+
+
+def decompress(codec: str, data: bytes, size: int) -> bytes:
+    if codec == CODEC_DEFLATE:
+        out = zlib.decompress(data, -15)
+    elif codec == CODEC_LZMA2:
+        try:
+            import lzma
+        except ImportError:
+            raise SystemExit(
+                "this Python was built without the lzma module, which this patch needs.\n"
+                "Install the full Python 3 package (on Debian/Ubuntu: python3-lzma) and retry.")
+        out = lzma.decompress(data, format=lzma.FORMAT_RAW,
+                              filters=[{"id": lzma.FILTER_LZMA2, "preset": COMPRESS_LEVEL}])
+    else:
+        raise SystemExit(f"patch uses unknown codec {codec!r}; use a newer apply_patch.py")
+    if len(out) != size:
+        raise SystemExit(f"corrupt patch: block inflated to {len(out)} B, expected {size} B")
+    return out
+
+
+def human(n: float) -> str:
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if n < 1024 or unit == "GiB":
+            return f"{int(n)} B" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} GiB"
+
+
+# --------------------------------------------------------------------------------------
+# Deterministic store-only zip writer (the applier and the encoder both use this)
+# --------------------------------------------------------------------------------------
+
+class PayloadZip:
+    """Writes the payload zip the way VitaShell expects it, reproducibly.
+
+    Store-only (the patch is already compressed), fixed 1980-01-01 timestamps, entries in
+    manifest order. Those choices are what make the output hash stable, which is how the
+    applier proves the reconstruction is exact.
+    """
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.zip = zipfile.ZipFile(self.path, "w", compression=zipfile.ZIP_STORED,
+                                   allowZip64=True)
+        self.name = None
+        self.size = 0
+        self.written = 0
+        self._entry = None
+
+    def open_entry(self, name: str, size: int) -> None:
+        if self._entry is not None:
+            raise RuntimeError("close_entry() before open_entry()")
+        info = zipfile.ZipInfo(name, date_time=ZIP_EPOCH)
+        info.compress_type = zipfile.ZIP_STORED
+        info.create_system = 3
+        info.external_attr = 0o100644 << 16
+        self._entry = self.zip.open(info, "w")
+        self.name = name
+        self.size = size
+        self.written = 0
+
+    @property
+    def remaining(self) -> int:
+        return self.size - self.written
+
+    def write(self, data: bytes) -> None:
+        if self._entry is None:
+            raise RuntimeError("write() with no open entry")
+        if self.written + len(data) > self.size:
+            raise RuntimeError(f"entry {self.name} overrun")
+        self._entry.write(data)
+        self.written += len(data)
+
+    def close_entry(self) -> None:
+        if self._entry is None:
+            return
+        if self.written != self.size:
+            raise RuntimeError(f"entry {self.name} short: {self.written}/{self.size}")
+        self._entry.close()
+        self._entry = None
+
+    def close(self) -> None:
+        self.close_entry()
+        self.zip.close()
+
+
+# --------------------------------------------------------------------------------------
+# Patch reading
+# --------------------------------------------------------------------------------------
+
+class Patch:
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.size = self.path.stat().st_size
+        self._fh = open(self.path, "rb")
+        head = self._fh.read(8 + 1 + 4)
+        if head[:8] != MAGIC:
+            raise SystemExit(f"{self.path} is not a Monster Sanctuary Vita patch")
+        if head[8] != FORMAT_VERSION:
+            raise SystemExit(f"patch format {head[8]} needs a newer apply_patch.py "
+                             f"(this one reads format {FORMAT_VERSION})")
+        mlen = struct.unpack("<I", head[9:13])[0]
+        self.manifest = json.loads(self._fh.read(mlen).decode("utf-8"))
+        self.body_start = 13 + mlen
+
+    def close(self) -> None:
+        self._fh.close()
+
+    def blocks(self):
+        """Yield (kind, payload), leaving the file positioned after this block."""
+        remaining = self.size - self.body_start
+        while remaining > 0:
+            kind = self._fh.read(1)
+            if not kind:
+                return
+            remaining -= 1
+            length, used = self._read_varint()
+            remaining -= used
+            if kind[0] == BLOCK_COPY:
+                offset, used = self._read_varint()
+                remaining -= used
+                yield kind[0], (offset, length)
+            elif kind[0] == BLOCK_ADD:
+                comp_len, used = self._read_varint()
+                remaining -= used
+                data = self._fh.read(comp_len)
+                remaining -= comp_len
+                yield kind[0], (length, data)
+            else:
+                raise SystemExit(f"corrupt patch: unknown block type {kind[0]}")
+
+    def _read_varint(self) -> tuple[int, int]:
+        value = 0
+        used = 0
+        while True:
+            byte = self._fh.read(1)
+            if not byte:
+                raise SystemExit("corrupt patch: truncated block header")
+            used += 1
+            value = (value << 7) | (byte[0] & 0x7F)
+            if not byte[0] & 0x80:
+                return value, used
+
+
+# --------------------------------------------------------------------------------------
+# Source stream
+# --------------------------------------------------------------------------------------
+
+class SourceStream:
+    """The user's game files as one readable byte stream, in manifest order.
+
+    Nothing is concatenated to disk: COPY blocks seek into this on demand, so the only
+    scratch space the patch needs is the output zip itself.
+    """
+
+    def __init__(self, root: Path, files: list):
+        self.root = Path(root)
+        self.files = files
+        self.offsets: list[int] = []
+        self.entries: list[tuple[Path, int]] = []
+        pos = 0
+        for entry in files:
+            rel, size = entry[0], entry[1]
+            self.offsets.append(pos)
+            self.entries.append((self.root / rel, size))
+            pos += size
+        self.total = pos
+
+    def _find(self, offset: int) -> int:
+        return max(bisect.bisect_right(self.offsets, offset) - 1, 0)
+
+    def read(self, offset: int, length: int) -> bytes:
+        out = bytearray()
+        idx = self._find(offset)
+        remaining = length
+        while remaining:
+            if idx >= len(self.entries):
+                raise SystemExit("corrupt patch: COPY block runs past the end of the game files")
+            path, size = self.entries[idx]
+            start = self.offsets[idx]
+            skip = offset - start
+            take = min(remaining, size - skip)
+            if take <= 0:
+                idx += 1
+                continue
+            with open(path, "rb") as fh:
+                fh.seek(skip)
+                chunk = fh.read(take)
+            if len(chunk) != take:
+                raise SystemExit(f"{path} changed size while patching")
+            out += chunk
+            offset += take
+            remaining -= take
+            idx += 1
+        return bytes(out)
+
+
+def locate_game(explicit: str | None, manifest: dict, script_dir: Path) -> Path | None:
+    """Find the user's ``Monster Sanctuary_Data`` folder, without guessing a Steam library."""
+    data_dir = manifest["game"]["data_dir"]
+    candidates: list[Path] = []
+    if explicit:
+        p = Path(explicit).expanduser()
+        candidates += [p, p / data_dir]
+    candidates += [
+        script_dir / "Monster Sanctuary",
+        script_dir,
+        script_dir.parent / "Monster Sanctuary",
+        Path.cwd() / "Monster Sanctuary",
+        Path.cwd(),
+    ]
+    for cand in candidates:
+        if (cand / data_dir).is_dir():
+            return cand / data_dir
+        if cand.name == data_dir and cand.is_dir():
+            return cand
+    return None
+
+
+# --------------------------------------------------------------------------------------
+# Verification and apply
+# --------------------------------------------------------------------------------------
+
+def verify_source(root: Path, manifest: dict, progress: bool = True) -> bytes:
+    """Check every expected file; return the digest of the concatenated source stream."""
+    files = manifest["source"]["files"]
+    digest = hashlib.sha256()
+    total = manifest["source"]["total"]
+    done = 0
+    t0 = time.time()
+    for rel, size, sha in files:
+        path = root / rel
+        if not path.is_file():
+            raise SystemExit(
+                f"\nmissing file: {path}\n"
+                f"Point --game at the folder that contains {manifest['game']['data_dir']}.")
+        actual = path.stat().st_size
+        if actual != size:
+            raise SystemExit(
+                f"\n{rel}: {actual:,} B, expected {size:,} B.\n"
+                f"This patch is for Monster Sanctuary {manifest['game']['version']}; this copy "
+                f"is a different version (or the file was modified).")
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for b in iter(lambda: fh.read(CHUNK), b""):
+                h.update(b)
+                digest.update(b)
+        if h.hexdigest() != sha:
+            raise SystemExit(
+                f"\n{rel}: contents do not match the reference copy.\n"
+                f"This patch expects Monster Sanctuary {manifest['game']['version']} from "
+                f"Steam, unmodified: no mods, no edited files, no other store build.")
+        done += size
+        if progress and total:
+            sys.stdout.write(f"\r  checking game files  {100.0 * done / total:5.1f}%  "
+                             f"({human(done)} / {human(total)})")
+            sys.stdout.flush()
+    if progress and total:
+        dt = max(time.time() - t0, 0.001)
+        sys.stdout.write(f"\r  checking game files  100.0%  ({human(total)} / {human(total)})  "
+                         f"{total / dt / 2**20:.0f} MiB/s\n")
+    return digest.digest()
+
+
+def apply(patch_path: Path, game: Path, out_zip: Path, *, progress: bool = True) -> Path:
+    patch = Patch(patch_path)
+    manifest = patch.manifest
+    print(f"patch    : {patch_path.name} ({human(patch.size)})")
+    print(f"game     : {game}")
+    print(f"payload  : {human(manifest['target']['total'])} in "
+          f"{len(manifest['target']['files'])} files")
+
+    seed = verify_source(game, manifest, progress=progress)
+    source = SourceStream(game, manifest["source"]["files"])
+    target = manifest["target"]["files"]
+    codec = manifest["codec"]
+
+    if not target:
+        raise SystemExit("corrupt patch: empty target manifest")
+
+    out_zip = Path(out_zip)
+    out_zip.parent.mkdir(parents=True, exist_ok=True)
+    partial = out_zip.with_name(out_zip.name + ".part")
+    if partial.exists():
+        partial.unlink()
+
+    writer = PayloadZip(partial)
+    total = manifest["target"]["total"]
+    done = 0
+    add_index = 0
+    idx = 0
+    file_hash = hashlib.sha256()
+    t0 = time.time()
+
+    def advance_file() -> None:
+        """Verify and close the current entry, then open the next (empty files close at once)."""
+        nonlocal idx, file_hash
+        while True:
+            name, _size, sha, _crc = target[idx]
+            if file_hash.hexdigest() != sha:
+                raise SystemExit(f"\ncorrupt patch: {name} did not rebuild correctly")
+            writer.close_entry()
+            idx += 1
+            file_hash = hashlib.sha256()
+            if idx >= len(target):
+                return
+            name, size, _sha, _crc = target[idx]
+            writer.open_entry(name, size)
+            if size:
+                return
+
+    try:
+        writer.open_entry(target[0][0], target[0][1])
+        if target[0][1] == 0:
+            advance_file()
+        for kind, payload in patch.blocks():
+            if kind == BLOCK_COPY:
+                offset, length = payload
+                data = source.read(offset, length)
+            else:
+                length, comp = payload
+                data = decompress(codec, mask_block(seed, add_index, comp), length)
+                add_index += 1
+            pos = 0
+            while pos < len(data):
+                if idx >= len(target):
+                    raise SystemExit("corrupt patch: more data than files")
+                take = min(len(data) - pos, writer.remaining)
+                chunk = data[pos:pos + take]
+                writer.write(chunk)
+                file_hash.update(chunk)
+                pos += take
+                done += take
+                if writer.remaining == 0:
+                    advance_file()
+            if progress:
+                sys.stdout.write(f"\r  rebuilding payload   {100.0 * done / total:5.1f}%  "
+                                 f"({human(done)})")
+                sys.stdout.flush()
+        writer.close()
+    except BaseException:
+        try:
+            writer.close_entry()
+        except Exception:
+            pass
+        try:
+            writer.zip.close()
+        except Exception:
+            pass
+        if partial.exists():
+            partial.unlink()
+        raise
+
+    if idx != len(target):
+        partial.unlink()
+        raise SystemExit(f"corrupt patch: stopped after {idx}/{len(target)} files")
+
+    if progress:
+        dt = max(time.time() - t0, 0.001)
+        sys.stdout.write(f"\r  rebuilding payload   100.0%  ({human(done)})  "
+                         f"{done / dt / 2**20:.0f} MiB/s\n")
+
+    got = hashlib.sha256()
+    with open(partial, "rb") as fh:
+        for b in iter(lambda: fh.read(CHUNK), b""):
+            got.update(b)
+    if got.hexdigest() != manifest["target"]["zip_sha256"]:
+        partial.unlink()
+        raise SystemExit(
+            "\nThe payload did not rebuild to the expected image.\n"
+            "Either the game files differ from the reference copy, or this patch is damaged.\n"
+            "Re-download the patch and try again.")
+
+    if out_zip.exists():
+        out_zip.unlink()
+    os.replace(partial, out_zip)
+    patch.close()
+    return out_zip
+
+
+def main(argv: list[str] | None = None) -> int:
+    here = Path(__file__).resolve().parent
+    p = argparse.ArgumentParser(
+        description="Rebuild the Monster Sanctuary Vita data payload from your own game copy.")
+    p.add_argument("--patch", default=None, help="payload.msp (default: next to this script)")
+    p.add_argument("--game", default=None,
+                   help='folder containing "Monster Sanctuary_Data" '
+                        "(default: look next to this script)")
+    p.add_argument("--out", default=None, help="output zip (default: MonsterSanctuaryVITA.zip)")
+    p.add_argument("--list", action="store_true", help="print the patch summary and exit")
+    p.add_argument("--verify-only", action="store_true", help="check the game files and exit")
+    p.add_argument("--quiet", action="store_true", help="no progress bars")
+    args = p.parse_args(argv)
+
+    patch_path = Path(args.patch) if args.patch else here / "payload.msp"
+    if not patch_path.is_file():
+        print(f"error: patch not found: {patch_path}", file=sys.stderr)
+        return 2
+
+    patch = Patch(patch_path)
+    manifest = patch.manifest
+    if args.list:
+        print(f"format   : {manifest['format']}")
+        print(f"game     : {manifest['game']['name']} {manifest['game']['version']}")
+        print(f"port     : ms-vita {manifest['port']['version']} ({manifest['port']['build']})")
+        print(f"codec    : {manifest['codec']}")
+        print(f"source   : {len(manifest['source']['files'])} files, "
+              f"{human(manifest['source']['total'])}")
+        print(f"payload  : {len(manifest['target']['files'])} files, "
+              f"{human(manifest['target']['total'])}")
+        print(f"patch    : {human(patch.size)}")
+        s = manifest["stats"]
+        shared = 100.0 * s["copy_bytes"] / max(manifest["target"]["total"], 1)
+        print(f"reused   : {human(s['copy_bytes'])} from your copy ({shared:.2f}%), "
+              f"{human(s['add_bytes'])} carried by the patch")
+        print(f"output   : {manifest['target']['zip_name']} "
+              f"(sha256 {manifest['target']['zip_sha256'][:16]}...)")
+        return 0
+
+    game = locate_game(args.game, manifest, here)
+    if game is None:
+        print("error: could not find your Monster Sanctuary folder.", file=sys.stderr)
+        print(f"       Looked for a folder containing {manifest['game']['data_dir']} next to "
+              f"this script and in the current directory.", file=sys.stderr)
+        print('       Pass --game "C:/path/to/Monster Sanctuary" to point at it.', file=sys.stderr)
+        return 2
+
+    if args.verify_only:
+        verify_source(game, manifest, progress=not args.quiet)
+        print(f"game files OK: matches the reference for Monster Sanctuary "
+              f"{manifest['game']['version']}.")
+        return 0
+
+    out = Path(args.out) if args.out else here / manifest["target"]["zip_name"]
+    try:
+        apply(patch_path, game, out, progress=not args.quiet)
+    except SystemExit as exc:
+        if exc.code:
+            print(str(exc), file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"\nerror: {exc}", file=sys.stderr)
+        print(f"The output needs about {human(manifest['target']['total'])} free next to this file.",
+              file=sys.stderr)
+        return 1
+    print()
+    print(f"done: {out}")
+    print(f"     {human(out.stat().st_size)}, sha256 {manifest['target']['zip_sha256'][:16]}...")
+    print()
+    print("Next: copy this zip to your Vita with VitaShell, then extract it into the")
+    print("      installed app folder and choose \"replace the files\". See README.txt.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

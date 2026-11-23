@@ -94,8 +94,13 @@ def patch_self(self_path: Path, out_path: Path, *, keep_watermark: bool = False)
     }
 
 
-def make_vpk(player: Path, vpk: Path) -> tuple[int, str]:
+def make_vpk(player: Path, vpk: Path, *, exclude_media: bool = False) -> tuple[int, str]:
     """Zip the runtime player, excluding build/debug-only artifacts.
+
+    ``exclude_media`` builds the *shell* VPK used by the delta-patch release: everything
+    the player needs to install and register (eboot, modules, LiveArea, param.sfo) but no
+    ``Media/``. The game data then arrives from the ownership-gated patch (see
+    ``dist.py``), so no game assets are redistributed.
 
     Unity writes ``SymbolFiles/`` next to the player (a second SELF + a second IL2CPP
     ``.suprx`` + ``pthread.suprx``). The Vita never opens it, and it is ~72 MB of dead weight
@@ -117,6 +122,8 @@ def make_vpk(player: Path, vpk: Path) -> tuple[int, str]:
                 continue
             rel = path.relative_to(player).as_posix()
             if rel.startswith("SymbolFiles/") or rel == "Media/SymbolMap":
+                continue
+            if exclude_media and (rel == "Media" or rel.startswith("Media/")):
                 continue
             info = zipfile.ZipInfo(rel, date_time=fixed)
             info.compress_type = zipfile.ZIP_DEFLATED

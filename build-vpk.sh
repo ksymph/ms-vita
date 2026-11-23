@@ -16,13 +16,15 @@
 #   ./build-vpk.sh [GAME_DIR] [OUTPUT_VPK]
 #   MS_ASSETRIPPER=/path/to/AssetRipper.GUI.Free ./build-vpk.sh /games/Monster\ Sanctuary ./ms.vpk
 #   ./build-vpk.sh --reuse-rip            # skip the AssetRipper export if the rip exists
+#   ./build-vpk.sh --patch                # also build the release artifacts: a data-free shell
+#                                         # VPK and the ownership-gated data patch (MS-503)
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")" && pwd)"
 WS="${MS_WORKSPACE:-$(dirname "$REPO")}"
 
 usage() {
-  sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
   exit 0
 }
 
@@ -30,11 +32,13 @@ GAME=""
 OUT=""
 REUSE_RIP=0
 DRY_RUN=0
+PATCH=0
 while [ $# -gt 0 ]; do
   case "$1" in
     -h|--help) usage ;;
     --reuse-rip) REUSE_RIP=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
+    --patch) PATCH=1; shift ;;
     --) shift; GAME="${GAME:-${1:-}}"; [ $# -gt 0 ] && shift; OUT="${OUT:-${1:-}}"; [ $# -gt 0 ] && shift ;;
     -*) echo "unknown option: $1 (try --help)" >&2; exit 2 ;;
     *) if [ -z "$GAME" ]; then GAME="$1"; elif [ -z "$OUT" ]; then OUT="$1"; else echo "too many arguments (try --help)" >&2; exit 2; fi; shift ;;
@@ -121,6 +125,9 @@ else
 fi
 
 run_stage package
+if [ "$PATCH" -eq 1 ]; then
+  run_stage patch        # shell VPK + ownership-gated data patch (MS-503)
+fi
 
 CANON="$(py 'C.vpk_path()')"
 if [ "$DRY_RUN" -eq 1 ]; then
@@ -135,3 +142,8 @@ echo "VPK:    $OUT"
 echo "size:   $(stat -c '%s' "$OUT") B"
 echo "sha256: $(sha256sum "$OUT" | cut -d' ' -f1)"
 echo "Install with VitaShell FTP (1337) or vitacompanion (1338); see docs/testing.md."
+if [ "$PATCH" -eq 1 ]; then
+  echo "shell VPK:    $(py 'C.shell_vpk_path()')"
+  echo "patch bundle: $(py 'C.patch_dir()')"
+  echo "Hand those two to players; see docs/build-process.md section 8 (Distribution)."
+fi

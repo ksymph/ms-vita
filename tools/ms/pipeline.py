@@ -12,6 +12,7 @@ from pathlib import Path
 
 from . import code as code_mod
 from . import common as C
+from . import dist as dist_mod
 from . import doctor as doctor_mod
 from . import package as package_mod
 from . import audio_rules, cursor_rules, glyph_rules, platform_setup, qr_rules, rip as rip_mod, scene_coverage, scene_rules, shader_rules, splash_rules, sprite_color_rules, texture_rules, yaml_rules
@@ -435,6 +436,11 @@ def stage_package(**_) -> bool:
     return package_mod.run()
 
 
+def stage_patch(verify: bool = True, **_) -> bool:
+    """Release artifacts: shell VPK + ownership-gated payload patch (see dist.py)."""
+    return dist_mod.run(verify=verify)
+
+
 # --------------------------------------------------------------------------------------
 # Dispatch
 # --------------------------------------------------------------------------------------
@@ -449,6 +455,7 @@ DISPATCH = {
     "project": stage_project,
     "build": stage_build,
     "package": stage_package,
+    "patch": stage_patch,
 }
 
 

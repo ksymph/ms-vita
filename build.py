@@ -9,7 +9,8 @@
     python3 build.py project
     python3 build.py build           # prefer tools/build-host.sh when calling from a sandbox
     python3 build.py package
-    python3 build.py all             # setup -> preflight -> rip -> code -> project -> build -> package
+    python3 build.py patch           # shell VPK + delta patch bundle (release artifacts)
+    python3 build.py all             # setup -> preflight -> rip -> code -> project -> build -> package -> patch
 
 For the one-command flow see `build-vpk.sh` (docs/build-process.md §3).
 
@@ -39,6 +40,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dry-run", action="store_true", help="print what would run, change nothing")
     p.add_argument("--backend", choices=["Mono2x", "IL2CPP"], default=None,
                    help="PSP2 scripting backend for the build stage (default: IL2CPP)")
+    p.add_argument("--no-verify", action="store_true",
+                   help="patch stage: skip the round trip through the shipped applier")
     args = p.parse_args(argv)
 
     if args.dry_run:
@@ -51,6 +54,8 @@ def main(argv: list[str] | None = None) -> int:
         print("project   :", C.project_dir())
         print("player    :", C.player_dir())
         print("vpk       :", C.vpk_path())
+        print("shell vpk :", C.shell_vpk_path())
+        print("patch     :", C.patch_dir())
         print("stage     :", args.stage)
         return 0
 
@@ -59,14 +64,17 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["MS_SCRIPTING_BACKEND"] = args.backend
 
     if args.stage == "all":
-        for stage in ("setup", "preflight", "rip", "code", "project", "build", "package"):
+        for stage in ("setup", "preflight", "rip", "code", "project", "build", "package", "patch"):
             print(f"\n=== {stage} ===")
             if not pipeline.run(stage, force=args.force):
                 print(f"\nstage {stage} failed")
                 return 1
         return 0
 
-    ok = pipeline.run(args.stage, force=args.force)
+    kwargs = {"force": args.force}
+    if args.stage == "patch":
+        kwargs["verify"] = not args.no_verify
+    ok = pipeline.run(args.stage, **kwargs)
     return 0 if ok else 1
 
 
