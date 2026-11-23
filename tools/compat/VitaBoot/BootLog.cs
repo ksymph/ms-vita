@@ -606,6 +606,7 @@ namespace MS.Vita
             // One float store + one compare per frame, no allocation (MS-002). The periodic
             // `perf:`/slow-frame lines are emitted from the heartbeat block below.
             PerfProbe.Frame();
+            SlowMo.Frame();
 
             if (!_probeStarted)
             {
@@ -640,6 +641,7 @@ namespace MS.Vita
                         " t=" + Time.unscaledTime.ToString("0.0") + "s" +
                         " real=" + Time.realtimeSinceStartup.ToString("0.0") + "s" +
                         " dt=" + Time.deltaTime.ToString("0.000") +
+                        " ts=" + Time.timeScale.ToString("0.000") +
                         " scene='" + UnityEngine.SceneManagement.SceneManager.GetActiveScene().name + "'" +
                         " heap=" + (GC.GetTotalMemory(false) / (1024 * 1024)) + "MB" +
                         " alloc=" + MemoryAllocatedMb() + "MB" +
@@ -1107,8 +1109,7 @@ namespace MS.Vita
     /// atlases are freed the same way.
     /// </summary>
     internal static class MemoryCompat
-    {
-        private static string _lastState = "";
+    {        private static string _lastState = "";
         private static long _heapAfterCollect;
 
         // 4 MB of garbage is worth a collection; at the observed ~0.5 MB/s growth this bounds
@@ -1152,6 +1153,175 @@ namespace MS.Vita
         internal static void MarkCollected(long heap)
         {
             _heapAfterCollect = heap;
+        }
+    }
+
+    /// <summary>
+    /// Watches the global time scale (MS-117).
+    ///
+    /// The game's slow-motion effect is `ActionSlowDown`: <c>SlowDown()</c> stores the current
+    /// scale and multiplies it by `TimeScale` (0.1 for the tackle/wall impact), and
+    /// <c>FastenUp()</c> — called from the component's own <c>Update</c> once its scaled
+    /// accumulator passes `Delay + Duration * TimeScale` — puts it back. If that component stops
+    /// updating before it gets there, the whole game stays at 0.1x: the frame rate is untouched
+    /// (`perf:` p50 stays 16.7 ms) and only `Time.deltaTime` shrinks, which is exactly the run-106
+    /// report (break a wall in MountainPath, never speed up again).
+    ///
+    /// This probe does three things, all off the per-frame path in the normal case (one float read
+    /// and one compare):
+    ///  * logs every change of the scale (a handful of lines per session), with the game state;
+    ///  * for the first exploration slow-down of a session, samples the live `ActionSlowDown`
+    ///    components for a few frames — alive/absent, enabled, `isSlowedDown` and `dTimeAcc` — so
+    ///    the log shows whether the owner died or merely froze;
+    ///  * restores the scale if a slow-down outlives every configured effect (the longest in the
+    ///    game is 3.4 s; in exploration the only one is 0.2 s).
+    /// </summary>
+    internal static class SlowMo
+    {
+        private const float Normal = 0.999f;
+        private const float ExplorationLimit = 1.2f;   // the only exploration slow-down is 0.2 s
+        private const float DefaultLimit = 5.0f;       // longest configured effect is 3.4 s
+
+        private static float _last = 1f;
+        private static float _below;
+        private static string _state = "";
+        private static int _frames;
+        private static string _ownerText = "";
+
+        // Sampled owner frames: dense at the start (where the owner either advances or dies),
+        // then sparse. Eight lines instead of one per frame keeps the log short and the file
+        // writes from perturbing the very timing being measured.
+        private static bool SampleAt(int frame)
+        {
+            return frame == 1 || frame == 2 || frame == 3 || frame == 5 || frame == 8 ||
+                   frame == 13 || frame == 21 || frame == 32;
+        }
+
+        private static Type _type;
+        private static System.Reflection.FieldInfo _acc, _delay, _duration, _scale, _slowed;
+        private static UnityEngine.Object[] _owners;
+
+        internal static void Frame()
+        {
+            float ts = Time.timeScale;
+            if (ts >= Normal)
+            {
+                if (_last < Normal)
+                {
+                    BootLog.Log("timeScale " + _last.ToString("0.000") + " -> " + ts.ToString("0.000") +
+                                " (restored) state=" + _state + " after=" + _below.ToString("0.0") + "s");
+                }
+                _last = ts;
+                _below = 0f;
+                _frames = 0;
+                _ownerText = "";
+                _owners = null;
+                return;
+            }
+
+            if (ts != _last)
+            {
+                _state = BootHeartbeat.GameStateName();
+                _below = 0f;
+                _frames = 0;
+                _ownerText = "";
+                _last = ts;
+                BootLog.Log("timeScale -> " + ts.ToString("0.000") + " state=" + _state +
+                            " frame=" + Time.frameCount);
+                if (_state == "Exploring") DumpOwners(true);
+            }
+            else
+            {
+                _last = ts;
+            }
+
+            _below += Time.unscaledDeltaTime;
+            _frames++;
+            if (_owners != null && SampleAt(_frames)) DumpOwners(false);
+
+            float limit = _state == "Exploring" ? ExplorationLimit : DefaultLimit;
+            if (_below < limit) return;
+
+            // The owner is gone or frozen: it will never restore the scale itself. Say what is
+            // known, then put the game back at normal speed so it is playable.
+            BootLog.Log("slowmo stuck: " + _below.ToString("0.0") + "s at " +
+                        Time.timeScale.ToString("0.000") + " state=" + _state);
+            DumpOwners(true);
+            try
+            {
+                Time.timeScale = 1f;
+            }
+            catch (Exception)
+            {
+            }
+            BootLog.Log("slowmo: restored to 1.000");
+            _last = 1f;
+            _below = 0f;
+            _frames = 0;
+            _ownerText = "";
+            _owners = null;
+        }
+
+        /// <summary>
+        /// Dump the live `ActionSlowDown` components. `force` re-runs the search (the slow-down is
+        /// created by the effect that set the scale, so it exists when the change is first seen);
+        /// otherwise the cached references are re-read, which also reports a destroyed owner.
+        /// </summary>
+        private static void DumpOwners(bool force)
+        {
+            try
+            {
+                if (_type == null) _type = BootHeartbeat.FindType("ActionSlowDown");
+                if (_type == null) return;
+                if (_acc == null)
+                {
+                    _acc = _type.GetField("dTimeAcc", BootHeartbeat.AnyMember);
+                    _delay = _type.GetField("Delay", BootHeartbeat.AnyMember);
+                    _duration = _type.GetField("Duration", BootHeartbeat.AnyMember);
+                    _scale = _type.GetField("TimeScale", BootHeartbeat.AnyMember);
+                    _slowed = _type.GetField("isSlowedDown", BootHeartbeat.AnyMember);
+                }
+                if (_acc == null || _slowed == null) return;
+
+                if (force || _owners == null) _owners = UnityEngine.Object.FindObjectsOfType(_type);
+
+                var text = new System.Text.StringBuilder(128);
+                text.Append("slowmo owner: ").Append(_owners == null ? 0 : _owners.Length).Append(" live");
+                if (_owners != null)
+                {
+                    for (int i = 0; i < _owners.Length; i++)
+                    {
+                        UnityEngine.Object owner = _owners[i];
+                        if (owner == null)
+                        {
+                            text.Append(" [").Append(i).Append(" destroyed]");
+                            continue;
+                        }
+                        var behaviour = owner as Behaviour;
+                        var component = owner as Component;
+                        text.Append(" [").Append(i)
+                            .Append(" '").Append(owner.name).Append("'")
+                            .Append(" enabled=").Append(behaviour != null && behaviour.enabled)
+                            .Append(" active=").Append(component != null && component.gameObject.activeInHierarchy)
+                            .Append(" slowed=").Append(_slowed.GetValue(owner))
+                            .Append(" acc=").Append(((float)_acc.GetValue(owner)).ToString("0.000"))
+                            .Append(" delay=").Append(_delay == null ? "?" : ((float)_delay.GetValue(owner)).ToString("0.000"))
+                            .Append(" dur=").Append(_duration == null ? "?" : ((float)_duration.GetValue(owner)).ToString("0.000"))
+                            .Append(" scale=").Append(_scale == null ? "?" : ((float)_scale.GetValue(owner)).ToString("0.000"))
+                            .Append("]");
+                    }
+                }
+                string line = text.ToString();
+                if (line != _ownerText)
+                {
+                    _ownerText = line;
+                    BootLog.Log(line);
+                }
+            }
+            catch (Exception)
+            {
+                // Diagnostics must never take the game down.
+            }
         }
     }
 }

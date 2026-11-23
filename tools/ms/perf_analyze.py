@@ -49,10 +49,15 @@ def analyze(path: Path) -> dict:
         m = re.search(r"alive frame=\d+ updates=\d+ t=([\d.]+)s", line)
         if m:
             t = float(m.group(1))
-            m2 = re.search(r"dt=([\d.]+) scene='([^']*)' heap=(\d+)MB alloc=(\d+)MB reserved=(\d+)MB", line)
+            # `ts=` (MS-117) is optional so the older logs still parse; it is the game's
+            # Time.timeScale, which is what tells a slow-motion leak apart from a slow frame.
+            m2 = re.search(r"dt=([\d.]+)(?: ts=([\d.]+))? scene='([^']*)' heap=(\d+)MB "
+                           r"alloc=(\d+)MB reserved=(\d+)MB", line)
             if m2:
-                hb.append({"t": t, "dt": float(m2.group(1)) * 1000, "heap": int(m2.group(3)),
-                           "alloc": int(m2.group(4)), "reserved": int(m2.group(5))})
+                hb.append({"t": t, "dt": float(m2.group(1)) * 1000,
+                           "ts": float(m2.group(2)) if m2.group(2) else 1.0,
+                           "heap": int(m2.group(4)),
+                           "alloc": int(m2.group(5)), "reserved": int(m2.group(6))})
         m = re.search(r"\[dev\] assets why='([^']*)' total tex=\d+/[\d.]+MB mat=\d+ mesh=(\d+) audio", line)
         if m:
             cur = {"t": t, "why": m.group(1), "mesh": int(m.group(2))}

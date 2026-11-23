@@ -194,6 +194,18 @@ def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
             "guard-horizontal-nav",
             "--method", "MenuList::Update",
         ]),
+        # MS-117: `ActionSlowDown` is the only sub-1 `Time.timeScale` writer in the game. Its
+        # restore lives in its own `Update`, so when the effect object is deactivated or destroyed
+        # first nothing puts the scale back and the whole game runs at 0.1x with the frame rate
+        # untouched (run 106: the wall-break impact in MountainPath). Add the lifecycle restore —
+        # `OnDisable` writes back the stored scale — which is where Destroy, SetActive(false) and
+        # scene unload all land. `FastenUp` writes the same value before disabling, and the
+        # restore is skipped when the scale is already normal, so a finished effect (or a
+        # combat speed captured at ≥ 1) can never write a stale value back.
+        ("slowdown-restore", [
+            "slowdown-restore-on-disable",
+            "--type", "ActionSlowDown",
+        ]),
         # The PC title menu ends with an Exit item. A Vita game is left through the PS button's
         # LiveArea menu, and every native exit tried here tore the process down inside Unity's
         # pthread.suprx (runs 50-52), so the item is gone rather than wired to the kernel:
@@ -529,6 +541,27 @@ def _verify_horizontal_nav_guard(out: Path) -> bool:
     return False
 
 
+def _verify_slowdown_restore(out: Path) -> bool:
+    """`ActionSlowDown.OnDisable` must exist and write the stored scale back.
+
+    The op errors when the type or its fields drift, but the step could be dropped in a future
+    edit; read the IL back so the MS-117 contract is explicit in the build log. The body must
+    test `isSlowedDown`, clear it, and call `Time.set_timeScale` with `scaleBeforeSlowdown`.
+    """
+    dll = out / "Assembly-CSharp.dll"
+    args = ["dotnet", str(_rewriter_dll()), "il", str(dll), "ActionSlowDown", "OnDisable"]
+    cp = C.run_host(args, check=False, timeout=300)
+    text = (cp.stdout or "") + (cp.stderr or "")
+    required = ("isSlowedDown", "scaleBeforeSlowdown", "Time::get_timeScale", "Time::set_timeScale")
+    missing = [name for name in required if name not in text]
+    if missing:
+        print(f"[code] slowdown-restore missing: OnDisable has no {', '.join(missing)}")
+        print("\n".join(text.strip().splitlines()[-8:]))
+        return False
+    print("[code] slowdown-restore verified: OnDisable writes the stored scale back")
+    return True
+
+
 def _verify_particle_clear(out: Path) -> bool:
     """The MS-202 pair must be present: Close clears, Open resumes.
 
@@ -687,6 +720,9 @@ def run(*, force: bool = False) -> bool:
         return False
 
     if not _verify_horizontal_nav_guard(out):
+        return False
+
+    if not _verify_slowdown_restore(out):
         return False
 
     if not _verify_particle_clear(out):

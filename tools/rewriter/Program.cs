@@ -138,6 +138,8 @@ internal static class Program
                     return LintGenericMembers(args.Skip(1).ToArray());
                 case "guard-horizontal-nav":
                     return GuardHorizontalNav(args.Skip(1).ToArray());
+                case "slowdown-restore-on-disable":
+                    return SlowDownRestoreOnDisable(args.Skip(1).ToArray());
                 case "inject-pinvoke":
                     return InjectPInvoke(args.Skip(1).ToArray());
                 case "drop-menu-item":
@@ -3410,6 +3412,117 @@ internal static class Program
             }
             return base.Resolve(name, parameters);
         }
+    }
+
+    /// <summary>
+    /// slowdown-restore-on-disable — a slow-down must never outlive its owner (MS-117).
+    ///
+    /// `ActionSlowDown` is the only sub-1 `Time.timeScale` writer in the game. `SlowDown()` stores
+    /// the scale and multiplies it (0.1 for the wall/tackle impact), and `FastenUp()` — driven by
+    /// the component's own `Update` — puts it back. When the effect GameObject is deactivated or
+    /// destroyed before that `Update` gets there, nothing restores the scale and the whole game
+    /// stays at 0.1x with the frame rate untouched (run 106).
+    ///
+    /// This adds the missing lifecycle restore:
+    ///
+    ///     private void OnDisable() {
+    ///         if (!isSlowedDown) return;
+    ///         isSlowedDown = false;
+    ///         if (Time.timeScale >= 0.999f) return;   // already normal: do not resurrect it
+    ///         Time.timeScale = scaleBeforeSlowdown;
+    ///     }
+    ///
+    /// Unity calls `OnDisable` for `Destroy`, `SetActive(false)` and scene unload, which are the
+    /// paths that used to leak the scale. `FastenUp()` disables the component *after* writing the
+    /// same value, so its `OnDisable` write is skipped by the normal-scale test; that test also
+    /// keeps a combat slow-down (captured at the combat speed, ≥ 1) from writing its captured
+    /// value back after the exit has already set normal speed.
+    ///
+    ///     slowdown-restore-on-disable <in> <out> --type ActionSlowDown
+    /// </summary>
+    private static int SlowDownRestoreOnDisable(string[] args)
+    {
+        if (args.Length < 3)
+        {
+            Console.Error.WriteLine("usage: msrewriter slowdown-restore-on-disable <in.dll> <out.dll> "
+                                    + "--type ActionSlowDown");
+            return 1;
+        }
+        string inPath = args[0], outPath = args[1], typeName = "ActionSlowDown";
+        for (int i = 2; i < args.Length; i++)
+        {
+            if (args[i] == "--type") typeName = args[++i];
+            else
+            {
+                Console.Error.WriteLine($"slowdown-restore-on-disable: unknown option {args[i]}");
+                return 1;
+            }
+        }
+
+        using var module = ModuleDefinition.ReadModule(inPath, new ReaderParameters { InMemory = true });
+        var type = module.GetType(typeName);
+        if (type == null)
+        {
+            Console.Error.WriteLine($"slowdown-restore-on-disable: type not found: {typeName}");
+            return 1;
+        }
+
+        var slowed = type.Fields.FirstOrDefault(f => f.Name == "isSlowedDown" && f.FieldType.MetadataType == MetadataType.Boolean);
+        var before = type.Fields.FirstOrDefault(f => f.Name == "scaleBeforeSlowdown" && f.FieldType.MetadataType == MetadataType.Single);
+        // Reuse the references FastenUp/SlowDown already emit instead of constructing them: the
+        // module's own MemberRefs are what the game assembly resolves to.
+        var setScale = module.GetMemberReferences()
+            .OfType<MethodReference>()
+            .FirstOrDefault(m => m.Name == "set_timeScale" && m.DeclaringType?.FullName == "UnityEngine.Time");
+        var getScale = module.GetMemberReferences()
+            .OfType<MethodReference>()
+            .FirstOrDefault(m => m.Name == "get_timeScale" && m.DeclaringType?.FullName == "UnityEngine.Time");
+        if (slowed == null || before == null || setScale == null || getScale == null)
+        {
+            Console.Error.WriteLine("slowdown-restore-on-disable: cannot resolve isSlowedDown / "
+                                    + "scaleBeforeSlowdown / UnityEngine.Time::get|set_timeScale");
+            return 1;
+        }
+
+        var existing = type.Methods.FirstOrDefault(m => m.Name == "OnDisable" && m.Parameters.Count == 0);
+        if (existing != null && existing.HasBody)
+        {
+            Console.WriteLine($"slowdown-restore-on-disable {typeName}: already applied");
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+            module.Write(outPath);
+            return 0;
+        }
+
+        var method = new MethodDefinition("OnDisable",
+            MethodAttributes.Private | MethodAttributes.HideBySig, module.TypeSystem.Void);
+        method.Body = new MethodBody(method);
+        var il = method.Body.GetILProcessor();
+        var ret = Instruction.Create(OpCodes.Ret);
+        var write = Instruction.Create(OpCodes.Ldarg_0);
+        // if (!isSlowedDown) return;
+        il.Append(Instruction.Create(OpCodes.Ldarg_0));
+        il.Append(Instruction.Create(OpCodes.Ldfld, slowed));
+        il.Append(Instruction.Create(OpCodes.Brfalse, ret));
+        // isSlowedDown = false;
+        il.Append(Instruction.Create(OpCodes.Ldarg_0));
+        il.Append(Instruction.Create(OpCodes.Ldc_I4_0));
+        il.Append(Instruction.Create(OpCodes.Stfld, slowed));
+        // if (Time.timeScale >= 0.999f) return;   // already restored by FastenUp or by a state change
+        il.Append(Instruction.Create(OpCodes.Call, getScale));
+        il.Append(Instruction.Create(OpCodes.Ldc_R4, 0.999f));
+        il.Append(Instruction.Create(OpCodes.Bge_Un, ret));
+        // Time.timeScale = scaleBeforeSlowdown;
+        il.Append(write);
+        il.Append(Instruction.Create(OpCodes.Ldfld, before));
+        il.Append(Instruction.Create(OpCodes.Call, setScale));
+        il.Append(ret);
+        type.Methods.Add(method);
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        module.Write(outPath);
+        Console.WriteLine($"slowdown-restore-on-disable {typeName}: OnDisable restores the scale "
+                          + "when the owner is deactivated or destroyed");
+        return 0;
     }
 
     /// <summary>
