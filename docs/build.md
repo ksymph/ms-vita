@@ -41,9 +41,9 @@ shapes are in [debug-notes.md](debug-notes.md).
 | `rip` | drives AssetRipper 2.0.0 over HTTP, verifies the export | `out/work/rip-<ver>/ExportedProject` | ~10 min export; seconds to verify |
 | `code` | builds `msrewriter`, renames assemblies, applies IL patches, builds the shims | `out/work/assemblies-<ver>/` + `manifest.json` | ~15 s |
 | `project` | assembles the buildable Unity project and applies every asset rule | `out/work/ms-<ver>-vita/` | ~1 min |
-| `build` | Unity PSP2 build on the host (IL2CPP) | `out/builds/ms-<ver>-vita/` (player) | ~3 min warm, ~20+ min cold |
+| `build` | Unity PSP2 build on the host (IL2CPP) | `out/builds/ms-<ver>-vita/` (player) | ~15 min warm (524 scenes), ~40 min cold |
 | `package` | VPK names/seals, LiveArea, gates, **build manifest** | `out/builds/ms-<ver>-vita.vpk` + `manifest.json` | ~10 s |
-| `patch` | shell VPK + ownership-gated data patch, round-trip verified | `out/builds/msvita-<ver>.vpk` + `ms-<ver>-vita-patch/` | ~6 min (LZMA2) |
+| `patch` | shell VPK + ownership-gated data patch, round-trip verified | `out/builds/msvita-<ver>.vpk` + `ms-<ver>-vita-patch/` + release zip | ~8 min (LZMA2 + round trip) |
 
 `build.py all` runs `setup → preflight → rip → code → project → build → package → patch`.
 `build.py --dry-run` prints every resolved path.
@@ -179,6 +179,8 @@ python3 tools/ms/verify_player.py        # scene list + texture/audio formats in
 python3 tools/ms/test_dist.py            # patch-format round trip (synthetic, seconds)
 python3 tools/ms/crash.py <dump>         # see debug-notes.md
 ```
+
+`verify_player.py` needs the optional host deps: `pip install .[inspect]` (`dnfile`, `UnityPy`).
 
 ## Tuning knobs
 
