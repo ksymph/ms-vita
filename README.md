@@ -1,52 +1,32 @@
-# Monster Sanctuary for PlayStation Vita
+# ms-vita
 
-A port of the PC (Steam) version of **Monster Sanctuary** to the **PlayStation Vita**, built on
-Unity's official PS Vita support. The game itself comes from your own copy — this project contains
-no game assets, and no download of it does.
+A port of Monster Sanctuary to the PS Vita. Requires a Vita with homebrew and Monster Sanctuary 2.2.2.1 from Steam.
 
-## Install (players)
+The game is playable from start to finish at a reasonable FPS (usually a solid 60 in world, drops down to ~30 in battles). Some minor changes have been made, like Vita controller prompts, controller button rebinding, removal of various irrelevant PC-specific settings, and so on; aside from unavoidable issues with performance due to the Vita's underpowered hardware, the goal is to make this port feel like a native Vita game.
 
-You need:
+## Installation
 
-- an owned, unmodified **Monster Sanctuary 2.2.2.1** installation from Steam;
-- a PS Vita with homebrew enabled and **VitaShell** installed;
-- a Windows, macOS or Linux PC with ~2 GB free disk space and a USB cable (FTP works too).
+1. Download the release zip (`ms-vita-*.zip`) from https://tangled.org/k.moonlemon.nexus/ms-vita/tags/latest and extract
+2. Run the patcher:
+    - **Windows:** double-click `APPLY_PATCH.bat`
+    - **macOS:** double-click `apply-patch.command`
+    - **Linux:** run `./apply-patch.sh`
 
-1. Download the release zip (`ms-vita-1.0.zip`) from the **Releases** page and extract it on your PC.
-2. Copy `msvita-1.0.vpk` to the Vita and install it with VitaShell. **Do not launch it yet** — the
-   game data is not there.
-3. Back on the PC, run the patcher from the extracted folder:
-   - **Windows:** double-click `APPLY_PATCH.bat`
-   - **macOS:** double-click `apply-patch.command`
-   - **Linux:** run `./apply-patch.sh`
+    This should create a folder titled `MSVT00001` next to the script. It should find your Steam / Monster Sanctuary installation automatically if it's in a standard location, otherwise, either put the `Monster Sanctuary` folder into the script's folder, or pass the location like so: `./apply-patch.sh --game "D:/Games/Monster Sanctuary"`.
+3. Copy `msvita-1.0.vpk` to the Vita and install it with VitaShell (must be done before the next step)
+4. Copy `MSVT00001/Media` on your PC to `ux0:app/MSVT00001`, so the result is `ux0:app/MSVT00001/Media/…`.
+5. Launch the game and start playing. If it crashes on startup, try zipping the `MSVT00001/Media` folder before transferring 
 
-   It finds your Steam install automatically and writes a folder named `MSVT00001` next to the
-   script. If your game is somewhere else, pass the folder: `apply_patch.py --game "D:/Games/Monster Sanctuary"`.
-4. Copy the whole `MSVT00001` folder to the Vita, into `ux0:app/`, so the result is
-   `ux0:app/MSVT00001/Media/…`. One-file transfer: zip the `MSVT00001` folder itself, copy the zip,
-   and extract it on the Vita with VitaShell into `ux0:app/`.
-5. Launch the game from the LiveArea.
+## Known issues
 
-The patcher only works on the exact game version above; a Steam update makes it stop with a clear
-message. It writes only files on your own machine and needs no installation (Windows uses the
-bundled interpreter). If something fails, the extracted `README.txt` lists the common causes.
-
-## What is different from the PC version
-
-A short list; the full table is in [docs/player-differences.md](docs/player-differences.md).
-
-- Saves, options and controller bindings live in `ux0:data/MonsterSanctuary/`; cloud/achievements
-  are not available.
-- There is no Exit item — leave the game with the PS button → *Close Application*.
-- Keyboard and mouse are replaced by the pad and the front touchscreen; every action is rebindable
-  and prompts use Vita glyphs, including redrawn START/SELECT.
-- Social links open a scannable QR popup instead of the OS browser.
-- The video options lose *Screen Mode*; gameplay options lose *Controller Icons*; input options
-  lose the *Keyboard* row.
-- Textures, shaders and audio are re-encoded for the Vita; the authored 960×540 frame is kept on the
-  960×544 screen.
+- General low FPS and stutters, especially in battles and menus
+- FPS cap in settings doesn't work
+- Background torches have a square around them
+- Viewport is offset from the screen by a couple pixels on the top and left
 
 ## Development
+
+This port was created using DeepSeek Flash 4.1-1017 running in OpenCode, with no special Vita tooling. Warning: all code and developer documentation (including the text below this paragraph) is AI-generated, and may be rather unsightly to a human eye.
 
 The port is a pipeline around a licensed toolchain, not a Unity project you can open and build on
 any machine. Prerequisites:
