@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Monster Sanctuary -> PS Vita build pipeline.
 
-    python3 build.py doctor          # full environment check (needs an existing rip)
+    build.py doctor          # full environment check (needs an existing rip)
     python3 build.py preflight       # same checks minus the rip, for a first build
     python3 build.py setup
     python3 build.py rip
@@ -14,7 +14,7 @@
 
 Profiles (--profile, default release):
     release   compat fixes + an error-only log.txt; what ships
-    dev       adds the full log sink + perf ring; Development build for real stack traces
+    dev       adds the full log sink + perf ring (MS_PROFILE=dev on every stage)
 
 Paths default to ../development (tools), ../Monster Sanctuary (game) and ./out (output);
 every one has an environment override. See docs/build.md for the full table.

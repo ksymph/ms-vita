@@ -22,7 +22,7 @@ fails the check instead of silently producing a broken port.
 | Scripting defines | none | `MS_DEV_PROFILE` |
 | Log sink | `log.txt`: boot ident line + errors/exceptions only | full `Debug` stream |
 | Heartbeat / scene summaries / perf ring | compiled out | included |
-| Unity player | normal | Development (real managed stack traces) |
+| Unity player | normal | normal (`MS_DEV_PLAYER=1` requests a Development player, which crashed on launch on this toolchain — opt in only for stack-trace work) |
 | `package` gates | diagnostics must be **absent** | perf ring must be **present** |
 | `patch` (release artifacts) | allowed | refused |
 

@@ -11,10 +11,12 @@ things, but change one variable per build.
 | release | `python3 build.py code && python3 build.py project && tools/build-host.sh` | error-only `log.txt`; what ships |
 | dev | `MS_PROFILE=dev python3 build.py code && MS_PROFILE=dev python3 build.py project && MS_PROFILE=dev tools/build-host.sh` | full `log.txt`: heartbeat, scene summaries, `perf:` ring, `slow frame` lines |
 
-Run the **whole chain** in one profile: `code` compiles the diagnostics, `build` must agree. `package`
-enforces it (release: diagnostics absent; dev: perf ring present). A development *player* is built
-too, so a dev build is slower and its `eboot.bin` is larger — use it for evidence runs, not for the
-release soak.
+Run the **whole chain** in one profile: `code` compiles the diagnostics and `build` packages the
+same project. `package` enforces it (release: diagnostics absent; dev: perf ring present). A dev
+build is a normal player plus diagnostics; a Development player is a separate opt-in
+(`MS_DEV_PLAYER=1`) and is not usable for evidence here — it crashed on launch on this toolchain.
+Use the dev profile for perf/memory evidence, and a release build for the soak that certifies the
+shipped artifact.
 
 The device writes everything to `ux0:data/MonsterSanctuary/`: `log.txt`, `saves/` (including
 `Input1.xml`), and a `.psp2dmp` after a crash. A release build captures nothing else.

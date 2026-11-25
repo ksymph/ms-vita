@@ -390,7 +390,7 @@ def stage_build(**_) -> bool:
 
     env = {"MS_WORKSPACE": str(C.workspace_root()), "MS_PROFILE": C.profile()}
     for key in ("MS_SCRIPTING_BACKEND", "MS_LOG_FILE", "MS_BUILD_LOG_FILTER", "MS_WINE_PREFIX",
-                "MS_TARGET"):
+                "MS_TARGET", "MS_DEV_PLAYER"):
         if os.environ.get(key):
             env[key] = os.environ[key]
 

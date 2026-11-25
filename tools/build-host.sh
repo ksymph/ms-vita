@@ -38,6 +38,7 @@ flatpak-spawn --host bash -lc "
     ${MS_ARTIFACTS:+MS_ARTIFACTS='$MS_ARTIFACTS'} \
     ${MS_WINE_PREFIX:+MS_WINE_PREFIX='$MS_WINE_PREFIX'} \
     ${MS_TARGET:+MS_TARGET='$MS_TARGET'} \
+    ${MS_DEV_PLAYER:+MS_DEV_PLAYER='$MS_DEV_PLAYER'} \
     bash '$REPO_DIR/tools/run-build.sh' > '$STDOUT' 2>&1 < /dev/null &
   disown
   echo started

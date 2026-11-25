@@ -104,9 +104,10 @@ public static class MSBuild
             opts.locationPathName = output;
             opts.target = BuildTarget.PSP2;
             opts.targetGroup = BuildTargetGroup.PSP2;
-            // A dev-profile build asks IL2CPP for a development player, which turns its opaque
-            // "Invalid method 'null' found in vtable" errors into ones that name the member.
-            opts.options = Environment.GetEnvironmentVariable("MS_PROFILE") == "dev"
+            // A Development player gives real managed stack traces, but on this toolchain the
+            // Development eboot crashed on launch (run 76) — so it is an explicit opt-in, never
+            // implied by the diagnostics profile.
+            opts.options = Environment.GetEnvironmentVariable("MS_DEV_PLAYER") == "1"
                 ? BuildOptions.Development
                 : BuildOptions.None;
 
