@@ -3,7 +3,7 @@
 Everything here is package-time only: copy the operator's PNGs into the player's `sce_sys`, install
 the authored `assets/livearea/template.xml` (UTF-8 BOM intact), and patch the SFO strings in place. The
 seam between the in-game `PORT_VERSION` footer and the bubble metadata is documented in
-build-process.md.
+docs/build.md.
 """
 
 from __future__ import annotations

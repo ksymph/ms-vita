@@ -6,7 +6,7 @@
 // joystick button 0 (logged as "joystick button 0 down"). The D-pad buttons are 8..11 and also
 // appear as a hat on Axis6/Axis7; the shim binds the buttons (the hat is not an element the
 // options screen can show). Diagnostics log every joystick button 0..19 and every axis crossing
-// 0.5 so a re-measure is a two-minute step. The table is in docs/vita-input-mapping.md.
+// 0.5 so a re-measure is a two-minute step. The table is in docs/input-mapping.md.
 //
 // Nothing here is hard-coded per action any more: Sample() walks the keyboard map
 // (Maps.cs), which the options screen edits. A binding is either a pad button or a stick axis
