@@ -564,14 +564,55 @@ def run(*, verify: bool = True) -> bool:
         json.dumps(manifest, indent=1, sort_keys=False) + "\n", encoding="utf-8")
     print(f"[patch] bundle    : {bundle}")
 
-    # 5. checks + round trip through the shipped applier
+    # 5. one flat archive for the release page: the shell VPK + the bundle's contents
+    release_zip = C.release_zip_path()
+    zip_size, zip_digest = _write_release_zip(bundle, shell_vpk, release_zip)
+    print(f"[patch] release   : {release_zip.name} ({zip_size:,} B) sha256={zip_digest[:16]}…")
+
+    # 6. checks + round trip through the shipped applier
     checks = verify_artifacts(shell_vpk, bundle, player, manifest)
+    checks.append(_check_release_zip(release_zip, shell_vpk))
     if verify:
         checks.append(_roundtrip(bundle, game_data, manifest))
     ok = C.report(checks)
     if ok:
         shutil.rmtree(C.work_dir() / "patch-roundtrip", ignore_errors=True)
     return ok
+
+
+def _check_release_zip(zip_path: Path, shell_vpk: Path) -> C.Check:
+    if not zip_path.is_file():
+        return C.Check("release zip", False, "missing")
+    with zipfile.ZipFile(zip_path) as zf:
+        names = set(zf.namelist())
+    needed = {shell_vpk.name, APPLY_SCRIPT, MANIFEST_FILE, README_FILE, "python/python.exe"}
+    missing = sorted(needed - names)
+    return C.Check("release zip", not missing,
+                   f"{len(names)} entries: VPK + applier + bundled interpreter"
+                   if not missing else f"missing {missing}")
+
+
+def _write_release_zip(bundle: Path, shell_vpk: Path, out: Path) -> tuple[int, str]:
+    """One flat archive: the shell VPK plus the bundle's contents (applier, python/, README).
+
+    Reproducible like the VPK (sorted entries, zip-epoch timestamps), so the release page can
+    record a stable sha256.
+    """
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if out.exists():
+        out.unlink()
+    fixed = (1980, 1, 1, 0, 0, 0)
+    entries: list[tuple[str, Path]] = [(shell_vpk.name, shell_vpk)]
+    entries += [(p.relative_to(bundle).as_posix(), p) for p in sorted(bundle.rglob("*")) if p.is_file()]
+    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for name, path in sorted(entries):
+            info = zipfile.ZipInfo(name, date_time=fixed)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.create_system = 3
+            info.external_attr = 0o100644 << 16
+            with open(path, "rb") as src, zf.open(info, "w") as dst:
+                shutil.copyfileobj(src, dst, 1 << 20)
+    return out.stat().st_size, C.sha256(out)
 
 
 def verify_artifacts(shell_vpk: Path, bundle: Path, player: Path, manifest: dict) -> list[C.Check]:

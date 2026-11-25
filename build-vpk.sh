@@ -147,5 +147,6 @@ echo "Install with VitaShell FTP (1337) or vitacompanion (1338); see docs/testin
 if [ "$PATCH" -eq 1 ]; then
   echo "shell VPK:    $(py 'C.shell_vpk_path()')"
   echo "patch bundle: $(py 'C.patch_dir()')"
-  echo "Hand those two to players; see docs/build.md (Distribution)."
+  echo "release zip:  $(py 'C.release_zip_path()')"
+  echo "Hand the release zip to players; see docs/build.md (Distribution)."
 fi

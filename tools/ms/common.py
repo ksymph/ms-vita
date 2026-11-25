@@ -411,6 +411,11 @@ def patch_dir() -> Path:
     return builds_dir() / f"ms-{target_version()}-vita-patch"
 
 
+def release_zip_path() -> Path:
+    """One archive for the release page: shell VPK + patch bundle contents, flat."""
+    return builds_dir() / f"ms-vita-{PORT_VERSION}.zip"
+
+
 # --------------------------------------------------------------------------------------
 # Small utilities
 # --------------------------------------------------------------------------------------

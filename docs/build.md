@@ -133,7 +133,8 @@ never the release download. `build.py patch` produces two files that are legal t
 | Artifact | Contents |
 |---|---|
 | `out/builds/msvita-<ver>.vpk` (~17.5 MB) | `eboot.bin`, `sce_module/`, `sce_sys/` — installs and registers the bubble, no `Media/` |
-| `out/builds/ms-<ver>-vita-patch/` (~240 MB zipped) | `payload.msp`, `apply_patch.py`, platform wrappers, `patch.json`, `README.txt`, bundled `python/` |
+| `out/builds/ms-<ver>-vita-patch/` (~240 MB) | `payload.msp`, `apply_patch.py`, platform wrappers, `patch.json`, `README.txt`, bundled `python/` |
+| `out/builds/ms-vita-<ver>.zip` | the release download: the VPK plus the bundle's contents, flat and reproducible |
 
 Flow: the player installs the shell VPK, runs the applier against their own
 `Monster Sanctuary_Data`, and copies the generated `MSVT00001/Media/` into `ux0:app/`.
