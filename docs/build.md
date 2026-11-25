@@ -125,6 +125,10 @@ A successful package writes `out/builds/manifest.json`: timestamp, profile, game
 versions, VPK name/size/sha256, scene count and the git commit (+ dirty flag). That manifest, not a
 hand-renamed file, is the build's identity; a device run copies it into its record.
 
+The VPK is byte-reproducible from a given player directory (sorted entries, pinned timestamps), but
+two Unity builds of the same project are **not** byte-identical: `Media/` can differ between builds
+of the same sources. Record the sha256 of the artifact you tested, not of "the build".
+
 ## Distribution: shell VPK + data patch
 
 The self-contained VPK carries `Media/` (the game's assets), so it is a build/verification artifact,
