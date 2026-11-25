@@ -324,27 +324,32 @@ def python_embed_dir() -> Path:
 
 def out_dir() -> Path:
     """Generated build output; inside the repo so a clone is self-contained, and gitignored."""
-    return Path(os.environ.get("MS_OUT", repo_root() / "out")).resolve()
+    value = os.environ.get("MS_OUT")
+    return Path(value).expanduser().resolve() if value else (repo_root() / "out").resolve()
 
 
 def work_dir() -> Path:
     """Generated projects, rips and intermediate assemblies (disposable)."""
-    return Path(os.environ.get("MS_WORK", out_dir() / "work")).resolve()
+    value = os.environ.get("MS_WORK")
+    return Path(value).expanduser().resolve() if value else (out_dir() / "work")
 
 
 def builds_dir() -> Path:
     """Players, VPKs and the release patch bundle (disposable)."""
-    return Path(os.environ.get("MS_BUILDS", out_dir() / "builds")).resolve()
+    value = os.environ.get("MS_BUILDS")
+    return Path(value).expanduser().resolve() if value else (out_dir() / "builds")
 
 
 def artifacts_dir() -> Path:
     """Host-side build plumbing: build status/log files."""
-    return Path(os.environ.get("MS_ARTIFACTS", out_dir() / "host")).resolve()
+    value = os.environ.get("MS_ARTIFACTS")
+    return Path(value).expanduser().resolve() if value else (out_dir() / "host")
 
 
 def runs_dir() -> Path:
     """Device-run evidence: append-only, local-only, never committed or published."""
-    return Path(os.environ.get("MS_RUNS", workspace_root() / "archive" / "runs")).resolve()
+    value = os.environ.get("MS_RUNS")
+    return Path(value).expanduser().resolve() if value else (workspace_root() / "archive" / "runs")
 
 
 def manifest_path() -> Path:

@@ -19,7 +19,7 @@ resolve() {
   python3 -c "import sys; sys.path.insert(0, '$REPO_DIR/tools'); from ms import common as C; print($1)"
 }
 
-ARTIFACTS="$(resolve artifacts_dir)"
+ARTIFACTS="$(resolve 'C.artifacts_dir()')"
 STATUS="$ARTIFACTS/unity-build-status.txt"
 STDOUT="$ARTIFACTS/unity-build-runner.stdout"
 mkdir -p "$ARTIFACTS"
@@ -30,14 +30,14 @@ flatpak-spawn --host bash -lc "
   setsid nohup env \
     MS_WORKSPACE='$MS_WORKSPACE' \
     MS_PROFILE='${MS_PROFILE:-release}' \
-    MS_WORK='${MS_WORK:-}' \
-    MS_BUILDS='${MS_BUILDS:-}' \
-    MS_ARTIFACTS='${MS_ARTIFACTS:-}' \
-    MS_WINE_PREFIX='${MS_WINE_PREFIX:-}' \
-    MS_TARGET='${MS_TARGET:-}' \
     MS_SCRIPTING_BACKEND='${MS_SCRIPTING_BACKEND:-IL2CPP}' \
     MS_LOG_FILE='${MS_LOG_FILE:-}' \
     MS_BUILD_LOG_FILTER='${MS_BUILD_LOG_FILTER:-}' \
+    ${MS_WORK:+MS_WORK='$MS_WORK'} \
+    ${MS_BUILDS:+MS_BUILDS='$MS_BUILDS'} \
+    ${MS_ARTIFACTS:+MS_ARTIFACTS='$MS_ARTIFACTS'} \
+    ${MS_WINE_PREFIX:+MS_WINE_PREFIX='$MS_WINE_PREFIX'} \
+    ${MS_TARGET:+MS_TARGET='$MS_TARGET'} \
     bash '$REPO_DIR/tools/run-build.sh' > '$STDOUT' 2>&1 < /dev/null &
   disown
   echo started

@@ -22,13 +22,13 @@ resolve() {
   python3 -c "import sys; sys.path.insert(0, '$REPO_DIR/tools'); from ms import common as C; print($1)"
 }
 
-PROJECT_DIR="$(resolve project_dir)"
-OUT_DIR="$(resolve player_dir)"
-ARTIFACTS="$(resolve artifacts_dir)"
+PROJECT_DIR="$(resolve 'C.project_dir()')"
+OUT_DIR="$(resolve 'C.player_dir()')"
+ARTIFACTS="$(resolve 'C.artifacts_dir()')"
 STATUS_PATH="$ARTIFACTS/unity-build-status.txt"
 mkdir -p "$ARTIFACTS" "$OUT_DIR"
 
-export WINEPREFIX="${MS_WINE_PREFIX:-$(resolve wine_prefix)}"
+export WINEPREFIX="${MS_WINE_PREFIX:-$(resolve 'C.wine_prefix()')}"
 export WINEDLLOVERRIDES="wldap32=n"
 export SCE_PSP2_SDK_DIR='C:\vitasdk\PSVITA\sdk'
 export SCE_ROOT_DIR='C:\Program Files (x86)\SCE'
@@ -39,7 +39,7 @@ win() { printf 'Z:%s' "${1//\//\\}"; }
 PROJECT="$(win "$PROJECT_DIR")"
 OUT="$(win "$OUT_DIR/TempBuild")"
 STATUS="$(win "$STATUS_PATH")"
-UNITY_WIN="$(resolve C.UNITY_WIN_PATH)"
+UNITY_WIN="$(resolve 'C.UNITY_WIN_PATH')"
 
 # Unity 2018.2 asserts and cancels the build if the previous attempt's staging folder is still
 # present: "Assertion failed on expression: '!IsDirectoryCreated(kManagedDllsFolder)'".
