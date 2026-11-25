@@ -51,8 +51,15 @@ AssetRipper export:
    Nulling the fields would break every cutscene, so the rule **inlines** the cycle-forming asset
    documents into the owning scene as scene-local `MonoBehaviour` objects and rewrites the
    scene's external GUID references to local fileIDs. The asset still drives the same objects,
-   but it is no longer a separate asset that points at a scene that points back at it. The gate
-   below then confirms no cycles remain (including ones revealed by the newly inlined docs).
+   but the scene no longer points at the external asset.
+
+   Inlining alone is not enough: Unity imports *every* file under `Assets/`, including the
+   original assets that are now unreferenced. Those still contain the scene references, so a
+   cold import follows them into the scene and loops again (measured: 2.5M
+   `Do not use ReadObjectThreaded on scene objects!` lines, RSS climbing past 18 GB). After inlining,
+   the rule deletes assets that still reference a scene and are not reachable from any scene or
+   prefab. The gate below fails if a reachable asset still has a scene reference (including ones
+   revealed by the newly inlined docs).
 """
 
 from __future__ import annotations
@@ -812,12 +819,18 @@ def _inline_scene_referencing_assets(project: Path, scene: Path, index: dict[str
 
 
 def _inline_all(project: Path) -> bool:
-    """Repeat until stable: an inlined asset can reveal another cycle-forming asset."""
+    """Repeat until stable: an inlined asset can reveal another cycle-forming asset.
+
+    Every scene in the project is processed, not just the enabled build set: Unity imports
+    every scene file under ``Assets/``, so a cycle in a disabled scene still hangs a cold
+    import (``MS_SCENE_MODE=poc`` keeps the other scene files on disk).
+    """
     index = _asset_index(project)
     ok = True
+    scenes = sorted((project / "Assets").rglob("*.unity"))
     for _ in range(8):
         changed = False
-        for scene in _enabled_scenes(project):
+        for scene in scenes:
             try:
                 changed |= _inline_scene_referencing_assets(project, scene, index)
             except (OSError, ValueError) as exc:
@@ -828,6 +841,74 @@ def _inline_all(project: Path) -> bool:
     return ok
 
 
+def _remove_orphan_scene_referencing_assets(project: Path) -> bool:
+    """Delete inlined originals that still point at a scene and nothing uses.
+
+    Unity imports every file under ``Assets/``, not just the ones a build scene references.
+    After ``_inline_all`` the scene has local copies, but the original asset still contains the
+    scene -> asset -> scene edge; importing it loops forever. The originals are unreachable from
+    every scene/prefab by definition once inlining has rewritten the references, so they can go.
+    A reachable scene-referencing asset is a real failure, not something to delete.
+    """
+    assets = project / "Assets"
+    guid_to_path: dict[str, Path] = {}
+    for meta in assets.rglob("*.meta"):
+        m = re.search(r"^guid: ([0-9a-f]{32})$", meta.read_text(errors="replace")[:400], re.M)
+        if m:
+            guid_to_path[m.group(1)] = meta.with_suffix("")
+
+    scene_guids = {g for g, p in guid_to_path.items() if p.suffix == ".unity"}
+    texts: dict[str, str] = {}
+    refs: dict[str, set[str]] = {}
+    for guid, path in guid_to_path.items():
+        if path.suffix != ".asset" or path.name == "LightingData.asset":
+            # Unity owns LightingData.asset and legitimately keeps it beside its scene; the
+            # normal scene cycle check excludes it too.
+            continue
+        text = path.read_text(errors="replace")
+        texts[guid] = text
+        refs[guid] = {
+            target for _fid, target, kind in _EXTERNAL_REF_RE.findall(text)
+            if kind == "2" and target in guid_to_path
+            and guid_to_path[target].suffix == ".asset"
+        }
+
+    # Roots are the external assets every scene/prefab points at; follow asset -> asset edges.
+    roots: list[str] = []
+    for path in list(assets.rglob("*.unity")) + list(assets.rglob("*.prefab")):
+        for _fid, target, kind in _EXTERNAL_REF_RE.findall(path.read_text(errors="replace")):
+            if kind == "2" and target in refs:
+                roots.append(target)
+    reachable: set[str] = set()
+    queue = roots
+    while queue:
+        guid = queue.pop()
+        if guid in reachable:
+            continue
+        reachable.add(guid)
+        queue.extend(refs[guid] - reachable)
+
+    def scene_refs(text: str) -> set[str]:
+        return {target for _fid, target, kind in _EXTERNAL_REF_RE.findall(text)
+                if kind == "2"} & scene_guids
+
+    survivors = [g for g in reachable if scene_refs(texts[g])]
+    for guid in survivors:
+        _log(f"{guid_to_path[guid].relative_to(project)} still references a scene; "
+             f"the inlining pass did not cover it")
+    removed = 0
+    for guid, text in texts.items():
+        if guid in reachable or not scene_refs(text):
+            continue
+        path = guid_to_path[guid]
+        path.unlink()
+        path.with_suffix(path.suffix + ".meta").unlink(missing_ok=True)
+        removed += 1
+    if removed:
+        _log(f"deleted {removed} orphaned asset(s) that still referenced a scene")
+    return not survivors
+
+
 def apply(project: Path) -> bool:
     ok = _remove_dropped_components(project)
     ok = _break_cycles(project) and ok
@@ -836,6 +917,7 @@ def apply(project: Path) -> bool:
     ok = _compact_menu_panel(project) and ok
     ok = _add_port_version_label(project) and ok
     ok = _inline_all(project) and ok
+    ok = _remove_orphan_scene_referencing_assets(project) and ok
     cycles = _find_cycles(project)
     if cycles:
         for problem in cycles:

@@ -37,6 +37,15 @@ MENU_CLOSE_PANELS = [
     ("DialogueView", "Close"),
     ("Leaderboard", "Close"),
     ("OnlineResultScreen", "Close"),
+    # Second pass: direct callers that bypass `MenuList::Close` and pass `animate: false` to
+    # `UIOpeningAnim::Close`. With `false` the close only tweens the panel off-screen and never
+    # schedules the deactivation timer, so the GameObject stays active under UIController for the
+    # rest of the session. `UpgradeMenu` is a full pause-menu screen; the two popups are the ones
+    # named in the parked FPS leads. Tooltips and the MainMenu new-game panels are left alone:
+    # they are small, toggled rapidly, and were not implicated on device.
+    ("UpgradeMenu", "Close"),
+    ("ButtonPopup", "Close"),
+    ("PopupController", "Close"),
 ]
 
 

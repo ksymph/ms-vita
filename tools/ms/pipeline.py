@@ -119,6 +119,11 @@ def stage_project(**_) -> bool:
             p = out / "Library" / stale
             if p.exists():
                 shutil.rmtree(p, ignore_errors=True)
+        # A killed build leaves a marker here; Unity may skip those imports on the next run.
+        crashed = out / "Library" / "CrashedAssetImports.txt"
+        if crashed.exists():
+            crashed.unlink()
+            _log("project", "cleared a stale CrashedAssetImports.txt from the import cache")
         _log("project", "import cache restored (script assemblies invalidated)")
 
     plugins = out / "Assets" / "Plugins"

@@ -30,7 +30,7 @@ step aborts `code`; a new game release must re-derive the patch set, not assume 
 | `horizontal-nav-guard` | `MenuList::Update` | skip the horizontal block unless `ConnectedMenuLeft/Right != null \|\| SpecialBehaviorOnHorizontalBounds \|\| ActiveListCount > 1` | The list read the horizontal edge unconditionally and `InputEntry` marks the edge consumed, so `OptionsMenu.Update` never saw Left/Right. With no neighbours the list had nothing to do with the press. Status/paged/multi-list screens are unchanged. |
 | `glyph-log-off` | `ButtonView::GetSpriteIDMapForGUID` | strip the `ldstr`/`Concat`/`Debug.Log` prefix; keep the Guid chain | 400–600 calls/s while a prompt was visible allocated a string and logged it. A dictionary cache wrapper was tried and reverted: IL2CPP aborted on the generic static field. |
 | `map-cache-clear` | `MapMenu::Close` | append `this.Clear()` | `InitMapTiles()` caches one `MinimapTileView` per explored tile in a persistent entry; each has three tk2d sprites with `DontSave\|DontUnloadUnusedAsset` meshes, ~750 meshes per large map open — the session FPS slide. `Clear()` existed but was never called; destroyed views are recreated on the next open. |
-| `menu-close-deactivate` | `SkillMenu/EquipmentMenu/StatusMenu/MonsterJournal/ExpScreen/OptionsMenu/DialogueView/Leaderboard/OnlineResultScreen::Close` | `ldc.i4.0` → `ldc.i4.1` before `UIOpeningAnim::Close(bool)` | `Close(false)` only tweens a panel off-screen; it stays active under the `DontDestroyOnLoad` `UIController`, so its first open costs frame time until the app exits. `MapMenu`/`MonsterArmyMenu` already passed `true` and are the on-device control. |
+| `menu-close-deactivate` | `SkillMenu/EquipmentMenu/StatusMenu/MonsterJournal/ExpScreen/OptionsMenu/DialogueView/Leaderboard/OnlineResultScreen/UpgradeMenu/ButtonPopup/PopupController::Close` | `ldc.i4.0` → `ldc.i4.1` before `UIOpeningAnim::Close(bool)` | `Close(false)` only tweens a panel off-screen and never schedules the deactivation timer, so it stays active under the `DontDestroyOnLoad` `UIController` and its first open costs frame time until the app exits. `MapMenu`/`MonsterArmyMenu` already passed `true` and are the on-device control. The last three are the direct callers that bypass `MenuList::Close` (which has its own patch) and were the remaining parked FPS leads; `Open()` cancels the pending timer, so reopening is unchanged. |
 | `menu-list-close-deactivate` | `MenuList::Close` | `ldarg.2` → `ldc.i4.1` before `UIOpeningAnim::Close(bool)` | Same bug one level up: a list close *is* a screen close (`MenuList.Awake` guarantees the anim root is the list object). Covers the pause menu and every other list-driven screen. Callers that pass `animate:false` skip the anim and are not covered. |
 | `close-deactivate-delay` | `UIOpeningAnim::Close` | `ldc.r4 0.1` → `2.6` before `Timer::StartTimer` | Deactivating at 0.1 s killed screens' *own* close timers on the same GameObject (`ChooseCharacterMenu` 0.5 s opens name entry; `CostumeMenu` 1 s/2 s applies a look). Only the deactivation timer moves; the close tweens stay 0.1 s. Keep 2.6 s above the longest close timer. |
 | `combat-overlay-deactivate` | `StartCombatMenu::Close` | append `MS.Vita.CombatOverlay::DeactivateAfterClose(this)` | The pre-combat overlay is 429 objects / 353 renderers; `Close()` only tweens it off-screen, so the first battle leaves ~150–250 renderers active for the session. The helper waits 0.35 s for the close tweens, then deactivates — deactivating in-frame froze the tweens. |
@@ -119,8 +119,13 @@ Unity's build dependency walker follows scene → asset → scene and never term
 hang, 6.6 GB RSS). `scene_rules` inlines every asset in the cycle into the owning scene as
 scene-local documents with fresh fileIDs, rewriting both directions to local references (a
 two-phase fileID map). `NameMonstersAction.gameObject` is nulled and the IL reads
-`ScriptOwner.gameObject` instead. The stage fails if any asset→scene reference survives (excluding
-`LightingData.asset`).
+`ScriptOwner.gameObject` instead.
+
+Inlining alone is not enough on a cold import: Unity imports every file under `Assets/`, so the
+now-unreferenced originals still contain the scene edge and loop the importer (2.5M
+`ReadObjectThreaded` warnings, RSS past 18 GB). The stage therefore deletes assets that still
+reference a scene and are unreachable from every scene/prefab. It fails if a reachable asset still
+references a scene (excluding `LightingData.asset`).
 
 ### Platform-specific objects
 
