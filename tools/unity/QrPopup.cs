@@ -58,7 +58,7 @@ namespace MS.Vita
             "discord", "reddit", "twitter", "tiktok", "steam",
         };
 
-        // The URLs are the payloads of the shipped QR art (verified against qr-art/); the QR is
+        // The URLs are the payloads of the shipped QR art (verified against assets/qr/); the QR is
         // the source of truth, so "Open in browser" opens exactly what the code encodes.
         private static readonly string[] LinkUrls =
         {

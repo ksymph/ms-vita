@@ -13,11 +13,14 @@ A VPK is a plain ZIP, so this stage works on any host.
 
 from __future__ import annotations
 
+import datetime
 import hashlib
+import json
 import os
 import re
 import shutil
 import struct
+import subprocess
 import zipfile
 from pathlib import Path
 
@@ -26,7 +29,7 @@ from . import common as C, cursor_rules, glyph_rules, livearea, qr_rules, splash
 SELF_MAGIC = b"SCE\0"
 TRIAL_FLAG_OFFSET = 0x80
 TRIAL_PNG = b"trial.png"
-DEV_MARKER = b"[dev] warp -> "
+DEV_MARKER = b"[dev] "
 GLYPH_LOG_TEXT = b"GetSpriteIDMapForGUID: "
 
 
@@ -164,12 +167,13 @@ def port_version_in_project(project: Path | None = None) -> bool:
 
 
 def write_scene_manifest(player: Path, project: Path | None = None) -> list[str]:
-    """Publish the packed scene list next to Media/ so a dev build can warp without a save.
+    """Publish the packed scene list for a dev build; a release player carries no scene list.
 
-    Unity has no runtime API for the build-settings scene list, and the dev overlay is compiled
-    out of release players, so a small text file is the cheapest honest source. `project` already
-    gates this list; this only copies it into the player.
+    Unity has no runtime API for the build-settings scene list, so the dev profile reads this
+    text file. `project` already gates the list; this only copies it into the player.
     """
+    if not C.dev_profile():
+        return []
     scenes = scene_manifest(project)
     if not scenes:
         return []
@@ -179,6 +183,37 @@ def write_scene_manifest(player: Path, project: Path | None = None) -> list[str]
     lines = ["# packed scenes (EditorBuildSettings order) — written by `package`"] + scenes
     (media / "scenes.txt").write_text("\n".join(lines) + "\n")
     return scenes
+
+
+def write_build_manifest(vpk: Path, size: int, digest: str) -> Path:
+    """Record the build identity next to the artifacts: the manifest *is* the build name."""
+    commit, dirty = _git_state()
+    data = {
+        "generated": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "profile": C.profile(),
+        "game": {"version": C.GAME_VERSION, "steam_build": C.GAME_STEAM_BUILDID},
+        "port": {"version": C.PORT_VERSION, "unity": C.target_version()},
+        "vpk": {"name": vpk.name, "size": size, "sha256": digest},
+        "scenes": len(scene_manifest()),
+        "git": {"commit": commit, "dirty": dirty},
+    }
+    path = C.manifest_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2) + "\n")
+    return path
+
+
+def _git_state() -> tuple[str | None, bool | None]:
+    try:
+        commit = subprocess.run(["git", "-C", str(C.repo_root()), "rev-parse", "--short", "HEAD"],
+                                capture_output=True, text=True, timeout=30)
+        status = subprocess.run(["git", "-C", str(C.repo_root()), "status", "--porcelain"],
+                                capture_output=True, text=True, timeout=30)
+        if commit.returncode != 0:
+            return None, None
+        return commit.stdout.strip(), bool(status.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        return None, None
 
 
 def verify_player(player: Path) -> list[C.Check]:
@@ -206,13 +241,15 @@ def verify_player(player: Path) -> list[C.Check]:
     checks.append(C.Check("sce_module", (player / "sce_module").is_dir()))
     checks.append(C.Check("Media", (player / "Media").is_dir() or (player / "Media").is_file()))
 
-    scenes = scene_manifest_of_player(player)
-    authored = scene_manifest()
-    manifest_ok = bool(scenes) and scenes == authored
-    checks.append(C.Check("packed scene manifest", manifest_ok,
-                          f"{len(scenes)} scene(s), matches EditorBuildSettings"
-                          if manifest_ok else
-                          f"mismatch: player={len(scenes)} project={len(authored)}"))
+    if C.dev_profile():
+        # The packed-scene manifest is a dev aid; a release player has no scenes.txt.
+        scenes = scene_manifest_of_player(player)
+        authored = scene_manifest()
+        manifest_ok = bool(scenes) and scenes == authored
+        checks.append(C.Check("packed scene manifest", manifest_ok,
+                              f"{len(scenes)} scene(s), matches EditorBuildSettings"
+                              if manifest_ok else
+                              f"mismatch: player={len(scenes)} project={len(authored)}"))
 
     # MS-108: the port footer is authored into MainScene by `project` from C.PORT_VERSION.
     footer_ok = port_version_in_project()
@@ -255,26 +292,21 @@ def verify_player(player: Path) -> list[C.Check]:
                               "found 'shim initialised'" if b"shim initialised" in blob
                               else "MISSING - Rewired_Core shim not in the player"))
         # MS-107: front touch moves Input.mousePosition but not the mouse button/axes; without the
-        # bridge the cursor moves and taps do nothing. The diagnostic string is a stable marker.
-        checks.append(C.Check("touch->mouse bridge compiled in", b"pointer: touchCount=" in blob,
-                              "found 'pointer: touchCount='" if b"pointer: touchCount=" in blob
+        # bridge the cursor moves and taps do nothing. The method name is the stable marker
+        # (the per-touch log line is dev-profile only).
+        checks.append(C.Check("touch->mouse bridge compiled in", b"SamplePointer" in blob,
+                              "found SamplePointer" if b"SamplePointer" in blob
                               else "MISSING - touch bridge not in the player"))
         # MS-101: the managed full-frame splash lives in MS.Vita.Boot; without it the engine splash
         # would be disabled with nothing replacing it, so this is a hard gate.
         checks.append(C.Check("managed splash compiled in", b"[boot] splash: done" in blob,
                               "found '[boot] splash: done'" if b"[boot] splash: done" in blob
                               else "MISSING - SplashOverlay not in the player"))
-        # MS-110: the social popup is a loose script; its build log line proves Assembly-CSharp
+        # MS-110: the social popup is a loose script; its install line proves Assembly-CSharp
         # made it into the player and the linker kept the class.
-        checks.append(C.Check("social QR popup compiled in", b"[qr] popup built" in blob,
-                              "found '[qr] popup built'" if b"[qr] popup built" in blob
+        checks.append(C.Check("social QR popup compiled in", b"[qr] installed" in blob,
+                              "found '[qr] installed'" if b"[qr] installed" in blob
                               else "MISSING - QrPopup not in the player"))
-        # The frame-time ring is expected in every build (MS-002): the perf line is the evidence
-        # the performance gate depends on, so its absence is a regression, not a style choice.
-        checks.append(C.Check("perf ring compiled in", b"perf: n=" in blob,
-                              "found 'perf: n='" if b"perf: n=" in blob
-                              else "MISSING - PerfProbe not in the player"))
-        # MS-112 was dropped 2026-11-22: the authored framing has no composite-fit gate.
         # MS-202: menu-preview particles are cleared on close and resumed on open. Both helper
         # names are in IL2CPP metadata, so this catches a rebuilt player that lost either patch.
         particle_pair = b"ClearMenuParticles" in blob and b"ResumeMenuParticles" in blob
@@ -287,24 +319,33 @@ def verify_player(player: Path) -> list[C.Check]:
         checks.append(C.Check("glyph hot log absent", glyph_log_absent,
                               "no per-call 'GetSpriteIDMapForGUID:' string in metadata"
                               if glyph_log_absent else "FOUND hot glyph log string"))
-        # The port has no Exit item (MS-105 was dropped: every native exit path faulted in
-        # Unity's pthread shim). The item is hidden by `code`/`project`, and the bridge that
-        # used to back it must not come back: its type lives in global-metadata, so the method
-        # name is a stable marker for "someone re-added the exit redirect".
+        # The port has no Exit item (every native exit path faulted in Unity's pthread shim). The
+        # bridge that used to back it must not come back: its method name is a stable marker.
         checks.append(C.Check("exit bridge absent", b"ExitToLivearea" not in blob,
                               "no MS.Vita.Native exit bridge in the player"
                               if b"ExitToLivearea" not in blob
                               else "FOUND 'ExitToLivearea' - the exit bridge is back"))
-        # Dev-only diagnostics (MS-002) must never ship: the scene warp is a button chord that
-        # teleports the player, and the particle/asset dumps walk every loaded object. IL2CPP
-        # stores literals in global-metadata as UTF-8; check UTF-16 too in case the layout changes.
-        dev_requested = os.environ.get("MS_DEV_BUILD") == "1" or os.environ.get("MS_DEV_DIAG") == "1"
-        dev_present = DEV_MARKER in blob or DEV_MARKER.decode("ascii").encode("utf-16-le") in blob
-        checks.append(C.Check(
-            "dev diagnostics absent",
-            not dev_present or dev_requested,
-            "dev player (allowed via MS_DEV_BUILD/MS_DEV_DIAG)" if dev_present
-            else "release player, no dev probes"))
+
+        # The debug boundary: release compiles the diagnostics out; dev carries the perf ring.
+        perf_present = b"perf: n=" in blob
+        dev_present = (DEV_MARKER in blob
+                       or DEV_MARKER.decode("ascii").encode("utf-16-le") in blob)
+        if C.dev_profile():
+            checks.append(C.Check("perf ring compiled in", perf_present,
+                                  "dev profile: found 'perf: n='" if perf_present
+                                  else "MISSING - PerfProbe not in the dev player"))
+            checks.append(C.Check("no legacy dev probes", not dev_present,
+                                  "no [dev] probe strings" if not dev_present
+                                  else "FOUND legacy [dev] probe strings"))
+        else:
+            clean = not perf_present and not dev_present
+            checks.append(C.Check("diagnostics absent (release)",
+                                  clean,
+                                  "no perf ring, no dev markers"
+                                  if clean else
+                                  "FOUND diagnostics in a release player"
+                                  + (" (perf ring)" if perf_present else "")
+                                  + (" ([dev] markers)" if dev_present else "")))
     else:
         checks.append(C.Check("global-metadata.dat", False, f"missing {metadata}"))
     return checks
@@ -341,9 +382,12 @@ def run(player: Path | None = None, vpk: Path | None = None, *, keep_watermark: 
         if (player / "eboot.bin").is_file():
             print(f"[package] no .self left; reusing {player / 'eboot.bin'}")
             scenes = write_scene_manifest(player)
-            print(f"[package] Media/scenes.txt: {len(scenes)} packed scene(s)")
+            if scenes:
+                print(f"[package] Media/scenes.txt: {len(scenes)} packed scene(s) (dev profile)")
             size, digest = make_vpk(player, vpk)
+            manifest = write_build_manifest(vpk, size, digest)
             print(f"[package] {vpk} ({size:,} B) sha256={digest[:16]}…")
+            print(f"[package] manifest -> {manifest}")
             return C.report(verify_player(player))
         print(f"[package] no .self found in {player}")
         return False
@@ -357,10 +401,13 @@ def run(player: Path | None = None, vpk: Path | None = None, *, keep_watermark: 
         self_path.unlink()
 
     scenes = write_scene_manifest(player)
-    print(f"[package] Media/scenes.txt: {len(scenes)} packed scene(s)")
+    if scenes:
+        print(f"[package] Media/scenes.txt: {len(scenes)} packed scene(s) (dev profile)")
 
     size, digest = make_vpk(player, vpk)
+    manifest = write_build_manifest(vpk, size, digest)
     print(f"[package] {vpk} ({size:,} B) sha256={digest[:16]}…")
+    print(f"[package] profile={C.profile()} manifest -> {manifest}")
 
     ok = C.report(verify_player(player))
     return ok

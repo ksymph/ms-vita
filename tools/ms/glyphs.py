@@ -2,7 +2,7 @@
 
 Reads the `spriteDefinitions` in the rip's `Assets/GameObject/UI.prefab` and crops each
 sprite from its atlas texture using the serialized UVs. Output is generated reference
-material under `artifacts/glyph-reference/` (never committed):
+material under `out/host/glyph-reference/` (never committed):
 
     index.html                 per-family tables with labelled, enlarged glyphs
     manifest.json              sprite name -> UV rect / pixel rect / sizes

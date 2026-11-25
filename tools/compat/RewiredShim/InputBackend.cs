@@ -405,10 +405,13 @@ namespace Rewired
             Current = recycled;
             Current.Clear();
 
+#if MS_DEV_PROFILE
             DiagButtons();
             DiagAxes();
+#endif
         }
 
+#if MS_DEV_PROFILE
         private static void DiagButtons()
         {
             for (int i = 0; i < ButtonWasDown.Length; i++)
@@ -442,6 +445,7 @@ namespace Rewired
                 }
             }
         }
+#endif
 
         private static bool SafeKey(KeyCode key)
         {
@@ -510,6 +514,7 @@ namespace Rewired
             bool changed = count != _lastTouchCount || down != _lastPointerDown;
             bool moved = Math.Abs(_pointerDx) + Math.Abs(_pointerDy) > 1f;
             float now = Time.realtimeSinceStartup;
+#if MS_DEV_PROFILE
             if (changed || (moved && now >= _nextPointerLog))
             {
                 Log("pointer: touchCount=" + count + " down=" + (down ? 1 : 0)
@@ -524,6 +529,7 @@ namespace Rewired
                 _lastPointerDown = down;
                 _nextPointerLog = now + 0.5f;
             }
+#endif
         }
 
         private static int SafeTouchCount()

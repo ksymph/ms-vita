@@ -3,7 +3,7 @@
 
 Unity 2018.2 emits one warning *with a stack trace* per object while packing scenes; on this
 project that produced multi-gigabyte editor logs and dominated wall time (see
-`docs/build-process.md` §3). The normal build therefore sends the log to `NUL`. When
+`docs/build.md`). The normal build therefore sends the log to `NUL`. When
 something needs diagnosing, `MS_BUILD_LOG_FILTER=1` streams the log here instead: matching
 lines are written through, the noise is counted and dropped, so the file stays small.
 

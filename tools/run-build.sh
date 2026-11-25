@@ -6,19 +6,29 @@
 # then makes Unity cancel the next build). Start it with tools/build-host.sh, or by hand:
 #
 #   flatpak-spawn --host bash -lc 'setsid nohup bash .../ms-vita/tools/run-build.sh \
-#       > .../artifacts/unity-build-runner.stdout 2>&1 < /dev/null & disown'
+#       > .../out/host/unity-build-runner.stdout 2>&1 < /dev/null & disown'
 #
 # Environment:
-#   MS_SCRIPTING_BACKEND  IL2CPP (default, supported) or Mono2x (crashes under Wine)
+#   MS_PROFILE            release (default) or dev; dev also asks Unity for a Development build
+#   MS_SCRIPTING_BACKEND  IL2CPP (default, supported); Mono AOT crashes under Wine
 #   MS_LOG_FILE           path for Unity's editor log; unset/empty -> NUL (recommended)
-#   MS_SCENE_LIMIT        not read here; it is applied by the `project` stage
+# Paths come from tools/ms/common.py, so there is one source of truth for the layout.
 set -u
 
-W=${MS_WORKSPACE:-/home/ksymph/Workspace/games/vita/monster_sanctuary}
-PROJECT_DIR="$W/work/ms-2018.2.19f1-vita"
-OUT_DIR="$W/builds/ms-2018.2.19f1-vita"
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export MS_WORKSPACE="${MS_WORKSPACE:-$(dirname "$REPO_DIR")}"
 
-export WINEPREFIX="${MS_WINE_PREFIX:-$HOME/.wine-unity2018}"
+resolve() {
+  python3 -c "import sys; sys.path.insert(0, '$REPO_DIR/tools'); from ms import common as C; print($1)"
+}
+
+PROJECT_DIR="$(resolve project_dir)"
+OUT_DIR="$(resolve player_dir)"
+ARTIFACTS="$(resolve artifacts_dir)"
+STATUS_PATH="$ARTIFACTS/unity-build-status.txt"
+mkdir -p "$ARTIFACTS" "$OUT_DIR"
+
+export WINEPREFIX="${MS_WINE_PREFIX:-$(resolve wine_prefix)}"
 export WINEDLLOVERRIDES="wldap32=n"
 export SCE_PSP2_SDK_DIR='C:\vitasdk\PSVITA\sdk'
 export SCE_ROOT_DIR='C:\Program Files (x86)\SCE'
@@ -26,9 +36,10 @@ export WINEDEBUG=-all
 
 win() { printf 'Z:%s' "${1//\//\\}"; }
 
-PROJECT="Z:\\home\\ksymph\\Workspace\\games\\vita\\monster_sanctuary\\work\\ms-2018.2.19f1-vita"
+PROJECT="$(win "$PROJECT_DIR")"
 OUT="$(win "$OUT_DIR/TempBuild")"
-STATUS="$(win "$W/artifacts/unity-build-status.txt")"
+STATUS="$(win "$STATUS_PATH")"
+UNITY_WIN="$(resolve C.UNITY_WIN_PATH)"
 
 # Unity 2018.2 asserts and cancels the build if the previous attempt's staging folder is still
 # present: "Assertion failed on expression: '!IsDirectoryCreated(kManagedDllsFolder)'".
@@ -37,6 +48,7 @@ rm -f "$PROJECT_DIR/Temp/UnityLockfile"
 
 export MS_BUILD_OUTPUT="$OUT"
 export MS_BUILD_STATUS="$STATUS"
+export MS_PROFILE="${MS_PROFILE:-release}"
 export MS_SCRIPTING_BACKEND="${MS_SCRIPTING_BACKEND:-IL2CPP}"
 
 # Unity writes one log line per object it reads while packing scenes, with a stack trace.
@@ -45,8 +57,8 @@ export MS_SCRIPTING_BACKEND="${MS_SCRIPTING_BACKEND:-IL2CPP}"
 #
 # MS_BUILD_LOG_FILTER=1 streams the log through tools/ms/build_log_filter.py instead: phase
 # lines (IL2CPP, linking, compressing, errors) are kept, the per-object spam is counted and
-# dropped, and the result lands in artifacts/unity-build-filtered.log.
-FILTERED_LOG="$W/artifacts/unity-build-filtered.log"
+# dropped, and the result lands in out/host/unity-build-filtered.log.
+FILTERED_LOG="$ARTIFACTS/unity-build-filtered.log"
 if [ -n "${MS_BUILD_LOG_FILTER:-}" ]; then
   LOG_ARG="-"
   USE_FILTER=1
@@ -59,21 +71,21 @@ else
   USE_FILTER=0
 fi
 
-echo "$(date +%H:%M:%S) runner-start backend=$MS_SCRIPTING_BACKEND log=$LOG_ARG" \
-  >> "$W/artifacts/unity-build-runner.txt"
+echo "$(date +%H:%M:%S) runner-start profile=$MS_PROFILE backend=$MS_SCRIPTING_BACKEND log=$LOG_ARG" \
+  >> "$ARTIFACTS/unity-build-runner.txt"
 
 cd "$WINEPREFIX/drive_c" || exit 1
 if [ "$USE_FILTER" = 1 ]; then
   set -o pipefail
-  wine "C:\\Unity\\2018.2.19f1\\Editor\\Unity.exe" \
+  wine "$UNITY_WIN" \
     -batchmode -nographics -quit \
     -accept-apiupdate \
     -buildTarget PSP2 \
     -projectPath "$PROJECT" \
     -executeMethod MSBuild.Build \
-    -logFile - 2>&1 | python3 "$W/ms-vita/tools/ms/build_log_filter.py" > "$FILTERED_LOG"
+    -logFile - 2>&1 | python3 "$REPO_DIR/tools/ms/build_log_filter.py" > "$FILTERED_LOG"
 else
-  wine "C:\\Unity\\2018.2.19f1\\Editor\\Unity.exe" \
+  wine "$UNITY_WIN" \
     -batchmode -nographics -quit \
     -accept-apiupdate \
     -buildTarget PSP2 \
@@ -83,5 +95,5 @@ else
 fi
 rc=$?
 
-echo "UNITY_RC=$rc" >> "$W/artifacts/unity-build-runner.txt"
+echo "UNITY_RC=$rc" >> "$ARTIFACTS/unity-build-runner.txt"
 exit $rc

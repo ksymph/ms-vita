@@ -6,7 +6,7 @@ to compile for ``psp2`` and the materials render with the error shader.
 
 Two kinds of shader have to be dealt with differently:
 
-* the three game-specific shaders are authored in ``ms-vita/shaders/``. Their PC vertex and
+* the three game-specific shaders are authored in ``ms-vita/assets/shaders/``. Their PC vertex and
   fragment math was recovered with AssetRipper 1.3.5 (the last build with shader
   decompilation) plus DXBC disassembly; the current free AssetRipper still emits dummy
   bodies, so these sources stay checked in rather than generated;
@@ -16,7 +16,7 @@ Two kinds of shader have to be dealt with differently:
   them at the engine shader and delete the stub.
 
 Everything here is data driven: this module only maps names/IDs, the shader *sources* live in
-``ms-vita/shaders/`` and never get hand-edited inside a generated project.
+``ms-vita/assets/shaders/`` and never get hand-edited inside a generated project.
 """
 
 from __future__ import annotations
@@ -69,7 +69,7 @@ def apply(project: Path) -> bool:
     so scene/prefab/material references keep resolving.
     """
     ok = True
-    src_dir = C.repo_root() / "shaders"
+    src_dir = C.repo_root() / "assets" / "shaders"
 
     # 1. Hand-authored replacements, written over the exported dummy bodies.
     for rel, src_name in CUSTOM_SHADER_SOURCES.items():

@@ -104,9 +104,9 @@ public static class MSBuild
             opts.locationPathName = output;
             opts.target = BuildTarget.PSP2;
             opts.targetGroup = BuildTargetGroup.PSP2;
-            // MS_DEV_BUILD=1 asks IL2CPP for a development build, which turns its opaque
+            // A dev-profile build asks IL2CPP for a development player, which turns its opaque
             // "Invalid method 'null' found in vtable" errors into ones that name the member.
-            opts.options = Environment.GetEnvironmentVariable("MS_DEV_BUILD") == "1"
+            opts.options = Environment.GetEnvironmentVariable("MS_PROFILE") == "dev"
                 ? BuildOptions.Development
                 : BuildOptions.None;
 
@@ -186,22 +186,15 @@ public static class MSBuild
 
     static void ApplyPlayerSettings()
     {
-        // Deterministic POC identity; asset/project stages own everything else.
-        PlayerSettings.companyName = "POC";
+        // Deterministic identity; the asset/project stages and package.py own everything else.
+        PlayerSettings.companyName = "ms-vita";
         PlayerSettings.productName = "MonsterSanctuary";
         PlayerSettings.bundleVersion = "2.2.2.1";
         PlayerSettings.defaultScreenWidth = 960;
         PlayerSettings.defaultScreenHeight = 544;
         PlayerSettings.runInBackground = true;
-        string backend = Environment.GetEnvironmentVariable("MS_SCRIPTING_BACKEND");
-        if (string.IsNullOrEmpty(backend))
-        {
-            backend = "Mono2x";
-        }
-        ScriptingImplementation impl = backend == "IL2CPP"
-            ? ScriptingImplementation.IL2CPP
-            : ScriptingImplementation.Mono2x;
-        PlayerSettings.SetScriptingBackend(BuildTargetGroup.PSP2, impl);
+        // IL2CPP is the only supported backend: Mono AOT crashes under Wine.
+        PlayerSettings.SetScriptingBackend(BuildTargetGroup.PSP2, ScriptingImplementation.IL2CPP);
         Log("scriptingBackend=" + PlayerSettings.GetScriptingBackend(BuildTargetGroup.PSP2));
     }
 }

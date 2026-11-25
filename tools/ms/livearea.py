@@ -1,7 +1,7 @@
 """LiveArea and param.sfo assets for the Vita bubble (MS-109).
 
 Everything here is package-time only: copy the operator's PNGs into the player's `sce_sys`, install
-the authored `livearea/template.xml` (UTF-8 BOM intact), and patch the SFO strings in place. The
+the authored `assets/livearea/template.xml` (UTF-8 BOM intact), and patch the SFO strings in place. The
 seam between the in-game `PORT_VERSION` footer and the bubble metadata is documented in
 build-process.md.
 """
@@ -14,7 +14,7 @@ from pathlib import Path
 
 from . import common as C
 
-ART = Path(__file__).resolve().parents[2] / "livearea"
+ART = Path(__file__).resolve().parents[2] / "assets" / "livearea"
 
 TITLE = "Monster Sanctuary"
 STITLE = "Monster Sanctuary"

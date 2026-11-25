@@ -1,7 +1,7 @@
 [project]
 name = "ms-vita"
-version = "0.1.0"
-description = "Monster Sanctuary -> PS Vita POC pipeline (Wine-first, Linux-native stages)"
+version = "1.0.0"
+description = "Monster Sanctuary (PC) -> PlayStation Vita: build pipeline and runtime shims"
 requires-python = ">=3.10"
 dependencies = []
 

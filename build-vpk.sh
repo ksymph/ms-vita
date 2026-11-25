@@ -5,19 +5,18 @@
 # package) so a builder does not have to know the stages, env vars or the detached-build rule.
 # It NEVER writes inside the game folder and NEVER downloads or installs anything.
 #
-# Prerequisites (one-time, not redistributable — see docs/build-process.md §2):
+# Prerequisites (one-time, not redistributable — see docs/setup.md):
 #   - an owned copy of Monster Sanctuary 2.2.2.1 (Steam)
-#   - AssetRipper 2.0.0 Free (MS_ASSETRIPPER overrides its location)
+#   - AssetRipper 2.0.0 Free in development/tools/AssetRipper (MS_ASSETRIPPER overrides)
 #   - a prepared Wine prefix with Unity 2018.2.19f1 + PSP2 module, Sony SDK 3.570 and
-#     Publishing Tools (MS_WINE_PREFIX overrides its location)
+#     Publishing Tools in development/wine-prefix (MS_WINE_PREFIX overrides)
 #   - ~20 GiB free disk
 #
 # Usage:
 #   ./build-vpk.sh [GAME_DIR] [OUTPUT_VPK]
-#   MS_ASSETRIPPER=/path/to/AssetRipper.GUI.Free ./build-vpk.sh /games/Monster\ Sanctuary ./ms.vpk
 #   ./build-vpk.sh --reuse-rip            # skip the AssetRipper export if the rip exists
 #   ./build-vpk.sh --patch                # also build the release artifacts: a data-free shell
-#                                         # VPK and the ownership-gated data patch (MS-503)
+#                                         # VPK and the ownership-gated data patch
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")" && pwd)"
@@ -56,13 +55,12 @@ if [ ! -d "$GAME/Monster Sanctuary_Data" ]; then
 fi
 GAME="$(cd "$GAME" && pwd)"
 
-if [ -z "$OUT" ]; then
-  OUT="$WS/builds/ms-2018.2.19f1-vita-$(py 'C.PORT_VERSION').vpk"
-fi
+CANON="$(py 'C.vpk_path()')"
+OUT="${OUT:-$CANON}"
 OUT="$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$OUT")"
 
 # The game folder is read-only input. Refuse layouts that would write into it.
-for p in "$OUT" "${MS_WORK:-$WS/work}" "${MS_BUILDS:-$WS/builds}" "${MS_ARTIFACTS:-$WS/artifacts}"; do
+for p in "$OUT" "$(py 'C.work_dir()')" "$(py 'C.builds_dir()')" "$(py 'C.artifacts_dir()')"; do
   case "$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$p")" in
     "$GAME"|"$GAME"/*) echo "error: generated output would land inside the game folder: $p" >&2; exit 1 ;;
   esac
@@ -71,7 +69,8 @@ mkdir -p "$(dirname "$OUT")"
 
 export MS_GAME="$GAME"
 export MS_WORKSPACE="$WS"
-export MS_SCENE_MODE=list            # the generated 524-scene coverage list = release build
+export MS_PROFILE=release            # this script always builds what ships
+export MS_SCENE_MODE=all             # the full 524-scene release set
 export MS_SCRIPTING_BACKEND=IL2CPP   # the only supported backend
 
 run_stage() {
@@ -91,6 +90,9 @@ fi
 run_stage code           # Cecil IL patches + shims + manifest
 run_stage project        # assemble the Unity project, preserve Library/ cache, apply asset rules
 
+ARTIFACTS="$(py 'C.artifacts_dir()')"
+STATUS="$ARTIFACTS/unity-build-status.txt"
+
 echo
 echo "==================== build (IL2CPP, PSP2) ===================="
 if [ "$DRY_RUN" -eq 1 ]; then
@@ -99,8 +101,7 @@ elif [ -f /.flatpak-info ]; then
   # Agent sandbox: a plain `build.py build` would be reaped with the shell. Start it detached
   # on the host through the wrapper and follow the status file until it finishes.
   "$REPO/tools/build-host.sh"
-  STATUS="$WS/artifacts/unity-build-status.txt"
-  DEADLINE=$((SECONDS + 3600))
+  DEADLINE=$((SECONDS + 5400))
   LAST=""
   while :; do
     if [ -f "$STATUS" ]; then
@@ -115,7 +116,7 @@ elif [ -f /.flatpak-info ]; then
       fi
     fi
     if [ "$SECONDS" -ge "$DEADLINE" ]; then
-      echo "error: build timed out after 60 min; see $STATUS and artifacts/unity-build-runner.stdout" >&2
+      echo "error: build timed out after 90 min; see $STATUS and $ARTIFACTS/unity-build-runner.stdout" >&2
       exit 1
     fi
     sleep 10
@@ -126,24 +127,25 @@ fi
 
 run_stage package
 if [ "$PATCH" -eq 1 ]; then
-  run_stage patch        # shell VPK + ownership-gated data patch (MS-503)
+  run_stage patch        # shell VPK + ownership-gated data patch
 fi
 
-CANON="$(py 'C.vpk_path()')"
 if [ "$DRY_RUN" -eq 1 ]; then
-  echo "[dry-run] cp $CANON $OUT"
-  echo "[dry-run] print size and sha256"
+  echo "[dry-run] VPK would be $CANON (copy to $OUT when different)"
   exit 0
 fi
-cp "$CANON" "$OUT"
+if [ "$OUT" != "$CANON" ]; then
+  cp "$CANON" "$OUT"
+fi
 echo
 echo "==================== done ===================="
 echo "VPK:    $OUT"
 echo "size:   $(stat -c '%s' "$OUT") B"
 echo "sha256: $(sha256sum "$OUT" | cut -d' ' -f1)"
+echo "manifest: $(py 'C.manifest_path()')"
 echo "Install with VitaShell FTP (1337) or vitacompanion (1338); see docs/testing.md."
 if [ "$PATCH" -eq 1 ]; then
   echo "shell VPK:    $(py 'C.shell_vpk_path()')"
   echo "patch bundle: $(py 'C.patch_dir()')"
-  echo "Hand those two to players; see docs/build-process.md section 8 (Distribution)."
+  echo "Hand those two to players; see docs/build.md (Distribution)."
 fi

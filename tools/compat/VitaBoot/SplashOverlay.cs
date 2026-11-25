@@ -59,7 +59,9 @@ namespace MS.Vita
             _logos = Resources.Load<Texture2D>("Splash/Splash");
             if (_logos == null)
                 Debug.LogError(Marker + "missing texture Splash/Splash");
+#if MS_DEV_PROFILE
             Debug.Log(Marker + "installed at " + Screen.width + "x" + Screen.height);
+#endif
         }
 
         private void OnGUI()
@@ -88,8 +90,10 @@ namespace MS.Vita
                 if (live || now - _firstPaint >= SettleTimeout)
                 {
                     _settledAt = now;
+#if MS_DEV_PROFILE
                     Debug.Log(Marker + "loading settled at frame " + Time.frameCount
                               + " after " + (now - _firstPaint).ToString("0.0") + "s; fading out");
+#endif
                 }
             }
 
@@ -121,7 +125,9 @@ namespace MS.Vita
             if (!_announced && logoAlpha > 0f)
             {
                 _announced = true;
+#if MS_DEV_PROFILE
                 Debug.Log(Marker + "showing Moi Rai + Team 17");
+#endif
             }
 
             if (Event.current.type != EventType.Repaint) return;

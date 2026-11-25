@@ -1,7 +1,7 @@
 """AssetRipper 2.0 (Free) driver + rip verification.
 
 AssetRipper's Free build has no CLI export: it is an HTTP UI. The endpoints used here
-were confirmed against 2.0.0's own ``/openapi.json`` (see docs/build-process.md §4):
+were confirmed against 2.0.0's own ``/openapi.json`` (see docs/build.md):
 
     POST /Settings/Update      form fields: TargetVersion, ShaderExportMode, ...
     POST /LoadFolder           form field: path
@@ -136,7 +136,7 @@ def _is_builtin_guid(guid: str) -> bool:
 # uses a UGUI `StandaloneInputModule` from the `com.unity.ugui` package, which the PC build does
 # not ship as a plugin, so there is no `.meta` to export. The game's own menus are tk2d and never
 # use that EventSystem, and `project` (scene_rules) removes the component. This is the *expected*
-# state of a correct export (docs/build-process.md §4); any other unresolved GUID is a new export
+# state of a correct export (docs/build.md); any other unresolved GUID is a new export
 # problem and fails the stage.
 KNOWN_MISSING_GUIDS = {
     "f5f67c52d1564df4a8936ccd202a3bd8": "UGUI EventSystem script on MainScene (package not exported)",

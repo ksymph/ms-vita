@@ -84,14 +84,14 @@ def sources(rel: str = SHIM_SRC_REL) -> list[Path]:
 
 
 def dev_diagnostics() -> bool:
-    """True when the compat assemblies should carry the MS_DEV_DIAG diagnostics.
+    """True when the compat assemblies should compile the dev-only diagnostics.
 
-    `MS_DEV_BUILD=1` is the documented development-player switch; `MS_DEV_DIAG=1` turns on the
-    diagnostics alone (a release player with the dev probes, for a short investigation). Both are
-    off by default, so a normal build has no dev keys, no particle/asset dump, no scene warp and
-    none of their strings in `global-metadata.dat` (`package` checks for that).
+    The single switch is the build profile (`build.py --profile dev` / MS_PROFILE=dev), which
+    also asks Unity for a Development player. The default release profile compiles the
+    diagnostics out entirely: no heartbeat, no perf ring, no dev strings in
+    `global-metadata.dat` (`package` checks for that).
     """
-    return os.environ.get("MS_DEV_BUILD") == "1" or os.environ.get("MS_DEV_DIAG") == "1"
+    return C.dev_profile()
 
 
 def build_assembly(name: str, src_rel: str, out_dir: Path | None = None,
@@ -124,7 +124,7 @@ def build_assembly(name: str, src_rel: str, out_dir: Path | None = None,
         f"-out:{target}",
     ] + refs + [str(p) for p in src]
     if dev_diagnostics():
-        args.insert(args.index("-out:" + str(target)), "-define:MS_DEV_DIAG")
+        args.insert(args.index("-out:" + str(target)), "-define:MS_DEV_PROFILE")
 
     cp = C.run_host(args, check=False, timeout=600)
     if cp.returncode != 0 or not target.is_file():
@@ -133,7 +133,7 @@ def build_assembly(name: str, src_rel: str, out_dir: Path | None = None,
         return None
 
     print(f"[code] built {name} ({target.stat().st_size} B) from {len(src)} sources"
-          + (", MS_DEV_DIAG on" if dev_diagnostics() else ""))
+          + (", profile dev" if dev_diagnostics() else ", profile release"))
     return target
 
 
@@ -146,7 +146,7 @@ def build(out_dir: Path | None = None) -> Path | None:
 
 
 def build_boot(out_dir: Path | None = None) -> Path | None:
-    """Build the log-sink assembly that writes ux0:data/MonsterSanctuary/log.txt."""
+    """Build the boot assembly (log sink + compat fixes) that writes log.txt."""
     return build_assembly(BOOT_ASSEMBLY, BOOT_SRC_REL, out_dir)
 
 

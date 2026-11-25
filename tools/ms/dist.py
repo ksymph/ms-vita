@@ -46,7 +46,6 @@ import shutil
 import struct
 import subprocess
 import sys
-import urllib.request
 import zipfile
 import zlib
 from pathlib import Path
@@ -311,11 +310,12 @@ def _title_id(player: Path) -> str:
 
 
 def windows_python() -> Path:
-    """The Windows embeddable CPython that ships in the bundle, cached in ``work/tools``.
+    """The Windows embeddable CPython that ships in the bundle, from development/tools/.
 
     Players on Windows need no Python installation. The artifact is pinned by size + sha256 and
-    re-verified on every fetch; ``MS_PYTHON_EMBED`` can point at an already-extracted copy for an
-    offline build.
+    verified on every use, but it is neither distributed with this repo nor downloaded by the
+    pipeline: put the zip (or an extracted folder) in development/tools/ — see docs/setup.md.
+    ``MS_PYTHON_EMBED`` points at an already-extracted copy.
     """
     override = os.environ.get("MS_PYTHON_EMBED")
     if override:
@@ -325,28 +325,19 @@ def windows_python() -> Path:
         return path
 
     pin = C.PYTHON_EMBED
-    cache = C.work_dir() / "tools" / f"python-{pin['version']}-embed-amd64"
+    cache = C.python_embed_dir()
     if (cache / "python.exe").is_file():
         return cache
 
     archive = cache.parent / pin["archive"]   # keep the real python.org file name
-    archive.parent.mkdir(parents=True, exist_ok=True)
-    if not archive.is_file() or archive.stat().st_size != pin["size"]:
-        print(f"[patch] fetching {pin['archive']} ({pin['size'] / 2**20:.1f} MiB)")
-        tmp = archive.with_suffix(".part")
-        try:
-            with urllib.request.urlopen(pin["url"], timeout=120) as src, open(tmp, "wb") as dst:
-                shutil.copyfileobj(src, dst, 1 << 20)
-        except OSError as exc:
-            raise SystemExit(f"could not download {pin['url']}: {exc}\n"
-                             f"Fetch it manually and pass MS_PYTHON_EMBED=<extracted folder>.")
-        if tmp.stat().st_size != pin["size"]:
-            tmp.unlink()
-            raise SystemExit(f"{pin['archive']}: size mismatch")
-        os.replace(tmp, archive)
+    if not archive.is_file():
+        raise SystemExit(
+            f"Windows embeddable CPython {pin['version']} not found.\n"
+            f"Download {pin['url']}\n"
+            f"and put it at {archive}\n"
+            f"(sha256 {pin['sha256']}), or extract it and set MS_PYTHON_EMBED=<folder>.")
     got = C.sha256(archive)
     if got != pin["sha256"]:
-        archive.unlink()
         raise SystemExit(f"{pin['archive']}: sha256 {got[:16]}… does not match the pin")
 
     tmp_dir = cache.with_name(cache.name + ".tmp")
@@ -514,6 +505,9 @@ installing anything.
 # --------------------------------------------------------------------------------------
 
 def run(*, verify: bool = True) -> bool:
+    if C.profile() != "release":
+        print("[patch] refusing: release artifacts must be built with --profile release")
+        return False
     game_data = C.game_data_dir()
     player = C.player_dir()
     shell_vpk = C.shell_vpk_path()

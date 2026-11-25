@@ -1,7 +1,7 @@
 """Environment doctor.
 
 Every check here corresponds to something a previous session had to discover the hard
-way (see docs/build-process.md §2). A failing check should say what to run, not just what
+way (see docs/setup.md). A failing check should say what to run, not just what
 is wrong.
 """
 
@@ -47,7 +47,9 @@ def check_game() -> list[C.Check]:
 def check_assetripper() -> list[C.Check]:
     b = C.assetripper_bin()
     if not b.is_file():
-        return [C.Check("AssetRipper", False, f"missing: {b}")]
+        return [C.Check("AssetRipper", False,
+                        f"missing: {b} (place AssetRipper {C.ASSETRIPPER_VERSION} at "
+                        f"{C.development_root() / 'tools' / 'AssetRipper'}; see docs/setup.md)")]
     try:
         cp = C.run_host([str(b), "--version"], check=False, timeout=120)
         out = (cp.stdout or "") + (cp.stderr or "")
@@ -59,11 +61,27 @@ def check_assetripper() -> list[C.Check]:
         return [C.Check("AssetRipper", False, f"{type(exc).__name__}: {exc}")]
 
 
+def check_python_embed() -> list[C.Check]:
+    """The release patch bundle needs the pinned Windows CPython in development/tools/."""
+    cache = C.python_embed_dir()
+    if (cache / "python.exe").is_file():
+        return [C.Check("Windows CPython (patch bundle)", True,
+                        f"{C.PYTHON_EMBED['version']} at {cache}")]
+    archive = cache.parent / C.PYTHON_EMBED["archive"]
+    if archive.is_file():
+        return [C.Check("Windows CPython (patch bundle)", True,
+                        f"{archive.name} (extracted on first patch run)")]
+    return [C.Check("Windows CPython (patch bundle)", False,
+                    f"missing {archive.name} in {cache.parent} (only needed for `build.py patch`; "
+                    f"see docs/setup.md)")]
+
+
 def check_wine_prefix() -> list[C.Check]:
     checks: list[C.Check] = []
     prefix = C.wine_prefix()
     if not prefix.is_dir():
-        return [C.Check("wine prefix", False, f"missing: {prefix} (do not rebuild — see docs/build-process.md §2)")]
+        return [C.Check("wine prefix", False,
+                        f"missing: {prefix} (build it once by hand — see docs/setup.md §Wine prefix)")]
     checks.append(C.Check("wine prefix", True, str(prefix)))
 
     try:
@@ -125,7 +143,7 @@ def check_wine_prefix() -> list[C.Check]:
 
 def check_disk() -> list[C.Check]:
     checks: list[C.Check] = []
-    for label, p in (("work", C.work_dir()), ("builds", C.builds_dir())):
+    for label, p in (("out/work", C.work_dir()), ("out/builds", C.builds_dir()), ("runs", C.runs_dir())):
         try:
             usage = shutil.disk_usage(p if p.exists() else p.parent)
             free_gb = usage.free / (1 << 30)
@@ -154,6 +172,7 @@ def run(*, include_rip: bool = True) -> bool:
     checks += check_host_mode()
     checks += check_game()
     checks += check_assetripper()
+    checks += check_python_embed()
     checks += check_wine_prefix()
     checks += check_disk()
     if include_rip:

@@ -7,7 +7,7 @@ behaviour), so the link can also be scanned by a phone.
 The URLs never change at runtime, so the codes are rendered **at build time** here — the player
 carries no QR encoder and allocates nothing to draw one:
 
-* the operator-supplied 1-pixel-per-module art lives in ``qr-art/``;
+* the operator-supplied 1-pixel-per-module art lives in ``assets/qr/``;
 * every module becomes a ``SCALE x SCALE`` block and a ``QUIET``-module white quiet zone is
   added. The UI is authored at 480x270 and displayed 2x at 960x544, so 3 texels per module is
   6 screen pixels; the 29-module codes come out 111x111 texture units (222 screen pixels) and the
@@ -36,7 +36,7 @@ from pathlib import Path
 
 from . import common as C
 
-ART_DIR = Path(__file__).resolve().parents[2] / "qr-art"
+ART_DIR = Path(__file__).resolve().parents[2] / "assets" / "qr"
 RESOURCE_DIR = "Assets/Resources/Qr"
 
 # The popup behaviour is a loose script, so Unity compiles it into Assembly-CSharp; the game

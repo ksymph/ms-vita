@@ -1,7 +1,7 @@
-"""Stage dispatch: doctor/setup -> rip -> code -> project -> build -> package.
+"""Stage dispatch: doctor/setup -> rip -> code -> project -> build -> package -> patch.
 
 Each stage is kept separate so it can be reasoned about and compared (input hash, output hash,
-evidence) in isolation. `link` is a legacy no-op; IL2CPP linking happens in `build`.
+evidence) in isolation.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from . import doctor as doctor_mod
 from . import package as package_mod
 from . import audio_rules, cursor_rules, glyph_rules, platform_setup, qr_rules, rip as rip_mod, scene_coverage, scene_rules, shader_rules, splash_rules, sprite_color_rules, texture_rules, yaml_rules
 
-STAGES = ("rip", "code", "link", "project", "build", "package")
+STAGES = ("rip", "code", "project", "build", "package")
 
 
 # --------------------------------------------------------------------------------------
@@ -70,12 +70,6 @@ def stage_rip(force: bool = False, **_) -> bool:
 
 def stage_code(force: bool = False, **_) -> bool:
     return code_mod.run(force=force)
-
-
-def stage_link(**_) -> bool:
-    _log("link", "legacy no-op: IL2CPP linking happens inside the `build` stage; "
-                 "the Mono AOT backend is not supported")
-    return False
 
 
 def stage_project(**_) -> bool:
@@ -180,8 +174,7 @@ def stage_project(**_) -> bool:
             _log("project", "warning: no exported .meta for Rewired_Core.dll; references may break")
         _log("project", "installed Rewired_Core.dll shim (replaces the obfuscated Rewired runtime)")
 
-    # Boot log sink: writes ux0:data/MonsterSanctuary/log.txt before the first scene loads,
-    # because the Vita exposes no Player.log and the game writes none.
+    # Boot assembly: the error-only log sink and the compat fixes that ride on the boot object.
     boot = assemblies / "MS.Vita.Boot.dll"
     if boot.is_file():
         shutil.copy2(boot, plugins / "MS.Vita.Boot.dll")
@@ -236,7 +229,7 @@ def stage_project(**_) -> bool:
         _log("project", "cursor rule failed; the on-screen cursor would remain visible")
         return False
 
-    # Social links (MS-110): render the five QR codes from qr-art/ into Resources and install the
+    # Social links (MS-110): render the five QR codes from assets/qr/ into Resources and install the
     # popup behaviour as a loose script. Must run before texture rules so the generated PNGs get
     # their PSP2 format caps.
     if not qr_rules.apply(out):
@@ -305,18 +298,14 @@ _POC_SCENES = (
 def _trim_build_scenes(project: Path) -> bool:
     """Select the build scene list without hand-editing the generated project.
 
-    ``MS_SCENE_MODE`` (MS-301):
+    ``MS_SCENE_MODE`` — ``all`` (default; the release scene set), ``poc`` (seven hand-picked
+    scenes, for a fast bisect build) or ``list`` (the generated coverage list from
+    ``scene_coverage.py``), optionally narrowed with ``MS_SCENE_REGIONS=MountainPath,…``.
+    Bootstrap and New Game scenes always stay in, so a region build is bootable.
 
-    * ``poc`` — the seven hand-picked scenes; the fast bisect build (default);
-    * ``all`` — every enabled scene in the rip (524);
-    * ``list`` — the generated coverage list from ``scene_coverage.py``, optionally
-      narrowed with ``MS_SCENE_REGIONS=MountainPath,KeepersStronghold``. Bootstrap
-      and New Game scenes always stay in, so a region build is bootable.
-
-    ``MS_SCENE_LIMIT`` stays as the experiment escape hatch: with no mode set it
-    keeps the old "first N + POC" behaviour; with a mode set it truncates the
-    selected list to N (the required scenes are never dropped). The selected
-    paths are applied as a filter to the rip's order, so build indices are stable.
+    ``MS_SCENE_LIMIT`` truncates any selected list to N (the required scenes are never
+    dropped) — an experiment escape hatch. The selected paths are applied as a filter to the
+    rip's order, so build indices are stable.
     """
     import re
 
@@ -337,20 +326,13 @@ def _trim_build_scenes(project: Path) -> bool:
         _log("project", f"build settings are missing a required scene: {', '.join(missing)}")
         return False
 
-    mode = os.environ.get("MS_SCENE_MODE")
+    mode = os.environ.get("MS_SCENE_MODE", "all")
     limit_text = os.environ.get("MS_SCENE_LIMIT")
     regions: tuple[str, ...] = ()
     try:
-        if mode is None and limit_text is None:
+        if mode == "poc":
             selected = list(_POC_SCENES)
             detail = {"mode": "poc", "selected": len(selected)}
-        elif mode is None:
-            limit = int(limit_text)
-            if limit <= 0:
-                selected = paths
-            else:
-                selected = paths[:limit] + [p for p in _POC_SCENES if p not in paths[:limit]]
-            detail = {"mode": "poc+limit", "limit": limit, "selected": len(selected)}
         else:
             if mode == "list":
                 # Regenerate the coverage artifacts from this rip so a stale list
@@ -406,12 +388,13 @@ def stage_build(**_) -> bool:
     if status.exists():
         status.unlink()
 
-    env = {"MS_WORKSPACE": str(C.workspace_root())}
-    for key in ("MS_SCRIPTING_BACKEND", "MS_LOG_FILE", "MS_BUILD_LOG_FILTER", "MS_WINE_PREFIX"):
+    env = {"MS_WORKSPACE": str(C.workspace_root()), "MS_PROFILE": C.profile()}
+    for key in ("MS_SCRIPTING_BACKEND", "MS_LOG_FILE", "MS_BUILD_LOG_FILTER", "MS_WINE_PREFIX",
+                "MS_TARGET"):
         if os.environ.get(key):
             env[key] = os.environ[key]
 
-    _log("build", f"player -> {out}")
+    _log("build", f"profile={C.profile()} player -> {out}")
     _log("build", f"status -> {status}")
     cp = C.run_host(["bash", str(script)], env=env, check=False, timeout=None)
     rc = cp.returncode
@@ -421,7 +404,7 @@ def stage_build(**_) -> bool:
         for line in status.read_text(errors="replace").splitlines()[-12:]:
             _log("build", line)
     else:
-        _log("build", "no status file — did the runner start? see artifacts/unity-build-runner.stdout")
+        _log("build", "no status file — did the runner start? see out/host/unity-build-runner.stdout")
         return False
 
     self_files = sorted(out.glob("*.self")) if out.is_dir() else []
@@ -451,7 +434,6 @@ DISPATCH = {
     "setup": stage_setup,
     "rip": stage_rip,
     "code": stage_code,
-    "link": stage_link,
     "project": stage_project,
     "build": stage_build,
     "package": stage_package,

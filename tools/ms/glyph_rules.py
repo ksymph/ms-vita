@@ -1,6 +1,6 @@
 """Inject operator-drawn Vita glyphs into the UI atlas (MS-106).
 
-Reads PNGs from `glyph-art/playstation/` (one per tk2d sprite name), writes their pixels into
+Reads PNGs from `assets/glyphs/playstation/` (one per tk2d sprite name), writes their pixels into
 `Assets/Texture2D/atlas0_23.png`, and updates the matching `spriteDefinitions` entry in
 `Assets/GameObject/UI.prefab`. Names, atlas dimensions, texture GUID and material references are
 never changed, so no `ButtonView` IL patch and no new atlas is needed.
@@ -20,7 +20,7 @@ from pathlib import Path
 from . import common as C
 from . import glyphs as G
 
-ART_DIR = Path(__file__).resolve().parents[2] / "glyph-art" / "playstation"
+ART_DIR = Path(__file__).resolve().parents[2] / "assets" / "glyphs" / "playstation"
 PREFAB = Path(G.COLLECTION_PREFAB)
 MARGIN = 2  # transparent gutter around a newly placed sprite
 

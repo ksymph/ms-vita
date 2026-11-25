@@ -1,7 +1,18 @@
-"""Shared paths, pinned versions and host mechanics for the Monster Sanctuary port.
+"""Shared paths, pinned versions, build profiles and host mechanics.
 
 Everything that is a *fact about the inputs* lives here so the doctor and the stage
 code agree. When a pin changes, change it once, here.
+
+Layout (relative to the workspace root that contains the repo):
+
+    development/     license-restricted dev inputs (SDK, Unity installers, Wine prefix,
+                     large third-party tools). Never published. MS_DEVELOPMENT overrides.
+    ms-vita/         this repo; generated output goes to <repo>/out/ (MS_OUT overrides).
+    Monster Sanctuary/  the owned PC game copy (MS_GAME overrides).
+    archive/         local-only evidence and superseded material; runs land in archive/runs/.
+
+Profile (MS_PROFILE): ``release`` (default) or ``dev``. Release builds carry the compat
+fixes and an error-only log; dev builds add the full log sink and the perf ring.
 """
 
 from __future__ import annotations
@@ -23,9 +34,8 @@ from typing import Iterable, Sequence
 GAME_VERSION = "2.2.2.1"
 
 # Port-side version, shown as "ms-vita <PORT_VERSION>" in the bottom-left title footer.
-# Single source of truth for the label, the package gate and the LiveArea/version note:
-# bump it here and record the bump in docs/build-process.md ("Port version"). The PC
-# version above is deliberately left untouched — its own footer stays bottom-right.
+# Single source of truth for the label, the package gate and the LiveArea/version note.
+# The PC version above is deliberately left untouched — its own footer stays bottom-right.
 PORT_VERSION = "1.0"
 
 GAME_STEAM_APPID = "814370"
@@ -37,7 +47,8 @@ GAME_UNITY_VERSION = "2018.4.30f1"
 # checksum in python.org's own SPDX manifest for this artifact
 # (https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip.spdx.json) and the
 # MD5 on the 3.12.10 release page. It includes _lzma.pyd and _hashlib.pyd, which the applier needs.
-# PSF licence: python/LICENSE.txt travels with it. MS_PYTHON_EMBED overrides the cache directory.
+# PSF licence: python/LICENSE.txt travels with it. Not distributed with this repo: put the zip in
+# development/tools/ (see docs/setup.md); MS_PYTHON_EMBED overrides the extracted folder.
 PYTHON_EMBED = {
     "version": "3.12.10",
     "archive": "python-3.12.10-embed-amd64.zip",
@@ -234,7 +245,7 @@ def wine(prefix: Path | None = None):
     if exe:
         return Path(exe)
     raise RuntimeError(
-        "wine was not found on this host. The pipeline expects Wine-first (see docs/build-process.md §2)."
+        "wine was not found on this host. The pipeline expects Wine-first (see docs/setup.md)."
     )
 
 
@@ -262,11 +273,16 @@ def repo_root() -> Path:
 
 
 def workspace_root() -> Path:
-    """The staging directory that holds the game, the SDK and the installers."""
+    """The staging directory that holds development/, the game copy and archive/."""
     env = os.environ.get("MS_WORKSPACE")
     if env:
         return Path(env).expanduser().resolve()
     return Path(os.environ.get("MS_REPO_PARENT", repo_root().parent)).resolve()
+
+
+def development_root() -> Path:
+    """License-restricted development inputs (never published)."""
+    return Path(os.environ.get("MS_DEVELOPMENT", workspace_root() / "development")).expanduser().resolve()
 
 
 def game_dir() -> Path:
@@ -281,34 +297,71 @@ def sdk_dir() -> Path:
     env = os.environ.get("MS_SDK")
     if env:
         return Path(env).expanduser()
-    return workspace_root() / "psvita-sdk-3.570-devnet-full"
+    return development_root() / "psvita-sdk-3.570-devnet-full"
 
 
 def assetripper_bin() -> Path:
     env = os.environ.get("MS_ASSETRIPPER")
     if env:
         return Path(env).expanduser()
-    return workspace_root() / "AssetRipper_linux_x64" / "AssetRipper.GUI.Free"
+    return development_root() / "tools" / "AssetRipper" / "AssetRipper.GUI.Free"
 
 
 def wine_prefix() -> Path:
     env = os.environ.get("MS_WINE_PREFIX")
     if env:
         return Path(env).expanduser()
-    return Path.home() / ".wine-unity2018"
+    return development_root() / "wine-prefix"
+
+
+def python_embed_dir() -> Path:
+    """Extracted Windows embeddable CPython used by the release patch bundle."""
+    env = os.environ.get("MS_PYTHON_EMBED")
+    if env:
+        return Path(env).expanduser()
+    return development_root() / "tools" / f"python-{PYTHON_EMBED['version']}-embed-amd64"
+
+
+def out_dir() -> Path:
+    """Generated build output; inside the repo so a clone is self-contained, and gitignored."""
+    return Path(os.environ.get("MS_OUT", repo_root() / "out")).resolve()
 
 
 def work_dir() -> Path:
-    """Generated projects live beside the repo, in the staging area, not in git."""
-    return Path(os.environ.get("MS_WORK", workspace_root() / "work")).resolve()
+    """Generated projects, rips and intermediate assemblies (disposable)."""
+    return Path(os.environ.get("MS_WORK", out_dir() / "work")).resolve()
 
 
 def builds_dir() -> Path:
-    return Path(os.environ.get("MS_BUILDS", workspace_root() / "builds")).resolve()
+    """Players, VPKs and the release patch bundle (disposable)."""
+    return Path(os.environ.get("MS_BUILDS", out_dir() / "builds")).resolve()
 
 
 def artifacts_dir() -> Path:
-    return Path(os.environ.get("MS_ARTIFACTS", workspace_root() / "artifacts")).resolve()
+    """Host-side build plumbing: build status/log files."""
+    return Path(os.environ.get("MS_ARTIFACTS", out_dir() / "host")).resolve()
+
+
+def runs_dir() -> Path:
+    """Device-run evidence: append-only, local-only, never committed or published."""
+    return Path(os.environ.get("MS_RUNS", workspace_root() / "archive" / "runs")).resolve()
+
+
+def manifest_path() -> Path:
+    """Build identity written by `package`: which build this artifact is, machine-readably."""
+    return builds_dir() / "manifest.json"
+
+
+def profile() -> str:
+    """Build profile: ``release`` (default) or ``dev``."""
+    value = os.environ.get("MS_PROFILE", "release").strip().lower()
+    if value not in ("release", "dev"):
+        raise RuntimeError(f"MS_PROFILE={value!r}: expected 'release' or 'dev'")
+    return value
+
+
+def dev_profile() -> bool:
+    return profile() == "dev"
 
 
 def target_version() -> str:

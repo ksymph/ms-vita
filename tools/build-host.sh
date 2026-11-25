@@ -4,34 +4,44 @@
 # Use this from the agent sandbox. `flatpak-spawn` children are reaped when the agent's shell
 # exits, so a build must be detached with setsid to survive. Watch it with:
 #
-#   tail -f artifacts/unity-build-status.txt
+#   tail -f out/host/unity-build-status.txt
 #
 # Usage:
-#   tools/build-host.sh                    # IL2CPP (the supported backend)
-#   MS_SCRIPTING_BACKEND=Mono2x tools/build-host.sh   # not supported: crashes in the AOT compiler
-#   MS_LOG_FILE=.../artifacts/unity-build.log tools/build-host.sh   # full editor log (GBs!)
-#
-# MS_DEV_BUILD=1 asks `run-build.sh` for a development player (real managed stack traces); it also
-# turns on the dev-only diagnostics in `code` when that stage runs with the same variable set.
+#   tools/build-host.sh                      # release profile
+#   MS_PROFILE=dev tools/build-host.sh       # dev profile: full log + perf ring, Development build
+#   MS_LOG_FILE=.../unity-build.log tools/build-host.sh   # full editor log (GBs!)
 set -eu
 
-W=${MS_WORKSPACE:-/home/ksymph/Workspace/games/vita/monster_sanctuary}
-STDOUT="$W/artifacts/unity-build-runner.stdout"
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export MS_WORKSPACE="${MS_WORKSPACE:-$(dirname "$REPO_DIR")}"
 
-rm -f "$W/artifacts/unity-build-status.txt"
+resolve() {
+  python3 -c "import sys; sys.path.insert(0, '$REPO_DIR/tools'); from ms import common as C; print($1)"
+}
+
+ARTIFACTS="$(resolve artifacts_dir)"
+STATUS="$ARTIFACTS/unity-build-status.txt"
+STDOUT="$ARTIFACTS/unity-build-runner.stdout"
+mkdir -p "$ARTIFACTS"
+rm -f "$STATUS"
 
 flatpak-spawn --host bash -lc "
-  cd '$W'
+  cd '$MS_WORKSPACE'
   setsid nohup env \
+    MS_WORKSPACE='$MS_WORKSPACE' \
+    MS_PROFILE='${MS_PROFILE:-release}' \
+    MS_WORK='${MS_WORK:-}' \
+    MS_BUILDS='${MS_BUILDS:-}' \
+    MS_ARTIFACTS='${MS_ARTIFACTS:-}' \
+    MS_WINE_PREFIX='${MS_WINE_PREFIX:-}' \
+    MS_TARGET='${MS_TARGET:-}' \
     MS_SCRIPTING_BACKEND='${MS_SCRIPTING_BACKEND:-IL2CPP}' \
-    MS_DEV_BUILD='${MS_DEV_BUILD:-}' \
     MS_LOG_FILE='${MS_LOG_FILE:-}' \
     MS_BUILD_LOG_FILTER='${MS_BUILD_LOG_FILTER:-}' \
-    MS_WORKSPACE='$W' \
-    bash '$W/ms-vita/tools/run-build.sh' > '$STDOUT' 2>&1 < /dev/null &
+    bash '$REPO_DIR/tools/run-build.sh' > '$STDOUT' 2>&1 < /dev/null &
   disown
   echo started
 "
 
-echo "status: $W/artifacts/unity-build-status.txt"
-echo "tail:   tail -f $W/artifacts/unity-build-status.txt"
+echo "status: $STATUS"
+echo "tail:   tail -f $STATUS"

@@ -97,13 +97,6 @@ def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
             "method-calls", "--method", "PCSteamPlatform::Awake",
             "--call", "base::Awake", "--call", "self::InitialisePlatform",
         ]),
-        # Opt-in: name the method whose init threw (with a stack trace in a development build)
-        # and keep booting instead of letting Unity skip that behaviour's Start().
-        ("init-guard", [
-            "guard",
-            "--method", "WorldData::BuildReferenceablesCache",
-            "--method", "OptionsManager::InitOptions",
-        ]),
         ("input-manager-field", [
             "field-type", "--field", "GameController::InputManager",
             "--type", "UnityEngine.MonoBehaviour",
@@ -385,16 +378,6 @@ def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
         ]),
         ("rewired-drop", None),  # built below (variable argument list)
     ]
-
-    # Diagnostics are opt-in so a normal build is not padded with exception handlers: a guarded
-    # component records the failure (with the method name) in log.txt and keeps booting instead
-    # of Unity silently skipping its Start().
-    import os
-
-    if os.environ.get("MS_GUARD_INIT") != "1":
-        steps = [step for step in steps if step[0] != "init-guard"]
-    if os.environ.get("MS_GUARD_COMPONENTS"):
-        steps.append(("component-guard", ["guard", "--monobehaviours"]))
 
     current = game_assembly
     for name, args in steps:
@@ -815,10 +798,9 @@ def run(*, force: bool = False) -> bool:
 
     manifest = {
         "target": C.target_version(),
+        "profile": C.profile(),
         "renames": C.ASSEMBLY_RENAMES,
         "rewired_shim": "tools/compat/RewiredShim -> Rewired_Core.dll (1.0.0.0)",
-        "diagnostics": "MS_DEV_DIAG on (dev probes compiled in)" if shim.dev_diagnostics()
-                       else "release (perf ring only)",
         "rewired_dropped": list(C.VENDORED_REWIRED_PREFIXES) + list(C.VENDORED_REWIRED_TYPES),
         "stubs": {f"{C.REWIRED_WINDOWS}.dll": "Main.GetPlatformInitializer() -> null"},
         "inputs": {p.name: sha256(p) for p in sorted(src.glob("*.dll"))},

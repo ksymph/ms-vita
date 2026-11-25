@@ -17,7 +17,7 @@ authored world data and produces a *justified* list instead of a guess:
 * The 25 scenes with no ``MapData`` entry (bootstrap, intro/outro cutscenes, the
   monster gallery, one picture scene) are explicit seeds with recorded reasons.
 
-Outputs in ``artifacts/scene-coverage/`` (generated, never committed):
+Outputs in ``out/host/scene-coverage/`` (generated, never committed):
 
 * ``report.json`` — sources, counts, regions, graph edges, exceptions and reasons;
 * ``scene-list.txt`` — the ordered full scene list, one ``Assets/Scenes/…`` path per

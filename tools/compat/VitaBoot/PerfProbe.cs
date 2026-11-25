@@ -1,10 +1,9 @@
-// Frame-time distribution for the release log (MS-002).
+// Dev-profile frame-time distribution.
 //
-// The later performance work needs numbers, not impressions: run 24 showed ~20 ms frames decaying
-// to ~40-50 ms over eight minutes with no attribution. This ring buffer is deliberately tiny and
-// allocation-free on the per-frame path — one float store and one compare — so it can ship in the
-// release player. Strings are only built for the periodic `perf:` line and for a slow frame, and
-// both are rate-limited.
+// The performance work needs numbers, not impressions. This ring buffer is deliberately tiny
+// and allocation-free on the per-frame path — one float store and one compare — and it is
+// compiled only in the dev profile (`-define:MS_DEV_PROFILE`): a release player has no perf
+// ring and none of these strings in global-metadata.dat.
 //
 // The percentile line is separate from the heartbeat so it can be parsed on its own:
 //
@@ -12,6 +11,8 @@
 //
 // `slow` counts frames over the threshold inside this window; `supp=…` appears only when slow
 // frames were logged fewer times than they happened.
+
+#if MS_DEV_PROFILE
 
 using System;
 using UnityEngine;
@@ -68,7 +69,7 @@ namespace MS.Vita
             _budget++;
             try
             {
-                BootLog.Log("slow frame " + (dt * 1000f).ToString("0.0") + "ms" +
+                BootLog.Diag("slow frame " + (dt * 1000f).ToString("0.0") + "ms" +
                             " state=" + BootHeartbeat.GameStateName() +
                             " scene='" + UnityEngine.SceneManagement.SceneManager.GetActiveScene().name + "'" +
                             " heap=" + (GC.GetTotalMemory(false) / (1024 * 1024)) + "MB" +
@@ -91,7 +92,7 @@ namespace MS.Vita
                 Array.Sort(Scratch, 0, n);
                 try
                 {
-                    BootLog.Log("perf: n=" + n +
+                    BootLog.Diag("perf: n=" + n +
                                 " p50=" + Ms(Percentile(Scratch, n, 0.50f)) +
                                 " p95=" + Ms(Percentile(Scratch, n, 0.95f)) +
                                 " p99=" + Ms(Percentile(Scratch, n, 0.99f)) +
@@ -143,3 +144,5 @@ namespace MS.Vita
         }
     }
 }
+
+#endif
