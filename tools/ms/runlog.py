@@ -65,9 +65,11 @@ def cmd_new(args: argparse.Namespace) -> int:
         print(f"refusing to overwrite {run_dir / 'run.json'} (--force to replace)")
         return 1
 
-    vpk = Path(args.vpk)
+    vpk = Path(args.vpk).expanduser()
     if not vpk.is_absolute():
-        vpk = C.builds_dir() / vpk
+        # Accept a path relative to the current directory (e.g. an archived build), falling back
+        # to out/builds for a bare file name.
+        vpk = vpk.resolve() if vpk.is_file() else (C.builds_dir() / vpk)
     if not vpk.is_file():
         print(f"vpk not found: {vpk}")
         print("build it first: python3 build.py package   (or pass --vpk)")
