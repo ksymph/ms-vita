@@ -175,17 +175,19 @@ pulses while a white glyph stays white. A plain 2× clamps and removes the hover
 transfer. Blend state is premultiplied (`One OneMinusSrcAlpha`; additive `One OneMinusSrcColor`), so
 the fragment premultiplies or transparent texels leak colour. `_Color` is a **Vita-only**
 material-fade extension (white default; the PC shader has only `_MainTex`). The three shadowed
-`Legacy Shaders/Particles/*` stubs are deleted and their 57 materials re-pointed at the engine
-shaders (`Particles/Alpha Blended` = 203, `Additive` = 200, `Alpha Blended Premultiply` = 207).
+`Legacy Shaders/Particles/*` stubs are found by their declared shader name (AssetRipper assigns
+fresh GUIDs on every export), deleted, and their 57 materials re-pointed at the engine shaders
+(`Particles/Alpha Blended` = 203, `Additive` = 200, `Alpha Blended Premultiply` = 207).
 
 Do not reintroduce the old gamma lift, the 0.8 menu ladder or global 0.5→white rewrites. Verify with
 a real build and `grep -c "Shader error"`: it must be 0 (Unity 2018.2 has no shader-error API).
 
 ## Button glyphs
 
-One tk2d sprite collection holds all prompts: `Assets/GameObject/UI.prefab` (GUID
-`1bf359ba830997848bc5822b93a558a1`), atlas `Assets/Texture2D/atlas0_23.png` (512×1024, GUID
-`4abb979c05bdb3c43b2dc8a41b5014fe`). `ButtonView::.cctor` maps descriptive element names to sprites.
+One tk2d sprite collection holds all prompts: `Assets/GameObject/UI.prefab`, atlas
+`Assets/Texture2D/atlas0_23.png` (512×1024). AssetRipper assigns fresh GUIDs on every export, so
+the tools resolve the atlas through the collection's `textures:` entry rather than pinning them.
+`ButtonView::.cctor` maps descriptive element names to sprites.
 
 `assets/glyphs/playstation/` holds the replacement art, one transparent PNG per sprite name
 (`ButtonCross`, `ButtonCircle`, `ButtonSquare`, `ButtonTriangle`, `ButtonL1/L2`, `ButtonR1/R2`,

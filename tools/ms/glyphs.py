@@ -36,10 +36,6 @@ else:
 COLLECTION_PREFAB = "Assets/GameObject/UI.prefab"
 ATLAS_PNG = "atlas0_23.png"
 
-# The atlas this collection points at: `textures:` in the tk2dSpriteCollectionData.
-# Resolved by GUID below, so a re-rip does not silently use the wrong image.
-COLLECTION_TEXTURE_GUID = "4abb979c05bdb3c43b2dc8a41b5014fe"
-
 PLAYSTATION = (
     "ButtonCross", "ButtonCircle", "ButtonSquare", "ButtonTriangle",
     "ButtonL1", "ButtonL2", "ButtonR1", "ButtonR2", "ButtonOptions", "ButtonShare",
@@ -197,10 +193,26 @@ def parse_sprite_definitions(prefab: Path) -> dict[str, dict]:
     return out
 
 
+def collection_texture_guid(rip_project: Path) -> str:
+    """Read the atlas GUID from the collection's `textures:` list.
+
+    AssetRipper assigns fresh GUIDs to exported assets on every run, so the value cannot be
+    a module constant.
+    """
+    prefab = rip_project / COLLECTION_PREFAB
+    m = re.search(
+        r"(?m)^  textures:\n  - \{fileID: 2800000, guid: ([0-9a-f]{32}), type: 3\}",
+        prefab.read_text(errors="replace"))
+    if not m:
+        raise ValueError(f"{prefab}: no tk2d collection texture reference")
+    return m.group(1)
+
+
 def atlas_path(rip_project: Path) -> Path:
     meta = rip_project / "Assets" / "Texture2D" / (ATLAS_PNG + ".meta")
-    if not meta.is_file() or COLLECTION_TEXTURE_GUID not in meta.read_text():
-        raise ValueError(f"{meta}: expected the UI atlas GUID {COLLECTION_TEXTURE_GUID}")
+    guid = collection_texture_guid(rip_project)
+    if not meta.is_file() or guid not in meta.read_text():
+        raise ValueError(f"{meta}: expected the UI atlas GUID {guid}")
     path = meta.with_suffix("")
     if not path.is_file():
         raise ValueError(f"{path}: missing atlas")
@@ -287,6 +299,7 @@ def contact_sheet(images: list[tuple[str, tuple[int, int, list[bytearray]]]], sc
 def dump(out: Path, scale: int) -> int:
     project = C.rip_project_dir()
     atlas = atlas_path(project)
+    collection_guid = collection_texture_guid(project)
     sprites = parse_sprite_definitions(project / COLLECTION_PREFAB)
     aw, ah, arows = read_png(atlas)
 
@@ -299,7 +312,7 @@ def dump(out: Path, scale: int) -> int:
             "prefab": str(project / COLLECTION_PREFAB),
             "atlas": str(atlas),
             "atlas_size": [aw, ah],
-            "collection_guid": COLLECTION_TEXTURE_GUID,
+            "collection_guid": collection_guid,
             "uv_origin": "bottom-left; crop converts to PNG top-left",
             "scale": scale,
         },
@@ -354,7 +367,7 @@ def dump(out: Path, scale: int) -> int:
             "code{color:#9cf}</style>",
             "<h1>Vita glyph reference — MS-106</h1>",
             "<p>Source: <code>" + str(project / COLLECTION_PREFAB) + "</code> sprite collection "
-            "<code>" + COLLECTION_TEXTURE_GUID + "</code>, atlas <code>" + atlas.name + "</code> "
+            "<code>" + collection_guid + "</code>, atlas <code>" + atlas.name + "</code> "
             "(" + str(aw) + "×" + str(ah) + "). PNGs are enlarged " + str(scale) + "× with "
             "nearest-neighbour, and upright: sprites marked <code>flipped:1</code> in the "
             "collection are rotated 90 degrees in the atlas and are unrotated here. Atlas rects "

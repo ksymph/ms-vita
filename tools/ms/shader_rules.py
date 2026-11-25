@@ -15,6 +15,10 @@ Two kinds of shader have to be dealt with differently:
   Shaders/`` prefix was dropped), so the fix is to re-point the handful of materials that use
   them at the engine shader and delete the stub.
 
+AssetRipper assigns fresh GUIDs to exported assets on every run (only plugin assemblies keep
+theirs), so a stub's GUID is read from its exported ``.meta`` rather than pinned here. The
+declared shader name is the stable identity.
+
 Everything here is data driven: this module only maps names/IDs, the shader *sources* live in
 ``ms-vita/assets/shaders/`` and never get hand-edited inside a generated project.
 """
@@ -33,21 +37,22 @@ CUSTOM_SHADER_SOURCES = {
     "Assets/Resources/blendvertexcolor.shader": "tk2d_BlendVertexColor.shader",
 }
 
-# Stub GUID -> (name it claims to implement, fileID of the real built-in in 2018.2.19f1).
+# Shader name the stub claims to implement -> fileID of the real built-in in 2018.2.19f1.
 # fileIDs were read from Editor/Data/Resources/unity_builtin_extra:
 #   200 = Particles/Additive
 #   203 = Particles/Alpha Blended
 #   207 = Particles/Alpha Blended Premultiply
 BUILTIN_REPLACEMENTS = {
-    "3fbf2dbcc9ea5894ea237559da759b92": ("Legacy Shaders/Particles/Alpha Blended", 203),
-    "e406956fadb6d974a93a6b641ac1ce53": ("Legacy Shaders/Particles/Additive", 200),
-    "9d00d0f3abcf29241ba2c8e6af229628": ("Legacy Shaders/Particles/Alpha Blended Premultiply", 207),
+    "Legacy Shaders/Particles/Alpha Blended": 203,
+    "Legacy Shaders/Particles/Additive": 200,
+    "Legacy Shaders/Particles/Alpha Blended Premultiply": 207,
 }
 
 BUILTIN_GUID = "0000000000000000f000000000000000"
 DUMMY_MARKER = "DummyShaderTextExporter"
 
 _SHADER_NAME_RE = re.compile(r'^\s*Shader\s+"([^"]+)"', re.MULTILINE)
+_META_GUID_RE = re.compile(r"^guid: ([0-9a-f]{32})$", re.MULTILINE)
 _STUB_REF_RE = re.compile(
     r"m_Shader: \{fileID: 4800000, guid: (?P<guid>[0-9a-f]{32}), type: 3\}"
 )
@@ -60,6 +65,29 @@ def _log(msg: str) -> None:
 def _shader_name(text: str) -> str | None:
     m = _SHADER_NAME_RE.search(text)
     return m.group(1) if m else None
+
+
+def _stub_assets(project: Path) -> tuple[dict[str, tuple[str, int, Path]], bool]:
+    """Map each exported built-in stub GUID -> (name, engine fileID, shader path).
+
+    AssetRipper assigns the GUIDs, and a fresh export gets different ones, so they cannot be
+    constants. Match on the shader's declared name instead.
+    """
+    stubs: dict[str, tuple[str, int, Path]] = {}
+    ok = True
+    for shader in sorted((project / "Assets").rglob("*.shader")):
+        name = _shader_name(shader.read_text(errors="replace"))
+        file_id = BUILTIN_REPLACEMENTS.get(name)
+        if file_id is None:
+            continue
+        meta = shader.with_suffix(shader.suffix + ".meta")
+        match = _META_GUID_RE.search(meta.read_text(errors="replace")) if meta.is_file() else None
+        if match is None:
+            _log(f"missing GUID in {meta.relative_to(project)}")
+            ok = False
+            continue
+        stubs[match.group(1)] = (name, file_id, shader)
+    return stubs, ok
 
 
 def apply(project: Path) -> bool:
@@ -101,15 +129,18 @@ def apply(project: Path) -> bool:
         _log(f"authored {expected} -> {rel}")
 
     # 2. Re-point materials that used the built-in stubs, then delete the stubs.
-    retargeted = {guid: 0 for guid in BUILTIN_REPLACEMENTS}
+    stubs, stubs_ok = _stub_assets(project)
+    ok = ok and stubs_ok
+    retargeted = {guid: 0 for guid in stubs}
     for mat in sorted((project / "Assets").rglob("*.mat")):
         text = mat.read_text()
         changed = False
         for m in _STUB_REF_RE.finditer(text):
             guid = m.group("guid")
-            if guid not in BUILTIN_REPLACEMENTS:
+            info = stubs.get(guid)
+            if info is None:
                 continue
-            name, file_id = BUILTIN_REPLACEMENTS[guid]
+            _name, file_id, _stub = info
             replacement = f"m_Shader: {{fileID: {file_id}, guid: {BUILTIN_GUID}, type: 0}}"
             text = text.replace(m.group(0), replacement)
             retargeted[guid] += 1
@@ -117,16 +148,11 @@ def apply(project: Path) -> bool:
         if changed:
             mat.write_text(text)
 
-    for guid, (name, _file_id) in BUILTIN_REPLACEMENTS.items():
-        stubs = [p for p in (project / "Assets").rglob("*.shader")
-                 if guid in (p.with_suffix(p.suffix + ".meta")).read_text()]
-        for stub in stubs:
-            meta = stub.with_suffix(stub.suffix + ".meta")
-            if not meta.is_file() or guid not in meta.read_text():
-                continue
-            stub.unlink()
-            meta.unlink()
-            _log(f"deleted dummy stub for {name} ({retargeted[guid]} material(s) -> built-in {_file_id})")
+    for guid, (name, file_id, stub) in stubs.items():
+        meta = stub.with_suffix(stub.suffix + ".meta")
+        stub.unlink()
+        meta.unlink()
+        _log(f"deleted dummy stub for {name} ({retargeted[guid]} material(s) -> built-in {file_id})")
 
     # 3. Nothing dummy may survive: that is the whole exit criterion of this stage.
     leftovers = []
