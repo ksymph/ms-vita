@@ -147,32 +147,48 @@ namespace MS.Vita
             // A broken audio decoder or a missing script can emit the same line hundreds of times,
             // which buries everything that matters. Collapse runs of identical lines into one entry
             // with a count; exceptions always go through untouched.
+            bool severe = type == LogType.Error || type == LogType.Exception || type == LogType.Assert;
             if (type == LogType.Exception || !hasStack)
             {
                 lock (Gate)
                 {
                     if (_pending == line) { _pendingCount++; return; }
-                    FlushPendingLocked();
+                    FlushPendingLocked(false);
                     _pending = line;
                     _pendingCount = 1;
+                    if (severe) FlushPendingLocked(true);
                 }
                 return;
             }
 
             lock (Gate)
             {
-                FlushPendingLocked();
-                WriteLocked(line);
+                FlushPendingLocked(false);
+                WriteLocked(line, severe);
             }
         }
 
-        /// <summary>Emit buffered repeats; the heartbeat calls this so the tail is never lost.</summary>
+        /// <summary>Emit buffered repeats and push everything to the card; the heartbeat calls this.</summary>
         public static void FlushPending()
         {
-            lock (Gate) FlushPendingLocked();
+            lock (Gate)
+            {
+                FlushPendingLocked(true);
+                if (_writer != null)
+                {
+                    try
+                    {
+                        _writer.Flush();
+                        _lastFlushMs = Environment.TickCount;
+                    }
+                    catch (Exception)
+                    {
+                    }
+                }
+            }
         }
 
-        private static void FlushPendingLocked()
+        private static void FlushPendingLocked(bool force)
         {
             if (_pending == null) return;
             string text = _pending;
@@ -180,23 +196,35 @@ namespace MS.Vita
             {
                 text = text.TrimEnd('\r', '\n') + "   (x" + _pendingCount + ")" + Environment.NewLine;
             }
-            WriteLocked(text);
+            WriteLocked(text, force);
             _pending = null;
             _pendingCount = 0;
         }
 
         private static void Write(string text)
         {
-            lock (Gate) WriteLocked(text);
+            lock (Gate) WriteLocked(text, false);
         }
 
-        private static void WriteLocked(string text)
+        // `AutoFlush = true` made every single line a write+flush to the memory card, including
+        // every line the game itself logs (2.6/s in combat, each a syscall on ux0:). Buffer instead
+        // and flush on a timer; errors and exceptions still go straight out, because the tail of a
+        // crash log is the point of having one (MS-122).
+        private const int FlushIntervalMs = 250;
+        private static int _lastFlushMs;
+
+        private static void WriteLocked(string text, bool force)
         {
             if (_writer == null) return;
             try
             {
                 _writer.Write(text);
-                _writer.Flush();
+                int now = Environment.TickCount;
+                if (force || unchecked(now - _lastFlushMs) >= FlushIntervalMs)
+                {
+                    _writer.Flush();
+                    _lastFlushMs = now;
+                }
             }
             catch (Exception)
             {
@@ -214,7 +242,7 @@ namespace MS.Vita
                     Directory.CreateDirectory(dir);
                     string path = System.IO.Path.Combine(dir, "log.txt");
                     _writer = new StreamWriter(path, false, Encoding.UTF8);
-                    _writer.AutoFlush = true;
+                    _writer.AutoFlush = false;
                     return path;
                 }
                 catch (Exception)
@@ -260,6 +288,7 @@ namespace MS.Vita
         private bool _probeStarted;
         private static BootHeartbeat _instance;
         private static bool _unloading;
+        private static int _lastCollectFrame = -1;
 
         // One settled probe (summary + PNG) per gameplay scene; the bootstrap pair is covered by
         // the one-shot title probe below.
@@ -279,6 +308,8 @@ namespace MS.Vita
         {
             UnityEngine.SceneManagement.SceneManager.sceneLoaded -= OnSceneLoaded;
             UnityEngine.SceneManagement.SceneManager.sceneUnloaded -= OnSceneUnloaded;
+            // The sink is buffered now (MS-122): push the tail out when the object goes away.
+            BootLog.FlushPending();
         }
 
         private void OnSceneUnloaded(UnityEngine.SceneManagement.Scene scene)
@@ -324,10 +355,17 @@ namespace MS.Vita
         private System.Collections.IEnumerator SceneProbe(string name)
         {
             for (int i = 0; i < SceneProbeFrames; i++) yield return null;
+#if MS_DEV_DIAG
+            // Only the frame capture needs a finished frame. Waiting for the end of the frame in a
+            // shipped build made the probe frame pay the presentation sync for nothing (MS-119).
             yield return new WaitForEndOfFrame();
+#endif
             try
             {
+                double started = Time.realtimeSinceStartup;
                 SceneSummary(UnityEngine.SceneManagement.SceneManager.GetSceneByName(name), "settled");
+                BootLog.Log("scene[" + name + "] settled probe=" +
+                            ((Time.realtimeSinceStartup - started) * 1000.0).ToString("0.0") + "ms");
             }
             catch (Exception e)
             {
@@ -340,10 +378,13 @@ namespace MS.Vita
             // Dev only: what particles survived the transition and what this scene keeps resident.
             DevDiag.OnSceneSettled(name);
 #endif
-            // Unity only unloads assets referenced by the previous scene on a Single-mode load;
-            // additive scene changes (this game always loads levels additively) keep them
-            // resident. The title/intro atlases are several MB.
-            RequestUnload("scene " + name);
+            // No `Resources.UnloadUnusedAssets` here (MS-118). It used to hang off this probe, and
+            // because `ProbedScenes` makes the probe one-shot per scene name, the unload was too:
+            // the first visit to each area paid ~1.8 s of main-thread liveness traversal *after*
+            // the fade-in (run 106: 23 first visits, ~0 MB reclaimed by any of them). The old
+            // scene's assets are already freed by the `RequestUnload` on `sceneUnloaded`, which
+            // runs while the transition is still masked and takes ~0.4 s. Do not put an unload
+            // back on a diagnostic probe: a memory operation must not depend on a log one-shot.
         }
 
         /// <summary>
@@ -364,16 +405,26 @@ namespace MS.Vita
         /// </summary>
         internal static void CollectNow(string why)
         {
+            // A transition fires `sceneUnloaded` and `sceneLoaded` in the same frame (and a state
+            // change can land there too), so this used to run two full Boehm collections
+            // microseconds apart. The second one cannot free anything the first did not, but it
+            // still costs ~380 ms — and it lands inside the loading frame. Measured on run 106:
+            // every transition carries both (`memory: collect (unloaded …)` then
+            // `(loaded …)` at boot), so one full collection per frame is the rule (MS-118).
+            if (Time.frameCount == _lastCollectFrame) return;
+            _lastCollectFrame = Time.frameCount;
             try
             {
                 long before = GC.GetTotalMemory(false);
+                double started = Time.realtimeSinceStartup;
                 GC.Collect();
+                double collectMs = (Time.realtimeSinceStartup - started) * 1000.0;
                 long after = GC.GetTotalMemory(false);
                 PerfProbe.LastCollect = Time.realtimeSinceStartup;
                 if (before - after >= 256 * 1024)
                 {
                     BootLog.Log("memory: collect (" + why + ") " + (before / (1024 * 1024)) + "MB -> " +
-                                (after / (1024 * 1024)) + "MB");
+                                (after / (1024 * 1024)) + "MB gc=" + collectMs.ToString("0") + "ms");
                 }
                 MemoryCompat.MarkCollected(after);
             }
@@ -387,6 +438,7 @@ namespace MS.Vita
         {
             _unloading = true;
             long before = MemoryAllocatedMb();
+            double started = Time.realtimeSinceStartup;
             BootLog.Log("memory: unloading unused assets (" + why + ") alloc=" + before + "MB");
             AsyncOperation operation = null;
             try
@@ -400,16 +452,24 @@ namespace MS.Vita
                 yield break;
             }
             while (operation != null && !operation.isDone) yield return null;
+            double collectMs = 0.0;
             try
             {
+                double collectStart = Time.realtimeSinceStartup;
                 GC.Collect();
+                collectMs = (Time.realtimeSinceStartup - collectStart) * 1000.0;
             }
             catch (Exception)
             {
             }
             PerfProbe.LastUnload = Time.realtimeSinceStartup;
+            // `took` is wall time from request to done and spans frames (the traversal is async);
+            // `gc` is the part inside the finishing frame. `took - gc` is therefore the unload's
+            // own main-thread cost, which is what shows up as a `slow frame` (MS-118).
             BootLog.Log("memory: unloaded (" + why + ") alloc=" + before + "MB -> " +
-                        MemoryAllocatedMb() + "MB");
+                        MemoryAllocatedMb() + "MB took=" +
+                        (Time.realtimeSinceStartup - started).ToString("0.00") + "s gc=" +
+                        collectMs.ToString("0") + "ms");
             _unloading = false;
         }
 
@@ -466,16 +526,23 @@ namespace MS.Vita
                   .Append(" roots=").Append(scene.IsValid() ? scene.GetRootGameObjects().Length : -1)
                   .Append(" timeScale=").Append(Time.timeScale.ToString("0.00"));
 
-                string[] tags = { "MapSettings", "Player", "IntroScript", "Tilemap", "Tilemap2", "Water", "Teleport" };
-                for (int i = 0; i < tags.Length; i++)
+                // The per-tag object scans are only worth it where they are free: the `load` line
+                // runs inside the load frame. The `settled` line runs 2 s later in gameplay, first
+                // visit only, and the seven scans were most of its cost (MS-119). `roots=` already
+                // catches a scene that emptied itself; use a dev build for the tag counts.
+                if (when != "settled")
                 {
-                    try
+                    string[] tags = { "MapSettings", "Player", "IntroScript", "Tilemap", "Tilemap2", "Water", "Teleport" };
+                    for (int i = 0; i < tags.Length; i++)
                     {
-                        sb.Append(' ').Append(tags[i]).Append('=')
-                          .Append(GameObject.FindGameObjectsWithTag(tags[i]).Length);
-                    }
-                    catch (Exception)
-                    {
+                        try
+                        {
+                            sb.Append(' ').Append(tags[i]).Append('=')
+                              .Append(GameObject.FindGameObjectsWithTag(tags[i]).Length);
+                        }
+                        catch (Exception)
+                        {
+                        }
                     }
                 }
                 BootLog.Log(sb.ToString());
@@ -554,16 +621,22 @@ namespace MS.Vita
             }
         }
 
+        private static Type _playerType;
+        private static Component _player;
+
         private static string PlayerState()
         {
             try
             {
-                Type type = FindType("PlayerController");
-                if (type == null) return "<no-type>";
-                Component player = UnityEngine.Object.FindObjectOfType(type) as Component;
-                if (player == null) return "<no-instance>";
-                Vector3 position = player.transform.position;
-                return (player.gameObject.activeInHierarchy ? "active" : "inactive") +
+                if (_playerType == null) _playerType = FindType("PlayerController");
+                if (_playerType == null) return "<no-type>";
+                // Cached: `FindObjectOfType` walks Unity's object registry and the settled probe
+                // paid ~100 ms for these two lookups on the device (MS-119). A destroyed object
+                // compares equal to null, so a recreated player is found again on the next call.
+                if (_player == null) _player = UnityEngine.Object.FindObjectOfType(_playerType) as Component;
+                if (_player == null) return "<no-instance>";
+                Vector3 position = _player.transform.position;
+                return (_player.gameObject.activeInHierarchy ? "active" : "inactive") +
                        "@" + position.x.ToString("0.0") + "," + position.y.ToString("0.0");
             }
             catch (Exception e)
@@ -571,6 +644,11 @@ namespace MS.Vita
                 return "probe-failed:" + e.GetType().Name;
             }
         }
+
+        private static Type _uiType;
+        private static UnityEngine.Object _uiController;
+        private static System.Reflection.FieldInfo _overlayField;
+        private static SpriteRenderer _overlaySprite;
 
         /// <summary>
         /// Alpha of the full-screen fade sprite. A loaded scene behind an overlay stuck at alpha 1
@@ -580,17 +658,17 @@ namespace MS.Vita
         {
             try
             {
-                Type type = FindType("UIController");
-                if (type == null) return "<no-type>";
-                UnityEngine.Object controller = UnityEngine.Object.FindObjectOfType(type);
-                if (controller == null) return "<no-instance>";
-                var field = type.GetField("Overlay", AnyMember);
-                object overlay = field == null ? null : field.GetValue(controller);
+                if (_uiType == null) _uiType = FindType("UIController");
+                if (_uiType == null) return "<no-type>";
+                if (_uiController == null) _uiController = UnityEngine.Object.FindObjectOfType(_uiType);
+                if (_uiController == null) return "<no-instance>";
+                if (_overlayField == null) _overlayField = _uiType.GetField("Overlay", AnyMember);
+                object overlay = _overlayField == null ? null : _overlayField.GetValue(_uiController);
                 Component component = overlay as Component;
                 if (component == null) return "<no-overlay>";
-                SpriteRenderer sprite = component.gameObject.GetComponent<SpriteRenderer>();
-                string alpha = sprite == null ? "<no-sprite>"
-                    : sprite.color.a.ToString("0.00");
+                if (_overlaySprite == null) _overlaySprite = component.gameObject.GetComponent<SpriteRenderer>();
+                string alpha = _overlaySprite == null ? "<no-sprite>"
+                    : _overlaySprite.color.a.ToString("0.00");
                 return (component.gameObject.activeInHierarchy ? "shown" : "hidden") + " a=" + alpha;
             }
             catch (Exception e)
@@ -1109,12 +1187,20 @@ namespace MS.Vita
     /// atlases are freed the same way.
     /// </summary>
     internal static class MemoryCompat
-    {        private static string _lastState = "";
+    {
+        private static string _lastState = "";
         private static long _heapAfterCollect;
 
-        // 4 MB of garbage is worth a collection; at the observed ~0.5 MB/s growth this bounds
-        // the heap and costs a pause every ~8-10 s instead of a crash.
-        private const long GrowLimit = 4L * 1024 * 1024;
+        // A full Boehm collection costs a flat ~340 ms on the device whatever it frees (run 107:
+        // `gc=337–344ms` at heap 55–59 MB; ~390 ms at 60–67 MB), so the only lever is how often it
+        // runs, and the cost per session is `garbage / limit * 340 ms`. The 2026-11-24 47-minute
+        // log puts 90 of 96 threshold collections in `Combat`, one every 12.7 s (median) — combat
+        // grows the managed heap at ~19 MB/min while `Exploring` stays under 1 MB/min — and they
+        // were ~35 s of frozen battle time. 6 MB cuts that by about a third for +2 MB of peak heap
+        // (trigger 61–69 MB -> 63–71 MB, with `alloc` peaking near 100 MB). Do not raise it
+        // further without the soak: the ceiling this guard exists for is the `GC_expand_hp_inner`
+        // failure at `alloc=73 MB` that `ATTRIBUTE2=0x0C` (+109 MB) was added to survive.
+        private const long GrowLimit = 6L * 1024 * 1024;
 
         internal static void Tick(string state)
         {

@@ -327,12 +327,48 @@ def _patch_game_assembly(game_assembly: Path, out: Path) -> bool:
         # summaries, 429 objects / 353 mesh renderers in the scene). `Open()` activates it and
         # `Close()` only tweens the VS sprite and each summary off-screen — it never deactivates,
         # so the first battle leaves ~150-250 renderers active for the rest of the session. (The
-        # post-battle exp/result screens already deactivate themselves.) Appending
-        # `gameObject.SetActive(false)` to `Close()` releases it; `Open()` re-activates and resets
-        # the VS sprite scale, so the next battle is unchanged.
+        # post-battle exp/result screens already deactivate themselves.)
+        #
+        # MS-123: deactivate it *after* the close tweens settle, not in the same frame. The root is
+        # also the host of the in-battle switch/backup menu (`MonsterMenu` is its `Monsters`
+        # child), and that menu assumes the root is active (the PC build never deactivated it).
+        # Deactivating in `Close()` left the switch menu inactive but "open": no UI, no input,
+        # softlock (`log/log.txt`: Switch selected at ~110 s, every later press ignored). The
+        # helper waits 0.35 s so the VS/start-menu tweens finish; a later reactivation then shows
+        # only what `OpenBackupSelect` sets up. The renderer win after each battle is unchanged.
         ("combat-overlay-deactivate", [
-            "append-deactivate",
+            "append-helper-call",
             "--method", "StartCombatMenu::Close",
+            "--self",
+            "--helper", str(out / "MS.Vita.Boot.dll"),
+            "--helper-type", "MS.Vita.CombatOverlay",
+            "--helper-method", "DeactivateAfterClose",
+            "--position", "end",
+        ]),
+        # MS-123: the in-battle switch ("Switch" action) and forced backup selection call
+        # `OpenBackupSelect`, which never activates the root. `CombatOverlay.Show` cancels a
+        # pending deactivation and activates it, so a fast close/reopen cannot be switched off
+        # under the player. `CloseBackupSelect` schedules the same delayed deactivation as `Close`
+        # so its authored VS shutter tween finishes (immediate deactivation would leave the VS
+        # sprite at full scale for the next reactivation). Both select paths call it before the
+        # battle continues, including cancel and forced selection after a faint.
+        ("combat-overlay-switch-open", [
+            "append-helper-call",
+            "--method", "StartCombatMenu::OpenBackupSelect",
+            "--self",
+            "--helper", str(out / "MS.Vita.Boot.dll"),
+            "--helper-type", "MS.Vita.CombatOverlay",
+            "--helper-method", "Show",
+            "--position", "start",
+        ]),
+        ("combat-overlay-switch-close", [
+            "append-helper-call",
+            "--method", "StartCombatMenu::CloseBackupSelect",
+            "--self",
+            "--helper", str(out / "MS.Vita.Boot.dll"),
+            "--helper-type", "MS.Vita.CombatOverlay",
+            "--helper-method", "DeactivateAfterClose",
+            "--position", "end",
         ]),
         # MS-112 was dropped 2026-11-22: the authored 960x540 composite on the 960x544 panel is
         # accepted (a fractional rescale would resample every pixel). No composite-fit patch.
@@ -586,26 +622,72 @@ def _verify_particle_clear(out: Path) -> bool:
 
 
 def _verify_combat_overlay_deactivate(out: Path) -> bool:
-    """`StartCombatMenu::Close` must end with `this.gameObject.SetActive(false)`.
+    """The pre-combat overlay lifecycle must stay complete (MS-401 + MS-123).
 
-    The method already deactivates children (`WaitForOponnent`, `StartOnlineContainer`), so the
-    check looks for the `this` shape specifically: `ldarg.0; call get_gameObject; ldc.i4.0;
-    callvirt SetActive`.
+    * `StartCombatMenu::Close` schedules the delayed deactivation via
+      `MS.Vita.CombatOverlay::DeactivateAfterClose` (appending `SetActive(false)` in the same
+      frame froze the close tweens and made a later reactivation show stale VS/start-menu art).
+    * `OpenBackupSelect` calls `CombatOverlay::Show` before opening the in-battle switch menu.
+    * `CloseBackupSelect` schedules the same delayed deactivation, so the MS-401 renderer win is
+      kept.
+
+    The check reads the IL back because a future edit could drop a step; `code` must fail here
+    rather than ship a softlocked switch menu (`log/log.txt`).
     """
     dll = out / "Assembly-CSharp.dll"
-    args = ["dotnet", str(_rewriter_dll()), "il", str(dll), "StartCombatMenu", "Close"]
-    cp = C.run_host(args, check=False, timeout=300)
-    text = (cp.stdout or "") + (cp.stderr or "")
-    lines = text.splitlines()
-    for i in range(2, len(lines)):
-        if ("Component::get_gameObject" in lines[i - 2]
-                and "ldc.i4.0" in lines[i - 1]
-                and "GameObject::SetActive" in lines[i]):
-            print("[code] combat-overlay-deactivate verified: StartCombatMenu::Close deactivates")
-            return True
-    print("[code] combat-overlay-deactivate missing: StartCombatMenu::Close does not deactivate itself")
-    print(text[-400:])
-    return False
+
+    def il(method_name: str) -> list[str]:
+        args = ["dotnet", str(_rewriter_dll()), "il", str(dll), "StartCombatMenu", method_name]
+        cp = C.run_host(args, check=False, timeout=300)
+        return ((cp.stdout or "") + (cp.stderr or "")).splitlines()
+
+    def has_set_active(lines: list[str], value: bool) -> bool:
+        """True for `this.gameObject.SetActive(value)`, not a child field's SetActive.
+
+        `Close` already deactivates fields (`WaitForOponnent`, `StartOnlineContainer`); those
+        sequences are `ldarg.0; ldfld; call get_gameObject; ldc.i4.0; callvirt SetActive`, so the
+        `this` form is recognised by the bare `ldarg.0` immediately before `get_gameObject`.
+        """
+        flag = "ldc.i4.1" if value else "ldc.i4.0"
+        def opcode(line: str) -> str:
+            parts = line.split()
+            return parts[1] if len(parts) > 1 else ""
+        for i in range(3, len(lines)):
+            if ("Component::get_gameObject" in lines[i - 2]
+                    and flag in lines[i - 1]
+                    and "GameObject::SetActive" in lines[i]
+                    and opcode(lines[i - 3]) == "ldarg.0"):
+                return True
+        return False
+
+    close = il("Close")
+    if not any("CombatOverlay::DeactivateAfterClose" in line for line in close):
+        print("[code] combat-overlay-deactivate missing: StartCombatMenu::Close does not call "
+              "DeactivateAfterClose")
+        print("\n".join(close[-20:]))
+        return False
+    if has_set_active(close, False):
+        print("[code] combat-overlay-deactivate regressed: StartCombatMenu::Close still "
+              "deactivates in the same frame (switch menu becomes unreachable)")
+        return False
+
+    open_select = il("OpenBackupSelect")
+    if not any("CombatOverlay::Show" in line for line in open_select):
+        print("[code] combat-overlay-switch-open missing: StartCombatMenu::OpenBackupSelect does "
+              "not call CombatOverlay::Show")
+        print("\n".join(open_select[:20]))
+        return False
+
+    close_select = il("CloseBackupSelect")
+    if not any("CombatOverlay::DeactivateAfterClose" in line for line in close_select):
+        print("[code] combat-overlay-switch-close missing: StartCombatMenu::CloseBackupSelect does "
+              "not schedule the deactivation")
+        print("\n".join(close_select[-20:]))
+        return False
+
+    print("[code] combat-overlay lifecycle verified: Close/CloseBackupSelect delay, "
+          "OpenBackupSelect shows")
+    return True
 
 
 def build_rewired_stub() -> Path | None:

@@ -2716,18 +2716,23 @@ internal static class Program
     ///     append-helper-call <in.dll> <out.dll> --method Type::Name --field FieldName
     ///                       --helper <helper.dll> --helper-type Namespace.Type --helper-method Name
     ///                       [--position start|end]
+    ///
+    /// `--self` passes `this` instead of a field; the helper's single parameter must be a base
+    /// type of the declaring type (e.g. `UnityEngine.Component` for a MonoBehaviour). Used by
+    /// MS-123 for `StartCombatMenu.Close` (there is no field holding the component itself).
     /// </summary>
     private static int AppendHelperCall(string[] args)
     {
         if (args.Length < 4)
         {
             Console.Error.WriteLine("usage: msrewriter append-helper-call <in.dll> <out.dll> "
-                + "--method Type::Name --field FieldName --helper <helper.dll> "
+                + "--method Type::Name (--field FieldName | --self) --helper <helper.dll> "
                 + "--helper-type Namespace.Type --helper-method Name [--position start|end]");
             return 1;
         }
         string inPath = args[0], outPath = args[1];
         string methodSpec = null, fieldName = null, helperPath = null, helperType = null, helperMethodName = null;
+        bool passSelf = false;
         bool atStart = true;
         bool allRets = false;
         for (int i = 2; i < args.Length; i++)
@@ -2736,6 +2741,7 @@ internal static class Program
             {
                 case "--method": methodSpec = args[++i]; break;
                 case "--field": fieldName = args[++i]; break;
+                case "--self": passSelf = true; break;
                 case "--helper": helperPath = args[++i]; break;
                 case "--helper-type": helperType = args[++i]; break;
                 case "--helper-method": helperMethodName = args[++i]; break;
@@ -2751,10 +2757,11 @@ internal static class Program
                     return 1;
             }
         }
-        if (methodSpec == null || fieldName == null || helperPath == null ||
-            helperType == null || helperMethodName == null)
+        if (methodSpec == null || helperPath == null ||
+            helperType == null || helperMethodName == null ||
+            (fieldName == null && !passSelf))
         {
-            Console.Error.WriteLine("append-helper-call: need --method, --field, --helper, "
+            Console.Error.WriteLine("append-helper-call: need --method, (--field or --self), --helper, "
                 + "--helper-type and --helper-method");
             return 1;
         }
@@ -2776,8 +2783,8 @@ internal static class Program
             return 1;
         }
 
-        var field = type.Fields.FirstOrDefault(f => f.Name == fieldName);
-        if (field == null)
+        var field = passSelf ? null : type.Fields.FirstOrDefault(f => f.Name == fieldName);
+        if (!passSelf && field == null)
         {
             Console.Error.WriteLine($"append-helper-call: field {fieldName} not found on {type.FullName}");
             return 1;
@@ -2822,13 +2829,14 @@ internal static class Program
         foreach (Instruction anchor in anchors)
         {
             il.InsertBefore(anchor, Instruction.Create(OpCodes.Ldarg_0));
-            il.InsertBefore(anchor, Instruction.Create(OpCodes.Ldfld, field));
+            if (field != null) il.InsertBefore(anchor, Instruction.Create(OpCodes.Ldfld, field));
             il.InsertBefore(anchor, Instruction.Create(OpCodes.Call, helperRef));
         }
 
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
         module.Write(outPath);
-        Console.WriteLine($"append-helper-call {methodSpec} += {helperType}::{helperMethodName}({fieldName})"
+        Console.WriteLine($"append-helper-call {methodSpec} += {helperType}::{helperMethodName}("
+            + (passSelf ? "this" : fieldName) + ")"
             + (atStart ? "" : allRets ? $" ({anchors.Count} ret(s))" : " (end)"));
         return 0;
     }
