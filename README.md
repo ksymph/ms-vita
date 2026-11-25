@@ -10,7 +10,7 @@ You need:
 
 - an owned, unmodified **Monster Sanctuary 2.2.2.1** installation from Steam;
 - a PS Vita with homebrew enabled and **VitaShell** installed;
-- a Windows, macOS or Linux PC with ~1 GB free disk space and a USB cable (FTP works too).
+- a Windows, macOS or Linux PC with ~2 GB free disk space and a USB cable (FTP works too).
 
 1. Download the release zip (`ms-vita-1.0.zip`) from the **Releases** page and extract it on your PC.
 2. Copy `msvita-1.0.vpk` to the Vita and install it with VitaShell. **Do not launch it yet** — the

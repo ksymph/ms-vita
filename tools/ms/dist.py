@@ -420,7 +420,7 @@ copy you already own, and it only works on the exact version below.
     Port          : ms-vita {manifest['port']['version']}
     Needs Python  : none on Windows (a bundled interpreter is in the python/ folder);
                     macOS/Linux: Python 3.8 or newer (standard library only)
-    Disk space    : about {t['total'] / 2**30:.1f} GB free
+    Disk space    : at least 2 GB free (bundle + generated data)
     Time          : about a minute
 
 What you need
@@ -455,7 +455,7 @@ Steps
    Copy the folder as-is. "Media" is the name the game looks for; renaming it or
    moving its contents makes the game fail to start.
 
-   Copying 1,115 files over USB is slow. If you prefer one transfer, zip the
+   Copying {len(t['files']):,} files over USB is slow. If you prefer one transfer, zip the
    MSVT00001 folder *itself* (not the files inside it) on the PC and extract that
    zip on the Vita with VitaShell into ux0:app/ - the result is the same tree.
 
