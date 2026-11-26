@@ -10,6 +10,11 @@ import os
 import shutil
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:  # Windows host: the pipeline already does not support a native build there
+    fcntl = None
+
 from . import code as code_mod
 from . import common as C
 from . import dist as dist_mod
@@ -73,6 +78,29 @@ def stage_code(force: bool = False, **_) -> bool:
 
 
 def stage_project(**_) -> bool:
+    """Assemble the buildable project from the rip, the rewritten assemblies and editor scripts.
+
+    The stage deletes and recreates ``out/work/ms-<ver>-vita``; two copies running at once
+    corrupt each other (``ENOTEMPTY`` while deleting, missing assets while copying), so it is
+    serialized with an advisory lock.
+    """
+    if fcntl is None:
+        return _stage_project()
+    lock_path = C.work_dir() / ".project.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            _log("project", "another project stage is already running; refusing to race it")
+            return False
+        try:
+            return _stage_project()
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def _stage_project() -> bool:
     """Assemble the buildable project from the rip, the rewritten assemblies and editor scripts."""
     rip = C.rip_project_dir()
     if not _require(rip, "project", "run the rip stage first"):
