@@ -42,6 +42,10 @@ namespace MS.Vita
         internal static double LastCollect;
         internal static double LastUnload;
 
+        // Set by a dev experiment (TorchTune) so each `perf:` window says which variant produced
+        // it. Empty in an ordinary dev build; a release build has no perf ring at all.
+        internal static string Tag = "";
+
         /// <summary>One frame. No allocation, no formatting, no Unity object access.</summary>
         public static void Frame()
         {
@@ -99,6 +103,7 @@ namespace MS.Vita
                                 " max=" + Ms(Scratch[n - 1]) +
                                 " slow=" + _slow +
                                 (_suppressed > 0 ? " supp=" + _suppressed : "") +
+                                (Tag.Length > 0 ? " tag=" + Tag : "") +
                                 " state=" + state +
                                 " scene='" + UnityEngine.SceneManagement.SceneManager.GetActiveScene().name + "'" +
                                 " heap=" + (GC.GetTotalMemory(false) / (1024 * 1024)) + "MB");

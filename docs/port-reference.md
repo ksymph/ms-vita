@@ -250,6 +250,39 @@ but fails at runtime. `audio_rules` writes an explicit PSP2 `AudioImporter` over
 - `AudioController` fades with `AudioMixer.SetFloat("Volume1"/"Volume2")`, which PSP2 ignores;
   `MS.Vita.Boot` mirrors the crossfade into `AudioSource.volume` (the game never writes it).
 
+## Runtime performance
+
+- **Dark-room light throttle:** `MS.Vita.DarkRoomLite` finds `DarkRoomLightManager` after each
+  scene load and enables it only once every four frames (the enable happens in `LateUpdate`, so
+  the component's `Update` runs on the following frame and is held off for the next three). The
+  manager has no `OnEnable`/`OnDisable` side effects, so the rendered light map simply lags by up
+  to 66 ms. On device this removed the dark-room frame-time drop with no visible difference;
+  `TorchTune` (dev) can override the period or hold the manager off for A/B measurement.
+- **Particle culling, ambient cap and sub-emitter budget:** `MS.Vita.ParticleLite` pauses purely
+  visual particle systems whose renderer is offscreen (no sub-emitters/collision/trigger;
+  particles are kept, not cleared) and caps looping systems at 1,024 live particles. It also
+  reduces **high-volume looping sub-emitter parents** (the BlueCave waterfall; ≥64 estimated live
+  particles) to 40% parent emission and enables their sub-emitter module on 1 of 4 frames, so the
+  waterfall and its splash/fog stay but no longer spawn a child burst for every particle death.
+  Monster-owned systems (`Monster`/`MonsterParticleAdjuster`) are excluded from every rule so
+  roaming and companion creatures keep their full effects. Torch flame birth bursts are scaled
+  separately (see below). SnowyPeaks is slightly less dense. Dev modes can disable each part or
+  attribute a remaining particle-heavy area without a rebuild.
+- **Water-crossing splash:** `particle_rules` scales the whole `P *SplashBig/Small` burst
+  hierarchy to 75% of the earlier child-only cut: parent 25→19 / 18→14, child 30→7 / 20→5. A big
+  crossing is ~152 particles instead of ~250 (first cut) or ~775 (original). The level was
+  selected on device with a temporary runtime tester and then pinned into the asset rule.
+- **Torch flicker:** device evidence showed eight lit torches at ~24.3 ms p50, `notorch` at
+  ~16.7 ms, but `noparticles` only at ~23.0 ms — `Torch.Update`'s three tk2d `set_color` mesh
+  uploads per torch per frame were the cost, not the ~20 live particles. `TorchLite` zeros the
+  flicker speeds and amplitudes once after each scene loads, so colours become constant and
+  `set_color` takes its equality early-out; the enkindle timer, activation flags and base
+  brightness still work, but the glow is static. (An IL guard inserted into `Torch.Update`
+  crashed the 2018.2 IL2CPP converter, so this is done at runtime.) The torch `P Ignite` parent
+  births three flame layers (180 + 70 + 35 particles); `ParticleLite` emits it at 40% and scales
+  those birth bursts to 50%, and torch systems may now pause offscreen even though the parent has
+  sub-emitters. Torch particle cost drops roughly fivefold; monster particles are excluded.
+
 ## Memory
 
 - **+109 MiB memory mode:** Unity 2018.2 cannot set the Vita's enlarged-memory flag from
@@ -280,7 +313,7 @@ but fails at runtime. `audio_rules` writes an explicit PSP2 `AudioImporter` over
 - The port footer `ms-vita <version>` is cloned into `MainScene` from `VersionInfo` (bottom-left,
   LowerLeft anchor) with no IL patch; the PC `ver 2.2.2.1` stays bottom-right.
 
-## Accepted limitations (1.0)
+## Accepted limitations (1.1)
 
 Released as-is; not planned fixes.
 

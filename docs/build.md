@@ -43,7 +43,7 @@ shapes are in [debug-notes.md](debug-notes.md).
 | `project` | assembles the buildable Unity project and applies every asset rule | `out/work/ms-<ver>-vita/` | ~1 min |
 | `build` | Unity PSP2 build on the host (IL2CPP) | `out/builds/ms-<ver>-vita/` (player) | ~15 min warm (524 scenes), ~40 min cold |
 | `package` | VPK names/seals, LiveArea, gates, **build manifest** | `out/builds/ms-<ver>-vita.vpk` + `manifest.json` | ~10 s |
-| `patch` | shell VPK + ownership-gated data patch, round-trip verified | `out/builds/msvita-<ver>.vpk` + `ms-<ver>-vita-patch/` + release zip | ~8 min (LZMA2 + round trip) |
+| `patch` | shell VPK + ownership-gated data patch, round-trip verified | `out/builds/msvita-<ver>.vpk` + `ms-<ver>-vita-patch/` + release zip + private all-in-one VPK | ~8 min (LZMA2 + round trip) |
 
 `build.py all` runs `setup → preflight → rip → code → project → build → package → patch`.
 `build.py --dry-run` prints every resolved path.
@@ -138,10 +138,12 @@ never the release download. `build.py patch` produces two files that are legal t
 |---|---|
 | `out/builds/msvita-<ver>.vpk` (~17.5 MB) | `eboot.bin`, `sce_module/`, `sce_sys/` — installs and registers the bubble, no `Media/` |
 | `out/builds/ms-<ver>-vita-patch/` (~240 MB) | `payload.msp`, `apply_patch.py`, platform wrappers, `patch.json`, `README.txt`, bundled `python/` |
-| `out/builds/ms-vita-<ver>.zip` | the release download: the VPK plus the bundle's contents, flat and reproducible |
+| `out/builds/msvita-<ver>-all-in-one.vpk` | private convenience build: the same player with `Media/` included; not in the public zip |
+| `out/builds/ms-vita-<ver>.zip` | the release download: the shell VPK plus the bundle's contents, flat and reproducible |
 
 Flow: the player installs the shell VPK, runs the applier against their own
-`Monster Sanctuary_Data`, and copies the generated `MSVT00001/Media/` into `ux0:app/`.
+`Monster Sanctuary_Data`, and extracts the generated `MSVT00001.zip`'s `Media/` folder into
+`ux0:app/MSVT00001/`.
 
 Facts that bind changes:
 
@@ -154,7 +156,8 @@ Facts that bind changes:
 - **One format, one implementation.** `tools/release/apply_patch.py` ships to players *and* is
   imported by `tools/ms/dist.py`; a format change bumps `FORMAT_VERSION`.
 - **The folder name `Media` is fixed by the engine** (`app0:/Media/…` is hardcoded in the player).
-  The `<TITLE_ID>/` wrapper is what makes single-drag installation work; do not rename it.
+  The applier writes `<TITLE_ID>.zip` with `Media/` at its root; VitaShell extracts that folder
+  directly into `ux0:app/<TITLE_ID>/`.
 - **Windows ships its own interpreter** (official CPython 3.12.10 embeddable, PSF licence) so nothing
   is installed; macOS/Linux use a system Python 3.8+. The pinned interpreter must not be bumped
   without re-running the round trip.
@@ -168,7 +171,7 @@ Facts that bind changes:
 ```bash
 ./build-vpk.sh [GAME_DIR] [OUTPUT_VPK]   # setup -> preflight -> rip -> code -> project -> build -> package
 ./build-vpk.sh --reuse-rip               # keep an existing rip
-./build-vpk.sh --patch                   # also build the release artifacts
+./build-vpk.sh --patch                   # also build the public patch + private all-in-one VPK
 ./build-vpk.sh --dry-run                 # print the plan
 ```
 
@@ -207,4 +210,4 @@ Path overrides are in [setup.md](setup.md#environment-overrides).
 
 `PORT_VERSION` in `tools/ms/common.py` is the single source of the `ms-vita <version>` footer
 (`project`) and the package gate. Bump it there; the PC `ver 2.2.2.1` footer is never touched. The
-current version is **1.0**.
+current version is **1.1**.

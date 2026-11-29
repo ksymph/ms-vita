@@ -146,6 +146,7 @@ echo "manifest: $(py 'C.manifest_path()')"
 echo "Install with VitaShell FTP (1337) or vitacompanion (1338); see docs/testing.md."
 if [ "$PATCH" -eq 1 ]; then
   echo "shell VPK:    $(py 'C.shell_vpk_path()')"
+  echo "all-in-one:   $(py 'C.all_in_one_vpk_path()') (private, not in the release zip)"
   echo "patch bundle: $(py 'C.patch_dir()')"
   echo "release zip:  $(py 'C.release_zip_path()')"
   echo "Hand the release zip to players; see docs/build.md (Distribution)."

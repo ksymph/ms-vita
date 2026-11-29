@@ -6,20 +6,28 @@ There are plenty of bugfixes and optimizations still to be made, but the game is
 
 ## Installation
 
-1. Download the latest release zip (`ms-vita-*.zip`) from the releases page and extract
-2. Run the patcher:
+1. Install Monster Sanctuary on Steam. If you're on Linux, you'll need to install the Windows version: right click > properties > compatibility > set to any version of Proton (e.g. `Proton Stable`), and update the game
+2. Download the latest release zip (`ms-vita-*.zip`) from the releases page and extract
+3. Run the patcher:
     - **Windows:** double-click `APPLY_PATCH.bat`
     - **macOS:** double-click `apply-patch.command`
     - **Linux:** run `chmod +x ./apply-patch.sh & ./apply-patch.sh`
 
-    This creates a folder titled `MSVT00001` next to the script. It should find your Steam / Monster Sanctuary installation automatically if it's in a standard location, otherwise, either put the `Monster Sanctuary` folder into the script's folder, or pass the location like so: `./apply-patch.sh --game "D:/Games/Monster Sanctuary"`.
-3. Copy `msvita-1.0.vpk` to the Vita and install it with VitaShell (must be done before the next step)
-4. Copy `MSVT00001/Media/` on your PC to `ux0:app/MSVT00001/` (so it should look like `ux0:app/MSVT00001/Media/...`)
-5. Launch the game and start playing. If it crashes on startup, try zipping the `MSVT00001/Media/` folder before transferring, and extract on the Vita
+    This creates `MSVT00001.zip` next to the script. It should find your Steam / Monster Sanctuary installation automatically if it's in a standard location, otherwise, either put the `Monster Sanctuary` folder into the script's folder, or pass the location like so: `./apply-patch.sh --game "D:/Games/Monster Sanctuary"`.
+4. Copy `msvita-1.x.vpk` and `MSVT00001.zip` to the Vita, and install the VPK with VitaShell (must be done before the next step)
+5. Open `MSVT00001.zip` in VitaShell, and extract the `Media` folder inside to `ux0:app/MSVT00001/` (so it should end up like `ux0:app/MSVT00001/Media/...`)
+6. Launch the game and start playing :)
+
+## Changelog
+
+### 1.1
+- Optimized particle effects in world - less slowdown from torches, snow, waterfalls, etc.
+- Optimized lighting in dark areas
+- Adjusted build details and installation procedure
+- Misc bugfixes
 
 ## Known issues
 
-- Low FPS in more complex areas; torches, water, snowfall, and so on all cause significant FPS drops
 - Low FPS and stutters in battles
 - FPS cap in settings doesn't work
 - Background torches don't display properly in some areas

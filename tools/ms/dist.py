@@ -22,8 +22,8 @@ Two artifacts, neither of which contains usable game assets:
 
 How the delta works
 -------------------
-The target is the concatenated contents of the payload files; the applier writes them into
-a store-only zip. Blocks are either COPY (a byte range of the user's game files) or ADD
+The target is the concatenated contents of the payload files; the applier writes them as
+``Media/...`` entries in ``<TITLE_ID>.zip``. Blocks are either COPY (a byte range of the user's game files) or ADD
 (literal bytes, DEFLATE-compressed, then XOR-masked with a SHAKE-256 keystream keyed by the
 digest of the user's whole source stream). The seed is never published, so the patch alone
 cannot be turned into the payload: it only works on a copy you already own. This is the same
@@ -70,7 +70,7 @@ PAYLOAD_SKIP = {"SymbolMap"}     # debug map, excluded from every VPK (package.p
 # The payload is copied to ux0:app/<TITLE_ID>/<subdir>/. "Media" is not our choice: the
 # Unity PSP2 player hardcodes app0:/Media/... (Media/Modules/*.suprx, Media/StreamingAssets)
 # and the engine's player template ships that folder name, so the on-device name is fixed.
-# The *bundled* folder is what users copy, and it keeps this name so a single copy works.
+# The applier puts that folder at the root of <TITLE_ID>.zip.
 PAYLOAD_SUBDIR = "Media"
 # LZMA2 rather than DEFLATE: 224.8 MB vs 308.1 MB for the current payload (measured
 # 2026-11-22), and it is in the Python standard library on every official build.
@@ -444,20 +444,18 @@ Steps
    library. If the game lives somewhere else:
      python3 apply_patch.py --game "D:/Games/Monster Sanctuary"
 
-   It checks every file against the reference copy, then writes a folder named
-   {t['folder']} next to this script ({t['total'] / 2**30:.1f} GB, {len(t['files'])} files).
+   It checks every file against the reference copy, then writes
+   {t['folder']}.zip next to this script ({t['total'] / 2**30:.1f} GB,
+   {len(t['files'])} files). The zip contains Media/ at its root.
 
-2. Copy the whole {t['folder']} folder to your Vita with VitaShell (USB mode), into
-   ux0:app/  -  so you end up with:
+2. Copy {t['folder']}.zip to your Vita with VitaShell, install the app VPK first if
+   you have not already, then open the zip in VitaShell and extract the Media folder
+   into ux0:app/  -  so you end up with:
 
      ux0:app/{t['folder']}/Media/...
 
-   Copy the folder as-is. "Media" is the name the game looks for; renaming it or
-   moving its contents makes the game fail to start.
-
-   Copying {len(t['files']):,} files over USB is slow. If you prefer one transfer, zip the
-   MSVT00001 folder *itself* (not the files inside it) on the PC and extract that
-   zip on the Vita with VitaShell into ux0:app/ - the result is the same tree.
+   Extract "Media" as-is. Do not rename it or move its contents; the game fails to
+   start otherwise.
 
 3. Launch the game.
 
@@ -474,11 +472,11 @@ Troubleshooting
 
 "The data did not rebuild to the expected image"
     Either the game copy is modified, or payload.msp is damaged.
-    Re-download this patch folder and try again.
+    Re-download this patch archive and try again.
 
 "No Python found" (Windows)
     The python\\ subfolder is missing, which means the archive was not fully
-    extracted or files were moved out of it. Re-extract the whole patch folder.
+    extracted or files were moved out of it. Re-extract the whole patch archive.
     (As a fallback, installing Python 3 also works.)
 
 Why a patch instead of the files
@@ -527,6 +525,17 @@ def run(*, verify: bool = True) -> bool:
     size, digest = package.make_vpk(player, shell_vpk, exclude_media=True)
     print(f"[patch] {shell_vpk.name} ({size:,} B) sha256={digest[:16]}…")
 
+    # Private convenience artifact: the same release player with Media/ included, so it can be
+    # installed as one VPK. It is intentionally not added to the public release zip.
+    all_in_one = C.all_in_one_vpk_path()
+    canonical = C.vpk_path()
+    if canonical.is_file():
+        shutil.copy2(canonical, all_in_one)
+        full_size, full_digest = all_in_one.stat().st_size, C.sha256(all_in_one)
+    else:
+        full_size, full_digest = package.make_vpk(player, all_in_one)
+    print(f"[patch] {all_in_one.name} ({full_size:,} B) sha256={full_digest[:16]}… (private)")
+
     # 2. manifests
     sources, seed = source_entries(game_data)
     targets = target_entries(player / "Media")
@@ -572,12 +581,24 @@ def run(*, verify: bool = True) -> bool:
     # 6. checks + round trip through the shipped applier
     checks = verify_artifacts(shell_vpk, bundle, player, manifest)
     checks.append(_check_release_zip(release_zip, shell_vpk))
+    checks.append(_check_all_in_one(all_in_one))
     if verify:
         checks.append(_roundtrip(bundle, game_data, manifest))
     ok = C.report(checks)
     if ok:
         shutil.rmtree(C.work_dir() / "patch-roundtrip", ignore_errors=True)
     return ok
+
+
+def _check_all_in_one(vpk: Path) -> C.Check:
+    if not vpk.is_file():
+        return C.Check("all-in-one VPK", False, "missing")
+    with zipfile.ZipFile(vpk) as zf:
+        names = zf.namelist()
+    media = [n for n in names if n == "Media" or n.startswith("Media/")]
+    ok = bool(media) and "eboot.bin" in names and "sce_sys/param.sfo" in names
+    return C.Check("all-in-one VPK includes Media/", ok,
+                   f"{len(names)} entries, {len(media)} under Media/" if ok else "incomplete")
 
 
 def _check_release_zip(zip_path: Path, shell_vpk: Path) -> C.Check:
@@ -677,8 +698,8 @@ def verify_artifacts(shell_vpk: Path, bundle: Path, player: Path, manifest: dict
 def _roundtrip(bundle: Path, game_data: Path, manifest: dict) -> C.Check:
     """Run the shipped applier exactly like a user would, then inspect the tree it wrote."""
     tgt = manifest["target"]
-    out = C.work_dir() / "patch-roundtrip"
-    shutil.rmtree(out, ignore_errors=True)
+    out = C.work_dir() / "patch-roundtrip" / f"{tgt['folder']}.zip"
+    shutil.rmtree(out.parent, ignore_errors=True)
     cmd = [sys.executable, str(bundle / APPLY_SCRIPT), "--quiet",
            "--game", str(game_data.parent), "--out", str(out)]
     proc = subprocess.run(cmd, capture_output=True, text=True)
@@ -686,21 +707,24 @@ def _roundtrip(bundle: Path, game_data: Path, manifest: dict) -> C.Check:
         text = (proc.stderr or proc.stdout).strip().splitlines()
         return C.Check("applier round trip", False, text[-1] if text else "failed")
 
-    root = out / tgt["subdir"]
+    if not out.is_file():
+        return C.Check("applier round trip", False, "no output zip")
     missing, wrong, count = [], [], 0
-    for rel, size, sha, _crc in tgt["files"]:
-        path = root / rel
-        count += 1
-        if not path.is_file():
-            missing.append(rel)
-            continue
-        got_sha, _crc32, got_size = _hash_file(path)
-        if got_size != size or got_sha != sha:
-            wrong.append(rel)
-    stray = [p.relative_to(out).as_posix() for p in out.rglob("*")
-             if p.is_file() and not p.relative_to(out).as_posix().startswith(tgt["subdir"] + "/")]
+    prefix = tgt["subdir"] + "/"
+    with zipfile.ZipFile(out) as zf:
+        names = set(zf.namelist())
+        for rel, size, sha, _crc in tgt["files"]:
+            name = prefix + rel
+            count += 1
+            if name not in names:
+                missing.append(rel)
+                continue
+            data = zf.read(name)
+            if len(data) != size or hashlib.sha256(data).hexdigest() != sha:
+                wrong.append(rel)
+        stray = [n for n in names if not n.startswith(prefix)]
     ok = not missing and not wrong and not stray and count == len(tgt["files"])
-    detail = (f"{count} files under {tgt['folder']}/{tgt['subdir']}/, sha256 {tgt['tree_sha256'][:16]}…"
+    detail = (f"{count} files under {tgt['folder']}/{prefix}, sha256 {tgt['tree_sha256'][:16]}…"
               if ok else
               ("missing " + ", ".join(missing[:3]) if missing else
                "wrong " + ", ".join(wrong[:3]) if wrong else

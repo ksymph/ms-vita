@@ -36,7 +36,7 @@ GAME_VERSION = "2.2.2.1"
 # Port-side version, shown as "ms-vita <PORT_VERSION>" in the bottom-left title footer.
 # Single source of truth for the label, the package gate and the LiveArea/version note.
 # The PC version above is deliberately left untouched — its own footer stays bottom-right.
-PORT_VERSION = "1.0"
+PORT_VERSION = "1.1"
 
 GAME_STEAM_APPID = "814370"
 GAME_STEAM_BUILDID = "24389781"
@@ -409,6 +409,15 @@ def shell_vpk_path() -> Path:
 def patch_dir() -> Path:
     """The release bundle a user downloads (applier, manifest, payload delta, README)."""
     return builds_dir() / f"ms-{target_version()}-vita-patch"
+
+
+def all_in_one_vpk_path() -> Path:
+    """Private release convenience: shell + Media in one installable VPK.
+
+    Kept out of the public release zip; the published path is the shell VPK plus the
+    ownership-gated data zip.
+    """
+    return builds_dir() / f"msvita-{PORT_VERSION}-all-in-one.vpk"
 
 
 def release_zip_path() -> Path:

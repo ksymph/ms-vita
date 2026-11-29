@@ -42,6 +42,65 @@ and perf ring; everything else was deleted.
 - **Guarding every `Awake`/`Start` masks bugs.** The opt-in exception wrappers were removed with the
   rest; the failure they hid (a skipped `Start()`) is better surfaced by a dev player.
 
+## Torch / dark-room probe (dev profile only)
+
+Torch-heavy rooms are the largest remaining frame-time step. The dev profile carries
+`MS.Vita.TorchTune`, which scans each loaded scene and logs:
+
+```
+torch: scan mode=base scene='StrongholdDungeon_East1' torches=10 lit=10 glow=20 bg=0 particles=50
+       lao=13 mgr=1 mgrMax=18 glowVisible=1.24x glowTotal=2.31x
+```
+
+`glowVisible` is the summed screen-space area of the enabled torch glow sprites divided by the
+camera's world area (1.00 = one full screen of overdraw). `mgr` is `DarkRoomLightManager`
+(only in dark rooms), `lao` is `LightAffectedObject`. Every `perf:` window carries the active mode
+as `tag=torch:<mode>`.
+
+Controls (one action per press, L + R held):
+
+| Chord | Action |
+|---|---|
+| L + R + Triangle | next mode |
+| L + R + Circle | previous mode |
+| L + R + Square | overlay on/off (fps/ms + current mode) |
+
+Modes are deliberately small now: `base` (production), `noparticles` (stop every torch
+ParticleSystem), `norender` (hide every particle renderer; isolates fill-rate), `nocull` (offscreen
+pauser off), and `nocap` (looping cap off). `budget` is accepted as an alias for `base`. Write a
+mode name/index into `ux0:data/MonsterSanctuary/torch.txt` before launch to start in it, or use the
+chord to A/B in one session. The overlay can be turned off for the cleanest measurement.
+
+Particle census from the exported project: 4,895 `ParticleSystem`s, 4,774 at Unity's default
+1,000-particle capacity and 72 at 10,000. Almost all (4,788) use the legacy
+`Particles/Alpha Blended` billboard shader. 754 have sub-emitters, 2,243 clamp velocity, 119
+trails, 37 collision and 20 trigger modules. The extreme ambient case is `SnowyPeaks`: three
+looping snow layers with a combined estimated ~18,000 live particles before their 10,000 caps.
+`ParticleLite` pauses only pure-visual systems that are offscreen (renderer enabled, particles
+live, no sub-emitters/collision/trigger) and caps looping systems at 1,024 live particles. Both
+were validated on device: SnowyPeaks is slightly less dense but much faster. The BlueCave waterfall
+is a different shape — four 180/s parent systems with collision and death sub-emitters (Splash /
+SplashSmall / Cloud), so neither offscreen culling nor the looping cap touches it. Device evidence:
+device evidence attributed ~3.3 ms to sub-emitter spawning (disabling the module took the
+waterfall from ~20–22 ms to 16.7 ms); fill-rate and collision were minor. Production keeps the
+effect but emits high-volume looping sub-emitter parents at 40% and enables their child module on
+1 of 4 frames. For the player's water-crossing splash, `particle_rules` scales the whole
+`P *SplashBig/Small` hierarchy to 75% of the earlier child-only cut: parent 25→19 / 18→14, child
+30→7 / 20→5. A big crossing is ~152 particles instead of ~250 (first cut) or ~775 (original).
+The operator validated exactly this level with the temporary `splash75` tester; the tester was
+removed after pinning it.
+
+Torch-room log (`KeeperStronghold_CenterStairwell`, 8 lit torches): `base` p50 ≈24.2 ms,
+`noparticles` ≈23.0 ms, but `notorch` ≈16.7 ms. The particle count is not the torch cost; the
+three `tk2dBaseSprite.set_color` mesh uploads in `Torch.Update` are. Production applies the same
+idea as `noflicker` once per scene from `TorchLite`: flicker speeds/amplitudes are zeroed, colours
+become constant and `set_color` early-outs, while the enkindle timer and activation flags keep
+working. The `P Ignite` parent that births the three flame layers is emitted at 40%, those birth
+bursts are scaled to 50%, and torch systems can cull offscreen despite their sub-emitters; torch
+particle work drops roughly fivefold. Monster-owned particle systems are excluded so roaming and
+companion creatures keep full effects. An IL guard was tried first but crashed the IL2CPP
+converter, so the production fix is runtime-only.
+
 ## Crash dumps (`.psp2dmp`)
 
 A Vita crash writes `psp2core-<pid>-<addr>-<eboot>.psp2dmp` into the app data directory: a

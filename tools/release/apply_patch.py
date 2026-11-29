@@ -21,12 +21,15 @@ Usage
     python3 apply_patch.py --list              # what the patch expects / produces
     python3 apply_patch.py --verify-only       # check the game copy, write nothing
 
-The result is a folder named ``MSVT00001`` in the current directory:
+The result is ``MSVT00001.zip`` in the current directory, with the game data at
+``Media/...`` inside it:
 
-    MSVT00001/Media/...      <- the game data
+    MSVT00001.zip
+      Media/...              <- the game data
 
-Copy that whole folder to ``ux0:app/`` with VitaShell (see README.txt). ``Media`` is the
-name the Vita build looks for; do not rename it.
+Copy that zip to the Vita with VitaShell, open it, and extract the ``Media`` folder into
+``ux0:app/MSVT00001/`` (see README.txt). ``Media`` is the name the Vita build looks for; do not
+rename it.
 """
 
 from __future__ import annotations
@@ -41,6 +44,7 @@ import shutil
 import struct
 import sys
 import time
+import zipfile
 import zlib
 from pathlib import Path
 
@@ -171,7 +175,7 @@ def tree_digest(files) -> str:
 
 
 def entry_path(manifest: dict, rel: str) -> Path:
-    """Where a manifest entry lives inside the output folder (``<subdir>/<rel>``)."""
+    """Where a manifest entry lives inside the output zip (``<subdir>/<rel>``)."""
     subdir = manifest["target"].get("subdir") or ""
     return Path(subdir) / rel if subdir else Path(rel)
 
@@ -291,12 +295,14 @@ class SourceStream:
 # Output tree
 # --------------------------------------------------------------------------------------
 
-class TreeWriter:
-    """Writes the payload files under one folder, verifying each one as it goes."""
+class ZipWriter:
+    """Writes the payload files as ``Media/...`` entries in one zip."""
 
-    def __init__(self, root: Path):
-        self.root = Path(root)
-        self.name = None
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.archive = zipfile.ZipFile(self.path, "w", compression=zipfile.ZIP_DEFLATED,
+                                       compresslevel=6)
+        self.name = ""
         self.size = 0
         self.written = 0
         self._fh = None
@@ -304,9 +310,11 @@ class TreeWriter:
     def open_entry(self, rel: str, size: int) -> None:
         if self._fh is not None:
             raise RuntimeError("close_entry() before open_entry()")
-        path = self.root / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self._fh = open(path, "wb")
+        info = zipfile.ZipInfo(rel, date_time=time.localtime()[:6])
+        info.compress_type = zipfile.ZIP_DEFLATED
+        info.create_system = 3
+        info.external_attr = 0o100644 << 16
+        self._fh = self.archive.open(info, "w")
         self.name = rel
         self.size = size
         self.written = 0
@@ -333,6 +341,7 @@ class TreeWriter:
 
     def close(self) -> None:
         self.close_entry()
+        self.archive.close()
 
 
 # --------------------------------------------------------------------------------------
@@ -464,27 +473,18 @@ def verify_source(root: Path, manifest: dict, progress: bool = True) -> bytes:
     return digest.digest()
 
 
-def prepare_output(dest: Path, subdir: str) -> Path:
-    """Make sure ``dest`` is ours to write, then create it.
-
-    A previous run leaves ``dest/<subdir>`` behind; anything else in that folder is not ours,
-    so refuse instead of deleting somebody's files.
-    """
+def prepare_zip(dest: Path) -> Path:
+    """Refuse to overwrite anything but a previous output zip, then remove it."""
     if dest.exists():
-        if not dest.is_dir():
-            raise SystemExit(f"\n{dest} exists and is not a folder.")
-        foreign = [p.name for p in dest.iterdir() if p.name != subdir]
-        if foreign:
+        if not dest.is_file() or dest.suffix.lower() != ".zip":
             raise SystemExit(
-                f"\n{dest} already exists and does not look like a Monster Sanctuary data folder\n"
-                f"(it also contains {', '.join(sorted(foreign)[:4])}).\n"
-                f"Move it away, or pass --out with a different folder.")
-        shutil.rmtree(dest)
-    dest.mkdir(parents=True, exist_ok=True)
+                f"\n{dest} exists and is not a zip. Move it away, or pass --out with a zip path.")
+        dest.unlink()
+    dest.parent.mkdir(parents=True, exist_ok=True)
     return dest
 
 
-def apply(patch_path: Path, game: Path, out_dir: Path, *, progress: bool = True) -> Path:
+def apply(patch_path: Path, game: Path, out_zip: Path, *, progress: bool = True) -> Path:
     patch = Patch(patch_path)
     manifest = patch.manifest
     target = manifest["target"]
@@ -502,10 +502,8 @@ def apply(patch_path: Path, game: Path, out_dir: Path, *, progress: bool = True)
     seed = verify_source(game, manifest, progress=progress)
     source = SourceStream(game, manifest["source"]["files"])
 
-    out_dir = Path(out_dir)
-    prepare_output(out_dir, subdir)
-
-    writer = TreeWriter(out_dir)
+    out_zip = prepare_zip(Path(out_zip))
+    writer = ZipWriter(out_zip)
     total = target["total"]
     done = 0
     add_index = 0
@@ -564,11 +562,11 @@ def apply(patch_path: Path, game: Path, out_dir: Path, *, progress: bool = True)
             writer.close_entry()
         except Exception:
             pass
-        shutil.rmtree(out_dir, ignore_errors=True)
+        out_zip.unlink(missing_ok=True)
         raise
 
     if idx != len(files):
-        shutil.rmtree(out_dir, ignore_errors=True)
+        out_zip.unlink(missing_ok=True)
         raise SystemExit(f"corrupt patch: stopped after {idx}/{len(files)} files")
 
     if progress:
@@ -578,14 +576,14 @@ def apply(patch_path: Path, game: Path, out_dir: Path, *, progress: bool = True)
 
     got = tree_digest(files)
     if got != target["tree_sha256"]:
-        shutil.rmtree(out_dir, ignore_errors=True)
+        out_zip.unlink(missing_ok=True)
         raise SystemExit(
             "\nThe data did not rebuild to the expected image.\n"
             "Either the game files differ from the reference copy, or this patch is damaged.\n"
             "Re-download the patch and try again.")
 
     patch.close()
-    return out_dir
+    return out_zip
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -597,7 +595,7 @@ def main(argv: list[str] | None = None) -> int:
                    help='folder containing "Monster Sanctuary_Data" '
                         "(default: current directory, then your Steam library)")
     p.add_argument("--out", default=None,
-                   help="output folder (default: ./<TITLE_ID>, e.g. ./MSVT00001)")
+                   help="output zip (default: ./<TITLE_ID>.zip, e.g. ./MSVT00001.zip)")
     p.add_argument("--list", action="store_true", help="print the patch summary and exit")
     p.add_argument("--verify-only", action="store_true", help="check the game files and exit")
     p.add_argument("--quiet", action="store_true", help="no progress bars")
@@ -647,7 +645,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     folder = manifest["target"].get("folder") or "MSVT00001"
-    out = Path(args.out) if args.out else Path.cwd() / folder
+    out = Path(args.out) if args.out else Path.cwd() / f"{folder}.zip"
     try:
         apply(patch_path, game, out, progress=not args.quiet)
     except SystemExit as exc:
@@ -663,8 +661,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"      {human(manifest['target']['total'])}, "
           f"{len(manifest['target']['files'])} files")
     print()
-    print("Next: copy this folder to your Vita with VitaShell (USB mode), into ux0:app/,")
-    print(f"      so you end up with ux0:app/{folder}/. See README.txt.")
+    print("Next: copy this zip to your Vita with VitaShell, open it, and extract the")
+    print(f"      Media folder into ux0:app/{folder}/. See README.txt.")
     return 0
 
 

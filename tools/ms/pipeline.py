@@ -20,7 +20,7 @@ from . import common as C
 from . import dist as dist_mod
 from . import doctor as doctor_mod
 from . import package as package_mod
-from . import audio_rules, cursor_rules, glyph_rules, platform_setup, qr_rules, rip as rip_mod, scene_coverage, scene_rules, shader_rules, splash_rules, sprite_color_rules, texture_rules, yaml_rules
+from . import audio_rules, cursor_rules, glyph_rules, particle_rules, platform_setup, qr_rules, rip as rip_mod, scene_coverage, scene_rules, shader_rules, splash_rules, sprite_color_rules, texture_rules, yaml_rules
 
 STAGES = ("rip", "code", "project", "build", "package")
 
@@ -141,9 +141,9 @@ def _stage_project() -> bool:
             shutil.rmtree(nested, ignore_errors=True)
         # The cached asset database can still list scripts that no longer exist (that showed
         # up as `error CS2001: Source file 'Assets/Editor/SpikeInspect.cs' could not be found`).
-        # Dropping the compiled editor assemblies is cheap; the expensive part (imported
+        # Dropping ScriptAssemblies/ScriptMapper is cheap; the expensive part (imported
         # textures/audio) stays cached.
-        for stale in ("ScriptAssemblies",):
+        for stale in ("ScriptAssemblies", "ScriptMapper"):
             p = out / "Library" / stale
             if p.exists():
                 shutil.rmtree(p, ignore_errors=True)
@@ -287,6 +287,13 @@ def _stage_project() -> bool:
     # were silent. ATRAC9 imports but the Vita backend rejects it at runtime.
     if not audio_rules.apply(out):
         _log("project", "audio format rules failed; the player would ship undecodable Vorbis")
+        return False
+
+    # Particle rules: the water entry/exit splash's parent birth-sub-emitter spawns a full child
+    # burst for every parent particle. Halve that child burst (parent splash unchanged); full
+    # counts made a single water crossing cost ~775 particles and a visible frame-time dip.
+    if not particle_rules.apply(out):
+        _log("project", "particle rule failed; splash prefabs no longer match the expected shape")
         return False
 
     if not _trim_build_scenes(out):

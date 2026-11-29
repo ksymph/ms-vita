@@ -282,8 +282,12 @@ namespace MS.Vita
             // collect the previous scene's managed garbage before the new scene builds its
             // objects. The game's setup allocates several MB.
             CollectNow("loaded " + scene.name);
+            DarkRoomLite.OnSceneLoaded();
+            ParticleLite.OnSceneLoaded();
+            TorchLite.OnSceneLoaded();
 #if MS_DEV_PROFILE
             SceneSummary(scene, "load");
+            TorchTune.OnSceneLoaded();
 #endif
         }
 
@@ -512,6 +516,7 @@ namespace MS.Vita
             if (_frames % 6 == 0) MemoryCompat.Tick(GameStateName());
 #if MS_DEV_PROFILE
             PerfProbe.Frame();
+            TorchTune.Tick();
 
             bool due = Time.unscaledTime >= _next || _frames % IntervalFrames == 0;
             if (!due) return;
@@ -536,6 +541,33 @@ namespace MS.Vita
                          " reserved=" + MemoryReservedMb() + "MB");
 #endif
         }
+
+#if MS_DEV_PROFILE
+        // TorchTune runs after the game's MonoBehaviours so a throttled DarkRoomLightManager is
+        // held for exactly one frame and the half-size glow is applied after Torch.Update.
+        private void LateUpdate()
+        {
+            DarkRoomLite.LateTick();
+            ParticleLite.LateTick();
+            TorchLite.LateTick();
+            TorchTune.LateTick();
+        }
+
+        private void OnGUI()
+        {
+            TorchTune.DrawOverlay();
+        }
+#else
+        private void LateUpdate()
+        {
+            // Production: refresh the dark-room light map every fourth frame, pause purely
+            // visual particle systems whose renderer is offscreen, and stop torch flicker
+            // colour uploads once per scene.
+            DarkRoomLite.LateTick();
+            ParticleLite.LateTick();
+            TorchLite.LateTick();
+        }
+#endif
     }
 
     /// <summary>

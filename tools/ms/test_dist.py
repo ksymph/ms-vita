@@ -5,8 +5,8 @@
 
 Builds a synthetic "game" and "payload", encodes a patch with dist.encode(), then applies
 it with the *shipped* applier as a subprocess - the same path a user runs. Also checks the
-output layout (``MSVT00001/Media/...``), the Steam lookup, and that a tampered source is
-rejected, which is the ownership gate doing its job.
+output layout (``MSVT00001.zip`` with ``Media/...`` inside), the Steam lookup, and that a
+tampered source is rejected, which is the ownership gate doing its job.
 
 This is deliberately small (a few hundred KB) so it runs in seconds; the real end-to-end
 proof is the `patch` stage's round trip against the actual 870 MB payload.
@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -113,30 +114,32 @@ def main() -> int:
               f"{manifest['target']['folder']}/{manifest['target']['subdir']}/")
 
         # --- applier -------------------------------------------------------------------
-        out = root / "out" / TITLE_ID
+        out = root / "out" / f"{TITLE_ID}.zip"
         proc = _apply(bundle, game, out)
         check("applier succeeds", proc.returncode == 0,
               (proc.stderr or proc.stdout).strip().splitlines()[-1] if proc.returncode else "")
         if proc.returncode == 0:
-            files = [p.relative_to(out / "Media").as_posix()
-                     for p in (out / "Media").rglob("*") if p.is_file()]
-            check("output layout is <TITLE_ID>/Media/",
-                  (out / "Media").is_dir() and len(files) == len(targets),
-                  f"{len(files)} files under {out.name}/Media/")
-            check("payload content",
-                  (out / "Media" / "new_asset.resource").read_bytes()
-                  == (payload / "new_asset.resource").read_bytes())
-            check("copy block content",
-                  (out / "Media" / "shared.bin").read_bytes() == (payload / "shared.bin").read_bytes())
-            check("add block content",
-                  (out / "Media" / "rewritten.bin").read_bytes()
-                  == (payload / "rewritten.bin").read_bytes(),
-                  "partially changed file")
-            check("empty file preserved", (out / "Media" / "empty.bin").read_bytes() == b"")
+            with zipfile.ZipFile(out) as zf:
+                names = zf.namelist()
+                media = [n for n in names if n.startswith("Media/")]
+                check("output layout is <TITLE_ID>.zip with Media/ at root",
+                      len(media) == len(targets) and not [n for n in names if not n.startswith("Media/")],
+                      f"{len(media)} files under Media/")
+                check("payload content",
+                      zf.read("Media/new_asset.resource") == (payload / "new_asset.resource").read_bytes())
+                check("copy block content",
+                      zf.read("Media/shared.bin") == (payload / "shared.bin").read_bytes())
+                check("add block content",
+                      zf.read("Media/rewritten.bin") == (payload / "rewritten.bin").read_bytes(),
+                      "partially changed file")
+                check("empty file preserved", zf.read("Media/empty.bin") == b"")
 
         # --- rebuild over the previous output: same bytes, no leftovers ---------------
         proc = _apply(bundle, game, out)
-        same = proc.returncode == 0 and (out / "Media" / "shared.bin").read_bytes() == (payload / "shared.bin").read_bytes()
+        same = False
+        if proc.returncode == 0:
+            with zipfile.ZipFile(out) as zf:
+                same = zf.read("Media/shared.bin") == (payload / "shared.bin").read_bytes()
         check("second run replaces the previous output", same)
 
         # --- an unrelated folder at --out must not be deleted -------------------------
@@ -153,7 +156,7 @@ def main() -> int:
         shutil.copytree(game, here / "Monster Sanctuary")
         proc = subprocess.run(
             [sys.executable, str(bundle / "apply_patch.py"), "--quiet",
-             "--out", str(here / "found")],
+             "--out", str(here / "found.zip")],
             cwd=here, capture_output=True, text=True)
         check("finds the game in the current directory", proc.returncode == 0,
               (proc.stderr or proc.stdout).strip().splitlines()[-1] if proc.returncode else "applied")
@@ -173,16 +176,16 @@ def main() -> int:
         victim = data / "rewritten.bin"
         original = victim.read_bytes()
         victim.write_bytes(original[:100] + bytes([original[100] ^ 0xFF]) + original[101:])
-        proc = _apply(bundle, game, root / "out3" / TITLE_ID)
+        proc = _apply(bundle, game, root / "out3" / f"{TITLE_ID}.zip")
         stderr = (proc.stderr or "") + (proc.stdout or "")
         check("tampered source is rejected", proc.returncode != 0 and "do not match" in stderr,
               stderr.strip().splitlines()[-1] if stderr.strip() else "no message")
-        check("no partial output left behind", not (root / "out3" / TITLE_ID).exists())
+        check("no partial output left behind", not (root / "out3" / f"{TITLE_ID}.zip").exists())
         victim.write_bytes(original)
 
         # --- a different game version (size change) must be rejected ------------------
         (data / "shared.bin").write_bytes(original[:10])
-        proc = _apply(bundle, game, root / "out4" / TITLE_ID)
+        proc = _apply(bundle, game, root / "out4" / f"{TITLE_ID}.zip")
         stderr = (proc.stderr or "") + (proc.stdout or "")
         check("wrong version is rejected", proc.returncode != 0 and "expected" in stderr,
               stderr.strip().splitlines()[-1] if stderr.strip() else "no message")
@@ -192,12 +195,12 @@ def main() -> int:
         patched = bytearray(patch.read_bytes())
         patched[len(patched) // 2] ^= 0xFF
         (bundle / "payload.msp").write_bytes(bytes(patched))
-        proc = _apply(bundle, game, root / "out5" / TITLE_ID)
+        proc = _apply(bundle, game, root / "out5" / f"{TITLE_ID}.zip")
         stderr = (proc.stderr or "") + (proc.stdout or "")
         check("damaged patch is rejected", proc.returncode != 0,
               stderr.strip().splitlines()[-1] if stderr.strip() else "")
         check("no partial output from the damaged patch",
-              not (root / "out5" / TITLE_ID).exists())
+              not (root / "out5" / f"{TITLE_ID}.zip").exists())
 
     print()
     print("all good" if not failures else f"{failures} check(s) failed")

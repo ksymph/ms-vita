@@ -37,12 +37,12 @@ The release is a shell VPK plus a data patch, not the self-contained VPK. To tes
 
 1. `python3 build.py patch`; then run `apply-patch.sh` (Linux/macOS) or `APPLY_PATCH.bat` (Windows)
    from `out/builds/ms-<ver>-vita-patch/`. It finds the game, verifies every file against the pinned
-   build and writes `MSVT00001/Media/`.
+   build and writes `MSVT00001.zip` with `Media/` inside.
 2. Install `out/builds/msvita-<ver>.vpk`. **Do not launch it** — no data yet.
-3. Copy the `MSVT00001` **folder** into `ux0:app/`, ending at `ux0:app/MSVT00001/Media/`. A zip of
-   the folder itself transferred and extracted with VitaShell is one file over USB and produces the
-   same tree.
-4. Launch. A partial copy leaves stale files: delete `ux0:app/MSVT00001/Media` and copy again.
+3. Copy `MSVT00001.zip` to the Vita; open it in VitaShell and extract the `Media` folder into
+   `ux0:app/MSVT00001/`, ending at `ux0:app/MSVT00001/Media/`.
+4. Launch. A partial extraction leaves stale files: delete `ux0:app/MSVT00001/Media` and extract again.
+   The private `msvita-<ver>-all-in-one.vpk` is equivalent for local testing but is never published.
 
 ## Evidence protocol
 
@@ -154,6 +154,9 @@ This gate is about **stability**, not one fast frame:
   active-renderer count must return to baseline. A screen that stays active was closed visually only.
 - Measure with the frame cap off or the CPU underclocked: at 60 fps a 2–3 ms step hides under
   16.7 ms.
+- For a torch-heavy step, the dev build's torch probe shows FPS/ms, torch/glow counts and live
+  particles. `base`/`noparticles`/`norender`/`nocull`/`nocap` isolate the remaining costs. Controls
+  and log format are in [debug-notes.md](debug-notes.md#torch--dark-room-probe-dev-profile-only).
 
 ## Failure triage
 

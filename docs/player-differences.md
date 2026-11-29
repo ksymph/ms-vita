@@ -42,13 +42,14 @@ decision; the implementation lives in [port-reference.md](port-reference.md).
 | Resolution | Free window sizes | 480×272, 640×368, 720×408 or 960×544 internal, always scaled to the screen |
 | Textures | PC import settings | Re-encoded for the Vita budget: 16-bit detail atlases, native 32-bit backgrounds, 32-bit UI, point filtering |
 | Shaders | PC DXBC set | Re-authored equivalents of the three custom shaders; engine stand-ins for legacy particle shaders |
+| Particles | Full-density ambient effects | Purely visual offscreen systems pause; looping systems are capped at 1,024 live particles. Looping sub-emitter effects (waterfall) use 40% parent emission and a quarter of child-spawn frames; water-crossing splash bursts are reduced to about one fifth. Torch flame particles are sparser (40% parent emission, half-size birth bursts) and torch flicker is disabled (static glow); monster-owned particles are untouched. Snow in SnowyPeaks is slightly less dense |
 | Audio | Vorbis | HEVAG (Vita hardware format); same tracks and mixing |
 | Boot splash | Moi Rai → Team 17 | Engine splash disabled; a managed Moi Rai + Team 17 sheet fades into the title; the controls/legal screen is dropped |
-| Version | `ver 2.2.2.1` bottom-right | Same bottom-right; `ms-vita 1.0` added bottom-left |
+| Version | `ver 2.2.2.1` bottom-right | Same bottom-right; `ms-vita 1.1` added bottom-left |
 | Framing | 16:9 window | The 960×540 composite is centred on the 960×544 panel (4 px left / 2 px top border) |
 | LiveArea | Steam library entry | Custom icon, boot image, background and gate-less start button; bubble id `MSVT00001` |
 
-## Accepted for 1.0
+## Accepted for 1.1
 
 Known, player-visible gaps released as-is (not planned fixes):
 
