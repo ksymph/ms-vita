@@ -604,15 +604,15 @@ Four things make this work, and each cost a mistake to learn:
  ship plain literals with a checksum guard and call it a gate.
 - **Make the output verifiable and copy-free.** The applier writes the tree directly and hashes
  every file as it does so, finishing with one digest over (path, size, content-hash). That is the
- same end-to-end proof a zip hash gives, without an extraction step the player can get wrong: the
- result is a single folder to drag into the app directory. Let the build stage run the *shipped*
- applier as a subprocess and re-walk the tree it wrote — test the artifact the player downloads,
- not a reimplementation of it.
+ same end-to-end proof a zip hash gives. The Vita port instead writes a single
+ ``<TITLE_ID>.zip`` with ``Media/`` at its root, which is one transfer and one extraction on the
+ device. Let the build stage run the *shipped* applier as a subprocess and inspect the zip it
+ produced — test the artifact the player downloads, not a reimplementation of it.
 - **Name the folder the engine expects, and wrap it.** Unity's PSP2 player hardcodes
  `app0:/Media/...` (modules, StreamingAssets, the data root) and the engine's player template ships
  a `Media/` folder, so that name is not a packaging choice. Wrap it in a folder named after the
- title id (`MSVT00001/Media/…`): the player copies one folder and never has to pick a subfolder,
- so the opaque name stops mattering. Check the binary before promising a rename.
+ title id (`MSVT00001.zip` containing `Media/…`): the player installs one zip and extracts one
+ folder, so the opaque name stops mattering. Check the binary before promising a rename.
 
 Ship one implementation of the format: the applier file is imported by the build side, so encoder
 and decoder cannot drift. Ship per-platform launchers, and test the rejection paths (tampered file,
