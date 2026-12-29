@@ -1,0 +1,50 @@
+name: Test port and stage browser site
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      publish:
+        type: boolean
+        description: Publish the staged site to GitHub Pages
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: port
+      - uses: actions/checkout@v4
+        with:
+          repository: xob0t/radical
+          ref: 97879224a7ecd9cb09bfcc12ad0ec445a95e0b34
+          path: radical
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test both scripting modes with synthetic files
+        working-directory: port
+        run: python -I -m unittest discover -s tests -v
+      - name: Validate the game pack and stage the install checker
+        if: hashFiles('port/recovered/game-pack.json') != ''
+        working-directory: port
+        run: |
+          python -I port.py check
+          python -I port.py web
+      - uses: actions/upload-pages-artifact@v3
+        if: github.event_name == 'workflow_dispatch' && inputs.publish
+        with:
+          path: port/work/web-site
+  deploy:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    permissions:
+      pages: write
+      id-token: write
+    uses: xob0t/radical/.github/workflows/deploy-web-builder.yml@97879224a7ecd9cb09bfcc12ad0ec445a95e0b34
