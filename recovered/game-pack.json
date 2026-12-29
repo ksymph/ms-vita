@@ -97,7 +97,41 @@
   },
   "assemblies": [
     {
-      "name": "Assembly-CSharp"
+      "name": "Assembly-CSharp",
+      "passes": [
+        "SteamOff",
+        "RewiredIntegration"
+      ],
+      "forbid": [
+        "Rewired_Windows"
+      ]
+    },
+    {
+      "name": "Assembly-CSharp-firstpass",
+      "passes": [
+        "StubPInvokes"
+      ],
+      "forbid_native": [
+        "steam_api",
+        "sdkencryptedappticket"
+      ]
+    },
+    {
+      "name": "Rewired_Core",
+      "replacement": {
+        "sources": [
+          "RewiredShim/*.cs"
+        ],
+        "references": [
+          "mscorlib.dll",
+          "System.dll",
+          "System.Core.dll",
+          "UnityEngine.CoreModule.dll"
+        ],
+        "bound_by": [
+          "Assembly-CSharp"
+        ]
+      }
     }
   ],
   "vita": {
@@ -105,5 +139,8 @@
     "title": "monster-sanctuary",
     "data": "ux0:radical-data/MSVT00001/Data",
     "platform": "WindowsPlayer"
-  }
+  },
+  "pass_sources": [
+    "passes/*.cs"
+  ]
 }
