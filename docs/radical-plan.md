@@ -1,0 +1,148 @@
+# Preliminary plan: Monster Sanctuary on Radical
+
+Status: draft for review (branch `radical/initial-port`).
+The old Unity 2018.2 / IL2CPP / Sony SDK port in this repo is reference material only; a backup of
+the whole pre-Radical workspace is at `../monster_sanctuary_old/`.
+
+## Goal
+
+Run the owned Steam build of **Monster Sanctuary 2.2.2.1** (Unity 2018.4.30f1, Mono, gamma)
+directly on Radical — first as a repeatable, offline PC build, then as a PS Vita `dn2cpp` build.
+No Unity editor, AssetRipper export, Unity project rebuild, Sony SDK, or IL2CPP is used.
+
+## What Radical gives us
+
+- It reads the shipped `Monster Sanctuary_Data/` serialized files directly (schema per exact Unity
+  version; serialized formats 15–22) and runs the game's shipped `Managed/*.dll` through the
+  clean-room `dn2cpp` AOT backend, with no IL2CPP recovery step.
+- A game is described by a SHA-256-pinned `game-pack.json` plus optional repair passes, replacement
+  assemblies and compatibility shims. Pipeline stages: `recover -> repair -> link -> il2cpp ->
+  package` (PC) plus `vpk` (Vita).
+- Tooling is driven per port (`port.py` from the port template, adapted to our repo) and checked
+  against Radical's `tools/api.json`.
+- PC rendering is D3D11 (native Windows, or DXVK-native on headless Linux); Vita uses `sceGxm` with
+  Cg programs compiled to GXP from `vita.cg_programs`.
+- Verification tools: static icall audit (`tools/audit_icalls.py`), bounded hidden runs with
+  `RADICAL_RENDER_SHOT` screenshots, `RADICAL_INPUT_SCRIPT` routes, `RADICAL_STATE_HASH`,
+  `RADICAL_ICALL_TRACE`, frames/spikes reports, Vita3K runner and console runner.
+
+## Game facts (recon)
+
+| Item | Value |
+|---|---|
+| Game | Monster Sanctuary 2.2.2.1, Steam build 24389781 |
+| Engine | Unity **2018.4.30f1**, **Mono**, gamma, Windows 64-bit |
+| Data | `Monster Sanctuary_Data/` ~730 MB, 1,107 files, 524 scenes (per old port); no `StreamingAssets`; `Resources/` has only built-in resources |
+| Managed | Game DLLs + all Unity 2018.4 engine modules in `Managed/` (plus Rewired, Steamworks, Unity UI, TMP, etc.) |
+| Native plugins | `Plugins/Rewired_DirectInput.dll`, `Rewired_WindowsGamingInput.dll`, `steam_api64.dll` |
+| Custom shaders | 3 recovered in the old port: `16bitMonsters/BlendVertexColor`, `16bitMonsters/AdditiveVertexColor`, `tk2d/BlendVertexColor` (full inventory to verify) |
+| Old port changes | Catalogue in `docs/port-reference.md` (IL patches, Rewired shim, scene fixes, glyphs/QR/livearea, audio, particle/UI optimizations) |
+
+Recon done during planning:
+
+- Radical's `tools/typetrees/gen_schema.py` **successfully generates a schema for 2018.4.30f1**
+  from the installed `UnityPy`/`tpk_ar` package (296 classes, 271 with release layouts).
+- The old port's docs already provide the game-specific knowledge (scene bootstrap chain, Rewired
+  surface, save path, shader formulas, texture/memory notes), so we do not need to rediscover
+  those from scratch.
+
+## Main risk to retire first
+
+Radical's tested direct-Mono versions are **2020.3** and **6000.3**, and its tested IL2CPP versions
+are 2020.3/6000.x. **2018.4.30f1 direct Mono is new territory** even though the data format and
+schema generation work. Expected gaps:
+
+- 2018.4 engine-module IL calls icall names and uses managed layouts that Radical's bindings
+  (written against 2020.3/6000) may miss or name differently.
+- The game ships 2018.4 Mono class libraries (`mscorlib` etc.); `dn2cpp` runs .NET 11 CoreLib with
+  a facade. Check `XmlSerializer`, `BinaryFormatter`, `Reflection.Emit` uses early.
+- `Rewired_Core` and Steamworks P/Invoke Windows native plugins that do not exist on Linux/Vita.
+
+The first milestone is therefore a PC compile + static icall audit + main-menu boot. If 2018.4
+needs engine fixes, they belong in Radical as generic version guards/bindings (small, testable
+without the game), not as game-specific hacks.
+
+## Plan
+
+### Phase 0 — Workspace and toolchain
+
+1. Branch created: `radical/initial-port` from `master` (old tree untouched so far; full backup in
+   `../monster_sanctuary_old/`).
+2. Gut `ms-vita/` to the Radical port-template shape (`port.py`, `tests/`, `web/`,
+   `.github/workflows/`, README, LICENSE), keeping only reusable authored assets where useful
+   (`assets/shaders`, `assets/glyphs`, `assets/livearea`, `assets/qr`) and the old docs under a
+   reference path or out of tree.
+3. Check out Radical beside the port (or set `RADICAL_ROOT`), pin a commit, and build the native
+   Linux host (`build-linux`, with DXVK-native for actual rendering). Install/verify toolchain:
+   Python 3.11+ with `UnityPy` + `tpk_ar`, Mono `csc`/`mono`, .NET reference assemblies, pinned
+   `dn2cpp` checkout + patch, CMake/Ninja/GCC. Note the template's `port.py` assumes Windows
+   `radical.exe`; we will adapt it to the Linux host / `--arch linux-x64` where appropriate.
+4. Record local-only settings (game path, engine path, build hosts) outside Git.
+
+### Phase 1 — Game pack and first PC build
+
+1. `port.py init` against the installed game (`--data "Monster Sanctuary_Data"`), targeting Vita
+   with a title ID (reuse our own `MSVT00001` or pick a fresh homebrew ID). Review `game.game`
+   managed DLL pins and `assemblies` list (starting with `Assembly-CSharp`, then
+   `Assembly-CSharp-firstpass`, `Rewired_Core`, `UnityEngine.UI`, engine modules as needed).
+2. Generate `work/typetrees/2018.4.30f1.bin` and validate `port.py check`.
+3. Build the Windows x64 (or Linux x64) dn2cpp package with `--2d` (2D game; Physics3D/NavMesh
+   off) and run `audit_icalls.py`. Triage every missing/stubbed icall back to callers.
+4. Fix compile/transpile blockers:
+   - 2018.4 engine-module icalls/bindings in Radical (generic, version-guarded);
+   - Mono BCL/XmlSerializer issues via port replacements where Radical should stay generic;
+   - first port pass: stub Steamworks so no Steam/native calls occur (`PlatformStubs.cs` model).
+
+Exit criterion: offline package starts, loads the first scene(s), renders the main menu to a
+screenshot, and logs no fatal script exceptions.
+
+### Phase 2 — PC gameplay bring-up
+
+1. Port-level compatibility shims, reusing the old `tools/compat/RewiredShim` contract on
+   `UnityEngine.Input` (game pad as last active controller, DualShock GUID, templates/glyphs,
+   touch→mouse surface, binding persistence) rather than running Rewired's native plugins.
+   Keep the shim small and derived from the actual used surface; adapt to Radical's input.
+2. Honour Radical's sandboxed `persistentDataPath`; only patch save paths if the game's
+   `SaveGameManager` still needs it. Check options save (`XmlSerializer` / BinaryFormatter) and
+   legacy-save migration paths.
+3. Drive a bounded route with `RADICAL_INPUT_SCRIPT`: boot → title → New Game intro chain →
+   `MountainPath_North1` → one battle, with screenshots at fixed frames. Use
+   `RADICAL_ICALL_TRACE`, `RADICAL_STATE_HASH`, frames/spikes logs to chase issues.
+4. Compare against an independent reference: old-port device captures where applicable, or a
+   Unity reference if one is available. Keep captures private under `work/`.
+
+Exit criterion: reproducible scripted route through first playable area and a battle on PC, 0
+critical icall gaps, visuals match reference within known shader/version differences.
+
+### Phase 3 — PS Vita bring-up
+
+1. Add the `vita` section (title ID, staged data path under `ux0:radical-data/<ID>/Data`,
+   `platform: WindowsPlayer`, `physics3d`/`navmesh` false).
+2. Shader inventory of all shipped shaders; author standalone Cg under `recovered/cg/` for the
+   three custom shaders using the formulas already recovered in the old port, and confirm built-in
+   coverage for the rest. Build `cg_programs` manifest; precompile on PC/Vita3K (never bulk on a
+   console).
+3. Configure Radical's Vita build host in local config; build `--arch armv7` dn2cpp package/VPK.
+4. Stage data with `vita_staging.py` and run in Vita3K first (`vita_emu.sh`, frames/screenshots),
+   then the configured console with screen-off runs and lock discipline. Watch memory, GC slice,
+   texture/audio paths (FSB5 audio supported natively) and frame time.
+5. Fix engine gaps generically in Radical where needed; keep game knowledge in the port.
+
+Exit criterion: title → first playable area route passes in Vita3K and on console with screenshots
+and clean icall/exception log.
+
+### Phase 4 — Port the old port's visible changes
+
+Only after the baseline runs: migrate the old port's player-facing changes — Vita input mapping
+and button glyphs, QR social popups, remapped/removed PC options, menu/combat performance fixes
+that are still needed, LiveArea packaging — using the old `docs/port-reference.md` as the
+checklist and re-verifying each against the game rather than assuming the old IL patches still
+apply. Most old IL workarounds (Rewired dropping, IL2CPP serializer workarounds, scene inlining,
+texture re-encoding, HEVAG audio) should not be needed; drop what Radical makes unnecessary.
+
+## Immediate next steps
+
+1. Decide workspace layout and check out/build Radical on the Linux host.
+2. Reset `ms-vita` to the port-template skeleton on `radical/initial-port`.
+3. Initialize the game pack, generate the 2018.4.30f1 schema, and run the first PC build + icall
+   audit. This answers the biggest unknown (2018.4 direct-Mono support).
