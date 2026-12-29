@@ -131,6 +131,7 @@ critical icall gaps, visuals match reference within known shader/version differe
 Exit criterion: title → first playable area route passes in Vita3K and on console with screenshots
 and clean icall/exception log.
 
+
 ### Phase 4 — Port the old port's visible changes
 
 Only after the baseline runs: migrate the old port's player-facing changes — Vita input mapping
@@ -146,3 +147,47 @@ texture re-encoding, HEVAG audio) should not be needed; drop what Radical makes 
 2. Reset `ms-vita` to the port-template skeleton on `radical/initial-port`.
 3. Initialize the game pack, generate the 2018.4.30f1 schema, and run the first PC build + icall
    audit. This answers the biggest unknown (2018.4 direct-Mono support).
+
+## Progress log
+
+### 2026-12-29 — Phase 1 PC rendering milestone
+
+PC (Linux x64, DXVK-native) package boots headless and **renders the game**: the `MainScene`
+mountain terrain and sprites draw to both camera render targets and the back buffer
+(`RADICAL_RENDER_SHOT`, commitment `08b1d1a` plus the engine fixes below). Steam and Rewired are
+stubbed at the port level; the build reaches the title flow (`MainMenu` loaded additively) with no
+fatal script exceptions.
+
+Engine gaps found and fixed in Radical (Unity 2018.4 data differs from the 2019.3+ layouts the
+bindings were written against). These are generic, version-guarded engine changes on branch
+`render/unity-2018-shaders`:
+
+- **Shader programs:** 2018 stores a flat `m_SubPrograms` list (each entry with `m_KeywordIndices`)
+  instead of nested `m_PlayerSubPrograms` tiers, so no D3D11 variant was built and every shader
+  loaded with "nothing drawable".
+- **Shader blob entries:** the decompressed entry table is `{offset, length}` pairs with no segment
+  index (8 bytes, not 12), so DXBC entries never resolved.
+- **Shader parameters:** each `SerializedSubProgram` carries its parameter metadata
+  (`m_ConstantBuffers`/`m_VectorParams`/`m_TextureParams`/`m_Samplers`); there is no
+  `m_ParameterBlobIndices`/`m_CommonParameters`, so constant buffers and textures were empty (every
+  draw was black).
+- **RenderTexture format:** before 2019.3 `m_ColorFormat` is a `RenderTextureFormat` (ARGB32 = 0),
+  not a `GraphicsFormat`; reading it directly made every camera target colour-less.
+- **Legacy Mesh icalls:** the Unity 2018 `Mesh::SetArrayForChannelImpl`/`SetIndicesImpl`/
+  `HasChannel`/`GetAllocArrayFromChannelImpl`/`RecalculateNormalsImpl` signatures differ from the
+  newer entry points. tk2d builds its meshes at runtime through them, so they were empty and the
+  title menu drew nothing.
+
+Also fixed in Radical's tooling: `tools/coverage/common.py` now resolves `GameAssembly.so` on POSIX
+hosts (branch `tools/verified-assembly-platform`).
+
+Remaining known gaps (next):
+
+- The title flow reaches a black screen with UI transition markers after the menu opening
+  animation; the menu background renders but the button/text layer is not yet visible. Likely a
+  UI-layer ordering/alpha or `Time`/tween issue to chase with `RADICAL_INPUT_SCRIPT` and
+  `RADICAL_STATE_HASH`.
+- The runtime stubbed icalls are down to six benign ones (`Debug.LogHandler.Internal_Log`,
+  `Event.Internal_Create`, `BoxCollider` getters, `AudioSource.Stop`/`Play(UInt64)`); implement the
+  event/log ones next for menu input feedback.
+
