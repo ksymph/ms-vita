@@ -203,11 +203,27 @@ Two more gaps fixed on the way:
   record, its properties, and a per-frame event queue built from the latched legacy Input state
   (`Input.inputString`, `GetKeyDown`/`GetKeyUp`, modifiers) in `runtime/bindings/event.cpp`.
 
+The dialogue overlap turned out to be stale scene objects, not the panel itself: Unity 2018's
+legacy `SceneManagerAPIInternal.UnloadSceneNameIndexInternal` icall was stubbed, so
+`SceneManager.UnloadScene` reported failure and every intro scene stayed loaded. A stale
+`ProtagonistBig` from an earlier intro drew over the familiar-selection dialog. Implementing the
+legacy icall (same logic as the `_Injected` overload) unloads `MountainPath_Intro` /
+`KeepersStronghold_Intro`; the familiar dialog now renders cleanly
+(`work/verify/shot-4250-rt-SecondCam.png`) and the run ends with only `MainScene` +
+`MountainPath_North1` loaded. The `NarrationBackground` black panel is intentional (fixed 250x50,
+black at 75% alpha).
+
+Also in this pass:
+
+- The Rewired pass now retypes `Rewired.InputManager` to an inert `MonoBehaviour` instead of
+  dropping it, so the scene's InputManager object resolves and the missing-script warning is gone.
+- Custom-projection cameras (tk2dCamera/PixelCamera2D, whose pixel cameras sit off-screen) sort
+  transparent draws by projection-space depth rather than the placeholder transform.
+
 Remaining known gaps (next):
 
-- The intro's first dialogue panel renders as a very large black rectangle behind the text
-  (visible in `work/route/shot-1400-rt-SecondCam.png`); check the dialogue box's sliced-sprite
-  dimensions/anchoring. The panel is gone by frame 1750 and the gameplay scene itself renders.
+- Continue past the familiar selection (`Ok`) and test the first playable area: movement, combat
+  trigger, save/load, and the first transition.
 - The runtime stubbed icalls are down to a handful of benign ones across the title/intro route
   (`DebugLogHandler.Internal_Log`, `BoxCollider` getters, audio pitch/one-shot helpers,
   `GUIUtility.get_systemCopyBuffer`); implement the log ones next for script diagnostics.

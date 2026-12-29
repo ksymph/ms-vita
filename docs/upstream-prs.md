@@ -147,6 +147,48 @@ filled it.
 
 ---
 
+## 5. `scene: implement Unity 2018's legacy UnloadSceneNameIndexInternal icall`
+
+- **Branch:** `scene/unload-legacy-icall`
+- **Commit:** `6a85ebb`
+- **Files:** `runtime/bindings/resources.cpp` (+16)
+- **Status:** ready, small.
+
+**Problem.** Unity 2018/2019's `SceneManagerAPIInternal.UnloadSceneNameIndexInternal` takes a
+managed string, unlike the newer `_Injected` overload. It was left to the logging stub, so
+`SceneManager.UnloadScene` always reported failure and scenes stayed loaded. Monster Sanctuary's
+intro scenes accumulated (`MountainPath_Intro`, `KeepersStronghold_Intro`), and a stale
+`ProtagonistBig` from an earlier intro drew over the familiar-selection dialogue.
+
+**Fix.** Implement the legacy signature with the same logic as the `_Injected` overload
+(immediate `unload_scene_runtime` or `queue_unload_scene_async`, with `out_success`).
+
+**Testing.** The intro run now logs `UnloadScene(3 'MainMenu')`, `UnloadScene(4
+'MountainPath_Intro')`, `UnloadScene(5 'KeepersStronghold_Intro')`; the familiar dialog is clean
+and the run ends with only `MainScene` + `MountainPath_North1` loaded.
+
+---
+
+## 6. `render: sort custom-projection cameras by projection-space depth`
+
+- **Branch:** `render/custom-projection-sort`
+- **Commit:** `265e2b7`
+- **Files:** `runtime/render/scene_collect.cpp` (+9)
+- **Status:** works for tk2dCamera/PixelCamera2D; needs broader testing.
+
+**Problem.** `SceneCull::distance_of()` used the camera transform's position/forward. tk2dCamera
+and PixelCamera2D set a custom projection and move their pixel cameras off-screen (`SecondCam` at
+-99999,-99999), so the transform-based distance is meaningless for transparent sorting.
+
+**Fix.** When the camera has a custom projection or world-to-camera matrix, compute depth from the
+projection-space z (`vp_mat` row 2 / w); keep the transform path for ordinary cameras.
+
+**Testing.** Monster Sanctuary's menu, intro and familiar-selection screens still render in order;
+the change was made while chasing the dialogue overlap, which the scene-unload fix actually
+resolved. Reviewers should check a title that uses custom camera matrices and transparent sprites.
+
+---
+
 ## Cross-cutting notes
 
 - Base all upstream branches on current `origin/main` (`884d2bb`) before opening PRs.

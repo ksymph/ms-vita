@@ -50,10 +50,10 @@ static class RewiredIntegration
         return false;
     }
 
-    static void RetypeStandaloneInputModule(TypeDefinition type, ModuleDefinition module, TypeReference standalone,
-                                            List<string> log)
+    static void RetypeEmptyBehaviour(TypeDefinition type, ModuleDefinition module, TypeReference baseType,
+                                     List<string> log)
     {
-        type.BaseType = standalone;
+        type.BaseType = baseType;
         type.Interfaces.Clear();
         type.Fields.Clear();
         type.Properties.Clear();
@@ -65,16 +65,16 @@ static class RewiredIntegration
                                         MethodAttributes.Public | MethodAttributes.HideBySig |
                                             MethodAttributes.SpecialName | MethodAttributes.RTSpecialName,
                                         module.TypeSystem.Void);
-        var baseCtor = new MethodReference(".ctor", module.TypeSystem.Void, standalone) { HasThis = true };
+        var baseCtor = new MethodReference(".ctor", module.TypeSystem.Void, baseType) { HasThis = true };
         ctor.Body.Instructions.Add(Instruction.Create(OpCodes.Ldarg_0));
         ctor.Body.Instructions.Add(Instruction.Create(OpCodes.Call, baseCtor));
         ctor.Body.Instructions.Add(Instruction.Create(OpCodes.Ret));
         type.Methods.Add(ctor);
-        log.Add("retype vendored type " + type.FullName + " -> UnityEngine.EventSystems.StandaloneInputModule");
+        log.Add("retype vendored type " + type.FullName + " -> " + baseType.FullName);
     }
 
     static int Drop(IList<TypeDefinition> types, ModuleDefinition module, TypeReference standalone,
-                    List<string> log, List<string> dropped)
+                    TypeReference monoBehaviour, List<string> log, List<string> dropped)
     {
         int n = 0;
         for (int i = types.Count - 1; i >= 0; i--)
@@ -82,7 +82,15 @@ static class RewiredIntegration
             TypeDefinition type = types[i];
             if (type.FullName == "Rewired.Integration.UnityUI.RewiredStandaloneInputModule")
             {
-                RetypeStandaloneInputModule(type, module, standalone, log);
+                RetypeEmptyBehaviour(type, module, standalone, log);
+                n++;
+                continue;
+            }
+            if (type.FullName == "Rewired.InputManager")
+            {
+                // The scene keeps a Rewired InputManager object; the shim owns input, so an inert
+                // MonoBehaviour is enough to resolve its script and avoid a missing-script warning.
+                RetypeEmptyBehaviour(type, module, monoBehaviour, log);
                 n++;
                 continue;
             }
@@ -94,7 +102,7 @@ static class RewiredIntegration
                 n++;
                 continue;
             }
-            n += Drop(type.NestedTypes, module, standalone, log, dropped);
+            n += Drop(type.NestedTypes, module, standalone, monoBehaviour, log, dropped);
         }
         return n;
     }
@@ -152,7 +160,7 @@ static class RewiredIntegration
         }
 
         var dropped = new List<string>();
-        int n = Drop(module.Types, module, standalone, log, dropped);
+        int n = Drop(module.Types, module, standalone, monoBehaviour, log, dropped);
         if (dropped.Count == 0) { errors.Add("rewired-drop: no vendored Rewired types matched"); return n; }
         var gone = new HashSet<string>(dropped);
 
