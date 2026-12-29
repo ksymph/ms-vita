@@ -177,17 +177,26 @@ bindings were written against). These are generic, version-guarded engine change
   `HasChannel`/`GetAllocArrayFromChannelImpl`/`RecalculateNormalsImpl` signatures differ from the
   newer entry points. tk2d builds its meshes at runtime through them, so they were empty and the
   title menu drew nothing.
+- **Legacy Color32 channel dimension:** Unity 2018's `set_colors32`/`GetColors` wrappers pass
+  `InternalVertexChannelType.Color` with `dim=1` (a `Color32` is one element to them), while the
+  native side must expand it to four components. Storing `dim=1` kept only the red channel (and
+  alpha 0), so every runtime-built tk2d mesh — menu panels, text, buttons — multiplied to black.
+  The 2018 bindings now force `dim=4` for the Color channel.
 
 Also fixed in Radical's tooling: `tools/coverage/common.py` now resolves `GameAssembly.so` on POSIX
 hosts (branch `tools/verified-assembly-platform`).
 
-Remaining known gaps (next):
+The title menu now renders and is interactive. A scripted route
+(`RADICAL_INPUT_SCRIPT`, Return as Rewired `Confirm`) drives
+**title → New Game → Select save slot → Choose Character Visuals → Name your character**, with
+screenshots under `work/menu/` and `work/route/`. Remaining known gaps (next):
 
-- The title flow reaches a black screen with UI transition markers after the menu opening
-  animation; the menu background renders but the button/text layer is not yet visible. Likely a
-  UI-layer ordering/alpha or `Time`/tween issue to chase with `RADICAL_INPUT_SCRIPT` and
-  `RADICAL_STATE_HASH`.
-- The runtime stubbed icalls are down to six benign ones (`Debug.LogHandler.Internal_Log`,
-  `Event.Internal_Create`, `BoxCollider` getters, `AudioSource.Stop`/`Play(UInt64)`); implement the
-  event/log ones next for menu input feedback.
+- The character-name screen's `MSInputField`/uGUI text input does not receive scripted
+  `Input.inputString` yet (the on-screen keyboard and the rest of the flow render); check uGUI
+  event-system/input-field focus handling next. Then continue through the intro to the first
+  playable area.
+- The runtime stubbed icalls are down to ten benign ones across the title route
+  (`DebugLogHandler.Internal_Log`, `Event.Internal_Create`, `BoxCollider` getters,
+  `AudioSource.Stop`/`Play(UInt64)`/`set_pitch`/`PlayOneShotHelper`, `AudioClip.get_ambisonic`,
+  `GUIUtility.get_systemCopyBuffer`); implement the event/log ones next for menu input feedback.
 

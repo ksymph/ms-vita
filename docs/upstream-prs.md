@@ -13,7 +13,7 @@ Legend: **status** = ready / needs-cleanup / needs-discussion.
 ## 1. `tools/coverage: resolve GameAssembly.so on POSIX hosts`
 
 - **Branch:** `tools/verified-assembly-platform` (but see note below)
-- **Commit:** `3de3378` (`coverage: resolve GameAssembly.so on POSIX hosts`)
+- **Commit:** `4550b73` (`coverage: resolve GameAssembly.so on POSIX hosts`)
 - **Files:** `tools/coverage/common.py` (+3/-1)
 - **Status:** ready, small, low risk.
 
@@ -29,7 +29,7 @@ so that our port shows a single consistent tree. For upstream, open it as a stan
 
 ```
 git checkout -b coverage-posix-so origin/main
-git cherry-pick 3de3378
+git cherry-pick 4550b73
 ```
 
 **Testing.** `port.py build` + `port.py audit` on Linux x64; Windows path unchanged
@@ -81,8 +81,8 @@ if available.
 ## 3. `bindings: implement Unity 2018 legacy Mesh icalls`
 
 - **Branch:** `render/unity-2018-shaders`
-- **Commit:** `039e4bd` (`bindings: implement Unity 2018's legacy Mesh icalls`)
-- **Files:** `runtime/bindings/mesh.cpp` (+67/-0)
+- **Commit:** `a2d05ae` (`bindings: implement Unity 2018's legacy Mesh icalls`)
+- **Files:** `runtime/bindings/mesh.cpp` (+72/-0)
 - **Status:** works; standalone commit that can be its own PR.
 
 **Problem.** Unity 2018 managed `Mesh` wrappers call icalls that 2019+ split into differently
@@ -100,12 +100,19 @@ title menu drew nothing while static terrain meshes rendered fine).
 existing entry points, translating channel type -> `AttribFormat` and deriving the index format
 from the array element type.
 
-**Subtlety already fixed:** in the 2018 signature, `SetIndicesImpl`'s 4th argument is the element
-**count** (`arraySize`), not an offset into the array. Treating it as an offset (as in the newer
-icall) produced garbage triangle indices and a crash.
+**Subtleties already fixed:**
+- In the 2018 signature, `SetIndicesImpl`'s 4th argument is the element **count** (`arraySize`),
+  not an offset into the array. Treating it as an offset (as in the newer icall) produced garbage
+  triangle indices and a crash.
+- `set_colors32`/`GetColors` pass `InternalVertexChannelType.Color` with `dim=1` (a `Color32` is
+  one element to them), but the native side must expand that to four components. Storing `dim=1`
+  kept only the red channel (alpha 0), so runtime-built tk2d menu panels, text and buttons all
+  multiplied to black. The 2018 bindings force `dim=4` for the Color channel.
 
 **Testing.** MS log shows 19,787 `SetArrayForChannelImpl` and 3,681 `SetIndicesImpl` calls
-implemented; no "failed setting triangles" warnings, no crashes; tk2d meshes render.
+implemented; no "failed setting triangles" warnings, no crashes. The title menu renders fully
+(`work/menu/shot-400-rt-SecondCam.png`) and a scripted route reaches New Game → save slot →
+character visuals → name screen (`work/route/`).
 
 ---
 
