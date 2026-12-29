@@ -1,0 +1,117 @@
+# Upstream PR candidates (Radical)
+
+These are the generic engine/tooling fixes developed while porting Monster Sanctuary
+(Unity 2018.4.30f1, Linux x64). All live on the fork `ksymph/radical`
+(`git@github.com:ksymph/radical.git`), branched from `xob0t/radical` `main`
+(the branches are based on `375e5ad`; upstream has since moved to `884d2bb`,
+whose changes are confined to `dn2cpp` and do not overlap, so a rebase is trivial).
+
+Legend: **status** = ready / needs-cleanup / needs-discussion.
+
+---
+
+## 1. `tools/coverage: resolve GameAssembly.so on POSIX hosts`
+
+- **Branch:** `tools/verified-assembly-platform` (but see note below)
+- **Commit:** `3de3378` (`coverage: resolve GameAssembly.so on POSIX hosts`)
+- **Files:** `tools/coverage/common.py` (+3/-1)
+- **Status:** ready, small, low risk.
+
+**Problem.** `verified_dn2cpp_assembly()` hard-codes `Path(package) / "GameAssembly.dll"`.
+A Linux/macOS host build produces `GameAssembly.so`, so `port.py audit` etc. exit with
+"Run port.py build first" even after a successful build.
+
+**Fix.** Prefer `GameAssembly.so` and fall back to `GameAssembly.dll` (or select by `sys.platform`).
+
+**Cleanup before opening.** The fork branch currently sits on top of the shader + mesh commits
+so that our port shows a single consistent tree. For upstream, open it as a standalone branch off
+`main` containing only the `tools/coverage/common.py` change:
+
+```
+git checkout -b coverage-posix-so origin/main
+git cherry-pick 3de3378
+```
+
+**Testing.** `port.py build` + `port.py audit` on Linux x64; Windows path unchanged
+(falls back to the `.dll`).
+
+---
+
+## 2. `render: load Unity 2018 shaders and RenderTexture formats`
+
+- **Branch:** `render/unity-2018-shaders`
+- **Commit:** `55ecf35` (`render: load Unity 2018 shaders and RenderTextures`)
+- **Files:** `runtime/render/shader.cpp`, `runtime/render/texture.cpp` (+140/-7)
+- **Status:** works for Monster Sanctuary; needs review of version guards and ideally tests.
+
+**Problem.** A Unity 2018.4 game rendered pure black on DXVK. Four serialized-layout
+differences from the 2019.3+ format the loaders target:
+
+1. **Flat subprograms.** `m_SubPrograms` on each shader stage is a flat list (one tier, each entry
+   with `m_KeywordIndices`) instead of nested `m_PlayerSubPrograms` tiers. `read_stage()` iterated
+   tiers, found none, and every shader loaded with "nothing drawable".
+2. **8-byte blob entries.** The decompressed entry table is `{offset, length}` pairs with no
+   segment index, whereas `ShaderBlob::ensure_entries()` assumed `{offset, length, segment}` (12
+   bytes). DXBC entries never resolved.
+3. **Per-subprogram parameters.** Each `SerializedSubProgram` carries
+   `m_ConstantBuffers`/`m_VectorParams`/`m_TextureParams`/`m_Samplers` (incl. `m_StructParams`,
+   matrices, arrays); there is no `m_ParameterBlobIndices` / `m_CommonParameters`. Constant
+   buffers and textures were empty, so every draw was black.
+4. **Legacy RenderTexture format.** Before 2019.3 `RenderTexture.m_ColorFormat` is a
+   `RenderTextureFormat` (ARGB32 = 0), not a `GraphicsFormat`. Reading it as a GraphicsFormat made
+   camera targets colour-less (`None`). Convert via `from_render_texture_format()` when
+   `m_GraphicsFormat` is absent.
+
+**Review notes / open questions.**
+- Guards currently key off serialized field presence (`m_PlayerSubPrograms`, `offsets.size()` >
+  0, `m_GraphicsFormat` absent) — verify these match Unity 2018/2019 split and that existing
+  2019.3+/2020+ games take the old paths unchanged.
+- Parameter parsing duplicates parts of the existing blob-based path; consider factoring shared
+  `CBLayout`/`CBParam` construction if reviewers prefer.
+- No new tests yet; upstream may want a tiny serialized-shader fixture or unit test.
+
+**Testing.** Monster Sanctuary `MainScene` + `MainMenu`: all game shaders
+(`16bitMonsters/BlendVertexColor`, `AdditiveVertexColor`, `tk2d/BlendVertexColor`, `UI/Default`)
+load with D3D11 programs; terrain, sprites and camera RenderTargets render correctly under
+DXVK-native (screenshots in `work/probe/` and `work/menu/`). Regression-check another 2019+ title
+if available.
+
+---
+
+## 3. `bindings: implement Unity 2018 legacy Mesh icalls`
+
+- **Branch:** `render/unity-2018-shaders`
+- **Commit:** `039e4bd` (`bindings: implement Unity 2018's legacy Mesh icalls`)
+- **Files:** `runtime/bindings/mesh.cpp` (+67/-0)
+- **Status:** works; standalone commit that can be its own PR.
+
+**Problem.** Unity 2018 managed `Mesh` wrappers call icalls that 2019+ split into differently
+named ones:
+- `SetArrayForChannelImpl(VertexAttribute, InternalVertexChannelType, ...)` — channel type
+  (`Float` = 0, `Color` = 2) instead of `VertexAttributeFormat`; the managed wrapper infers format
+  from the array element type (`Color32[]` -> UNorm8, `Color[]` -> Float32).
+- `HasChannel(VertexAttribute)`, `GetAllocArrayFromChannelImpl(...)`.
+- `RecalculateNormalsImpl()`.
+
+All were stubbed, so `tk2dSprite`/`tk2dTextMesh` runtime-built meshes had no vertices/indices (the
+title menu drew nothing while static terrain meshes rendered fine).
+
+**Fix.** Implement the 2018 signatures (`RADICAL_DIRECT_CALL1`/`RADICAL_ICALL`) and forward to the
+existing entry points, translating channel type -> `AttribFormat` and deriving the index format
+from the array element type.
+
+**Subtlety already fixed:** in the 2018 signature, `SetIndicesImpl`'s 4th argument is the element
+**count** (`arraySize`), not an offset into the array. Treating it as an offset (as in the newer
+icall) produced garbage triangle indices and a crash.
+
+**Testing.** MS log shows 19,787 `SetArrayForChannelImpl` and 3,681 `SetIndicesImpl` calls
+implemented; no "failed setting triangles" warnings, no crashes; tk2d meshes render.
+
+---
+
+## Cross-cutting notes
+
+- Base all upstream branches on current `origin/main` (`884d2bb`) before opening PRs.
+- Each PR should include the relevant line(s) in `docs/` if upstream expects docs/changelog entries.
+- Monster Sanctuary itself is port-level (`ms-vita`), not part of these PRs except as a
+  reproduction case.
