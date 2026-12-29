@@ -116,6 +116,37 @@ character visuals → name screen (`work/route/`).
 
 ---
 
+## 4. `input: implement the IMGUI Event queue from the legacy input state`
+
+- **Branch:** `input/imgui-events`
+- **Commit:** `9846102` (`input: implement the IMGUI Event queue from the legacy input state`)
+- **Files:** `runtime/bindings/event.cpp` (new), `runtime/input/input.{h,cpp}`, `runtime/input/input.cmake`
+- **Status:** works for uGUI `InputField`; needs review of event ordering and IMGUI coverage.
+
+**Problem.** `UnityEngine.Event`'s icalls were stubs: `Internal_Create` handed the managed `Event`
+a placeholder, `PopEvent` always returned false, and every property read zero. A focused uGUI
+`InputField` could call `OnUpdateSelected` but never saw a key, so text entry was dead.
+
+**Fix.** Add a native Event record plus the create/destroy/copy and property icalls, and a
+per-frame queue built from Radical's latched legacy input: this frame's `Input.inputString`
+characters, `GetKeyDown`/`GetKeyUp` keys, and held modifiers. `Event.PopEvent` drains the queue, so
+`InputField.KeyPressed` sees characters and control keys exactly as if a window message pump had
+filled it.
+
+**Review notes.**
+- The queue is synthesized from input state, not a real OS message queue; event order within a
+  frame is approximate (characters first, then key downs/ups). Fine for text fields, but IMGUI
+  editors that depend on exact interleaving would need device-order tracking.
+- `GetEventCount` reports the synthetic queue. `Internal_SetNativeEvent`/`Internal_Use` are no-ops.
+- Add an input test that drives `Event.PopEvent` through the script (`text` + `tap`) before opening
+  the PR.
+
+**Testing.** Monster Sanctuary's character-name screen: Tab enters direct keyboard mode, scripted
+`text "Vita"` + Return produce the "Name Vita?" dialog, and the route loads `MountainPath_Intro`
+(see `docs/routes/title-to-intro.txt`, screenshots in `work/route/`).
+
+---
+
 ## Cross-cutting notes
 
 - Base all upstream branches on current `origin/main` (`884d2bb`) before opening PRs.

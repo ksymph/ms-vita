@@ -3,6 +3,11 @@
 // The pack replaces Rewired_Core with a small compatibility shim; the vendored integration
 // overrides Rewired_Core virtuals and implements its interfaces, so it is dropped entirely.
 // The shim owns input and nothing in the scenes activates a vendored Rewired component.
+//
+// One vendored type is kept: RewiredStandaloneInputModule is the scene EventSystem's input
+// module. Dropping it leaves the EventSystem with no module, so uGUI selection/focus and
+// InputField keyboard input stop working (the character-name screen). Retype it to Unity's
+// StandaloneInputModule, which drives uGUI from the legacy Input API the shim already feeds.
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -45,12 +50,42 @@ static class RewiredIntegration
         return false;
     }
 
-    static int Drop(IList<TypeDefinition> types, List<string> log, List<string> dropped)
+    static void RetypeStandaloneInputModule(TypeDefinition type, ModuleDefinition module, TypeReference standalone,
+                                            List<string> log)
+    {
+        type.BaseType = standalone;
+        type.Interfaces.Clear();
+        type.Fields.Clear();
+        type.Properties.Clear();
+        type.Events.Clear();
+        type.NestedTypes.Clear();
+        type.Methods.Clear();
+
+        var ctor = new MethodDefinition(".ctor",
+                                        MethodAttributes.Public | MethodAttributes.HideBySig |
+                                            MethodAttributes.SpecialName | MethodAttributes.RTSpecialName,
+                                        module.TypeSystem.Void);
+        var baseCtor = new MethodReference(".ctor", module.TypeSystem.Void, standalone) { HasThis = true };
+        ctor.Body.Instructions.Add(Instruction.Create(OpCodes.Ldarg_0));
+        ctor.Body.Instructions.Add(Instruction.Create(OpCodes.Call, baseCtor));
+        ctor.Body.Instructions.Add(Instruction.Create(OpCodes.Ret));
+        type.Methods.Add(ctor);
+        log.Add("retype vendored type " + type.FullName + " -> UnityEngine.EventSystems.StandaloneInputModule");
+    }
+
+    static int Drop(IList<TypeDefinition> types, ModuleDefinition module, TypeReference standalone,
+                    List<string> log, List<string> dropped)
     {
         int n = 0;
         for (int i = types.Count - 1; i >= 0; i--)
         {
             TypeDefinition type = types[i];
+            if (type.FullName == "Rewired.Integration.UnityUI.RewiredStandaloneInputModule")
+            {
+                RetypeStandaloneInputModule(type, module, standalone, log);
+                n++;
+                continue;
+            }
             if (IsDropped(type.FullName))
             {
                 types.RemoveAt(i);
@@ -59,7 +94,7 @@ static class RewiredIntegration
                 n++;
                 continue;
             }
-            n += Drop(type.NestedTypes, log, dropped);
+            n += Drop(type.NestedTypes, module, standalone, log, dropped);
         }
         return n;
     }
@@ -107,8 +142,17 @@ static class RewiredIntegration
         field.FieldType = monoBehaviour;
         log.Add("retype GameController::InputManager -> UnityEngine.MonoBehaviour");
 
+        TypeReference standalone = module.GetTypeReferences()
+            .FirstOrDefault(t => t.FullName == "UnityEngine.EventSystems.StandaloneInputModule");
+        if (standalone == null)
+        {
+            AssemblyNameReference ui = module.AssemblyReferences.FirstOrDefault(a => a.Name == "UnityEngine.UI");
+            if (ui == null) { errors.Add("rewired-drop: no UnityEngine.UI reference for StandaloneInputModule"); return 0; }
+            standalone = new TypeReference("UnityEngine.EventSystems", "StandaloneInputModule", module, ui);
+        }
+
         var dropped = new List<string>();
-        int n = Drop(module.Types, log, dropped);
+        int n = Drop(module.Types, module, standalone, log, dropped);
         if (dropped.Count == 0) { errors.Add("rewired-drop: no vendored Rewired types matched"); return n; }
         var gone = new HashSet<string>(dropped);
 

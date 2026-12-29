@@ -54,6 +54,9 @@ namespace Rewired
             {
                 { "Confirm", new[] { KeyCode.Return, KeyCode.KeypadEnter, KeyCode.Space } },
                 { "Cancel", new[] { KeyCode.Escape, KeyCode.Backspace } },
+                // The Text Input row is hidden in the pad map, but the PC build still toggles
+                // direct keyboard entry for the name screen; Tab is the conventional hint key.
+                { "ToggleDirectKeyboardInput", new[] { KeyCode.Tab } },
             };
 
         // Axes that belong to a stick. Axis6/Axis7 are the D-pad hat and Axis3 is the trigger

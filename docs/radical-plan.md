@@ -187,16 +187,28 @@ Also fixed in Radical's tooling: `tools/coverage/common.py` now resolves `GameAs
 hosts (branch `tools/verified-assembly-platform`).
 
 The title menu now renders and is interactive. A scripted route
-(`RADICAL_INPUT_SCRIPT`, Return as Rewired `Confirm`) drives
-**title → New Game → Select save slot → Choose Character Visuals → Name your character**, with
-screenshots under `work/menu/` and `work/route/`. Remaining known gaps (next):
+(`docs/routes/title-to-intro.txt`, Return as Rewired `Confirm`) drives
+**title → New Game → Select save slot → Choose Character Visuals → Name your character →
+MountainPath_Intro**, with screenshots under `work/menu/` and `work/route/`.
 
-- The character-name screen's `MSInputField`/uGUI text input does not receive scripted
-  `Input.inputString` yet (the on-screen keyboard and the rest of the flow render); check uGUI
-  event-system/input-field focus handling next. Then continue through the intro to the first
-  playable area.
-- The runtime stubbed icalls are down to ten benign ones across the title route
-  (`DebugLogHandler.Internal_Log`, `Event.Internal_Create`, `BoxCollider` getters,
-  `AudioSource.Stop`/`Play(UInt64)`/`set_pitch`/`PlayOneShotHelper`, `AudioClip.get_ambisonic`,
-  `GUIUtility.get_systemCopyBuffer`); implement the event/log ones next for menu input feedback.
+Two more gaps fixed on the way:
+
+- **uGUI input module:** the port's Rewired pass dropped the vendored
+  `RewiredStandaloneInputModule`, leaving the scene `EventSystem` with no input module. The pass
+  now retypes that class to `UnityEngine.EventSystems.StandaloneInputModule` instead of dropping
+  it. The Rewired shim also maps `ToggleDirectKeyboardInput` to Tab so the name screen can leave
+  its on-screen-keyboard mode.
+- **IMGUI Event queue:** `UnityEngine.Event`'s icalls were stubs, so a focused `InputField` never
+  received characters (`Event.PopEvent` returned false). Radical now implements the native Event
+  record, its properties, and a per-frame event queue built from the latched legacy Input state
+  (`Input.inputString`, `GetKeyDown`/`GetKeyUp`, modifiers) in `runtime/bindings/event.cpp`.
+
+Remaining known gaps (next):
+
+- The intro's first dialogue panel renders as a very large black rectangle behind the text
+  (visible in `work/route/shot-1400-rt-SecondCam.png`); check the dialogue box's sliced-sprite
+  dimensions/anchoring. The panel is gone by frame 1750 and the gameplay scene itself renders.
+- The runtime stubbed icalls are down to a handful of benign ones across the title/intro route
+  (`DebugLogHandler.Internal_Log`, `BoxCollider` getters, audio pitch/one-shot helpers,
+  `GUIUtility.get_systemCopyBuffer`); implement the log ones next for script diagnostics.
 

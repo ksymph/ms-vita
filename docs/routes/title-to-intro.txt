@@ -1,0 +1,16 @@
+# Title -> New Game -> save slot -> character visuals -> name -> MountainPath_Intro.
+# Run with RADICAL_INPUT_SCRIPT=<this file>; Return is Rewired Confirm.
+# The name screen starts in on-screen-keyboard mode; Tab toggles direct keyboard entry
+# (port shim binding for ToggleDirectKeyboardInput), then "text" feeds Input.inputString.
+
+frame 200 tap Return 3
+frame 320 tap Return 3
+frame 450 tap Return 3
+
+# Name screen: Tab toggles direct keyboard entry, then type and confirm.
+frame 850 tap Tab 3
+frame 950 text "Vita"
+frame 1050 tap Return 3
+
+# "Name Vita?" confirm dialog.
+frame 1150 tap Return 3
