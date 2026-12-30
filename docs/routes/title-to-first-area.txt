@@ -10,8 +10,11 @@
 #   button 7 = Start (Menu). Release the held axis before the tutorial or the
 #   player walks back into TransitionRight and the tutorial loop re-fires.
 #
-# Known stop: the map transition's autosave fails inside BinaryFormatter
-# (see docs/radical-plan.md, "Save/load blocker"), which returns to the title.
+# The TransitionRight autosave now succeeds (see docs/radical-plan.md,
+# "Save/load verified"), so the run enters MountainPath_North2. The later
+# Return taps were written for the old save-failure popup; on North2 they
+# advance its first Blob encounter. See docs/routes/save-quit-continue.txt
+# for the fresh-process Continue / Save & Quit round-trip.
 
 frame -1 connect joystick1 "Pad"
 frame 200 tap Return 3

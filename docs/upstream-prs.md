@@ -212,6 +212,52 @@ Object)` was the second-most-called stub (446 calls, all dropped).
 
 ---
 
+## 8. `runtime: support BinaryFormatter surrogates and ISerializable in NRBF`
+
+- **Branch:** `runtime/nrbf-surrogates`
+- **Commit:** `ea57bd4`
+- **Files:** `runtime/dn2cpp/dn2cpp_nrbf.cpp` (+765/−62), `runtime/dn2cpp/dn2cpp_radical.h` (+4),
+  `tools/dn2cpp-radical/RadicalCallIntrinsics.cs` (+2/−2),
+  `tools/dn2cpp-radical/EngineCalledMethods.cs` (+8),
+  `tools/dn2cpp-radical/RadicalBackend.cs` (+26),
+  `tests/dn2cpp/bridge_thread_test.cpp` (+2), `tests/dn2cpp/invoke_valuetype_test.cpp` (+2)
+- **Status:** larger PR, works end-to-end for Monster Sanctuary; may be worth splitting surrogates
+  from ISerializable if reviewers prefer.
+
+**Problem.** Radical's clean-room MS-NRBF runtime intercepts
+`BinaryFormatter.Serialize`/`Deserialize` without the formatter instance, so any binary save that
+relies on `SurrogateSelector`/`ISerializationSurrogate` fails with "Type '...' is not marked as
+serializable". Monster Sanctuary registers Vector2/Vector3 surrogates and a
+`ReferenceableSerializationSurrogate` that writes only an object ID. After that, its save graph
+also contains `Dictionary<string,int>` (`ISerializable`) and runtime-minted
+`EqualityComparer<T>.Default` singletons, both of which the field-only writer rejected.
+
+**Fix.**
+
+- Add `dn2cpp_radical_bf_serialize_ex` / `_deserialize_ex` carrying the formatter; keep the old
+  two-argument entry points as wrappers. Read `_surrogates`/`_context`, call the managed
+  `SurrogateSelector.GetSurrogate`, and drive managed `SerializationInfo`/`FormatterConverter`
+  through `GetObjectData` on write and `SetObjectData` on read (honouring the returned object).
+- Implement `ISerializable` for reference types (`GetObjectData`, the
+  `(SerializationInfo, StreamingContext)` constructor, `IDeserializationCallback.
+  OnDeserialization`). Info-bearing objects are constructed after all records are parsed so
+  forward references inside dictionary/comparer members resolve.
+- Round-trip zero-field BCL reference types and recover `DefaultEqualityComparer<T>` singletons
+  from the generic interface type on read.
+- Root the BCL entry points (`SurrogateSelector.GetSurrogate`, `FormatterConverter..ctor`,
+  `SerializationInfo..ctor/AddValue/GetValue`, and BCL `ISerializable`/`IDeserializationCallback`
+  implementations present in the image) from the Radical backend.
+
+**Testing.** Monster Sanctuary 2.2.2.1: title→first-map route's transition autosave and immediate
+reload now succeed; independent `tools/coverage/nrbf.py` parsing shows the standard NRBF shape
+(surrogate Vector3 records, `Dictionary<string,int>` with `Version/Comparer/HashSize/
+KeyValuePairs`, `DefaultEqualityComparer<System.String>`). A fresh-process Continue → Save & Quit
+→ Continue cycle preserves scene, gold, party (Blob/Wolf) and four `ProgressionInts` dictionary
+entries. Not exercised: `ISerializable` on value types, converter coercions beyond exact declared
+types, official PC saves with non-default comparers.
+
+---
+
 ## Cross-cutting notes
 
 - Base all upstream branches on current `origin/main` (`884d2bb`) before opening PRs.

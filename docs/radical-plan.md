@@ -248,29 +248,58 @@ Route notes (not engine bugs):
   Eggs tab; Cancel is Escape; the egg flow is Egg → Hatch popup → "Hatched: Blob!" → name keyboard
   (Done) → "Name Blob?" popup. The name keyboard ignores Confirm in direct-input mode.
 
-## Save/load blocker (next)
+## Save/load verified: BinaryFormatter surrogates + ISerializable (2026-12-29)
 
-The first auto-save (`SaveGameManager.SaveGame(true)` on the map transition) fails and returns to
-the title with "Saving failed! There was a corruption with the savegame...":
+The map-transition autosave now succeeds, survives its immediate reload, and reloads in a fresh
+process from Continue. Engine work is Radical branch `runtime/nrbf-surrogates`, commit `ea57bd4`
+(upstream-clean, based on `main`); the port branch carry is `dd2eeec`.
 
-    InitSavegames exception: System.Runtime.Serialization.SerializationException:
-        Type 'UnityEngine.Vector3' is not marked as serializable.
-    ... LoadSaveGame: End of Stream encountered before parsing was completed.
+What the NRBF runtime now implements (`runtime/dn2cpp/dn2cpp_nrbf.cpp` and friends):
 
-The game's `SaveGameManager.CreateBinaryFormatter()` attaches a `SurrogateSelector` with
-`Vector3SerializationSurrogate` / `Vector2SerializationSurrogate` (Vector3/Vector2 are not
-`[Serializable]` in Unity 2018.4's managed CoreModule) and `ReferenceableSerializationSurrogate` /
-`MapDataSerializationSurrogate` for game types (they serialize only an `ID` and resolve through
-`WorldData.GetReferenceable(id)`). Radical's dn2cpp BinaryFormatter is intercepted at the
-`BinaryFormatter.Serialize`/`Deserialize` call sites (`tools/dn2cpp-radical/RadicalCallIntrinsics.cs`)
-and emits `dn2cpp_radical_bf_serialize(stream, graph)` — it ignores the formatter instance and its
-`SurrogateSelector`, and `runtime/dn2cpp/dn2cpp_nrbf.cpp` only does metadata field serialization,
-throwing for types without the Serializable flag.
+- **Surrogates.** `BinaryFormatter.Serialize`/`Deserialize` pass the formatter through the new
+  `dn2cpp_radical_bf_serialize_ex` / `_deserialize_ex` entry points. The runtime reads the
+  formatter's `_surrogates` selector and `_context`, asks the managed
+  `SurrogateSelector.GetSurrogate(type, context, out selector)` for each object type, and uses
+  managed `SerializationInfo`/`FormatterConverter`: `ISerializationSurrogate.GetObjectData` builds
+  the member list on write; `SetObjectData` gets the members on read and its returned object
+  replaces the placeholder (so `ReferenceableSerializationSurrogate` resolves an ID back to the
+  world object, and `Vector3SerializationSurrogate` round-trips the struct).
+- **ISerializable.** Reference types implementing `ISerializable` (Monster Sanctuary's
+  `SaveGameData.ProgressionInts` is `Dictionary<string,int>`) serialise via `GetObjectData` and the
+  standard `(SerializationInfo, StreamingContext)` constructor + `IDeserializationCallback.
+  OnDeserialization`, matching the .NET BinaryFormatter wire shape rather than exposing internal
+  fields. Info-bearing objects are constructed after all records are read, with member slots
+  patched by normal fixups, so forward references inside comparer arrays/dictionaries work.
+- **Fieldless BCL helper types.** `EqualityComparer<T>.Default` is a runtime-minted stateless
+  singleton (`DefaultEqualityComparer<System.String>`); zero-field BCL reference types round-trip,
+  and the default comparer singleton is recovered from the generic interface on read.
+- **Roots.** `EngineCalledMethods.cs` roots `SurrogateSelector.GetSurrogate`,
+  `FormatterConverter..ctor`, and `SerializationInfo..ctor/AddValue/GetValue`;
+  `RadicalBackend.cs` additionally roots BCL `ISerializable.GetObjectData`, serialization
+  constructors, and `IDeserializationCallback.OnDeserialization` for BCL classes in the compiled
+  image. Bridge test failure stubs gained the two `_ex` symbols.
 
-Next: implement `ISerializationSurrogate` support in that NRBF runtime (pass the formatter object
-through the intrinsic; on write call `GetObjectData` into a `SerializationInfo` and write its
-entries under the object's type; on read create the `SerializationInfo`, call `SetObjectData` and
-use its returned object), then re-run to the next map and verify Save & Quit → Continue.
+Evidence:
+
+- `docs/routes/title-to-first-area.txt` through `TransitionRight`: no `InitSavegames exception`
+  after the transition, autosave + immediate `LoadSaveGame` succeed, and the run reaches
+  `MountainPath_North2` (`work/verify/shot-29000-rt-SecondCam.png`). The old route's later
+  `Return` taps now advance the new map's Blob encounter (`shot-29600-rt-SecondCam.png`).
+- Independent `tools/coverage/nrbf.py` parse of the resulting `Savegame1.dat`:
+  `CurrentSceneName = MountainPath_North2`, `PlayerName = Vita`, `Gold = 113`, `ActiveMonster`
+  contains Blob and Wolf, and `ProgressionInts` is a standard ISerializable Dictionary with four
+  `KeyValuePair` entries (`BlueCavePlatform1..3`, `MapRegionsFullyExplored`).
+- `docs/routes/save-quit-continue.txt`: fresh process → title Continue → Load Game slot (three
+  confirms) → `MountainPath_North2`; in-game Menu shows Vita with 113G, Blob Lv1 and Wolf Lv1
+  (`shot-1800-rt-SecondCam.png`), nine Down presses land on **Save & Quit**
+  (`shot-3000-rt-SecondCam.png`); activating it returns to the title at frame 3326
+  (`shot-3800-rt-SecondCam.png`); Continue loads `MountainPath_North2` again at frame 4352
+  (`shot-4500-rt-SecondCam.png`). The re-saved file still contains the four `ProgressionInts`
+  entries after the load → save → load round-trip.
+
+Not exercised yet: `ISerializable` on value types, custom surrogates whose members need
+`IFormatterConverter` numeric/string coercions (exact declared types work), and reading official
+PC saves with non-default dictionary comparers.
 
 The runtime stubbed icalls are down to a handful of benign ones across this route (`BoxCollider`
 getters, audio pitch/one-shot helpers, `GUIUtility.get_systemCopyBuffer`,

@@ -1,0 +1,40 @@
+# Requires a Savegame1.dat produced by docs/routes/title-to-first-area.txt.
+# Fresh process: title Continue -> Load Game slot (three confirms) ->
+# MountainPath_North2 -> in-game Menu (pad Start = joystick1 button 7) ->
+# nine Down presses to Save & Quit -> back to title -> Continue -> Load Game
+# slot again, reaching MountainPath_North2 a second time.
+#
+# Verified: first load at frame 952, Save & Quit returns to MainMenu at
+# frame 3326, second load at frame 4352. In-game Menu shows Vita 113G and
+# Blob + Wolf in the party. Input contract: Return = Confirm, Escape = Cancel,
+# joystick1 axis 1 = Y (down); disabled menu rows still consume a Down.
+
+frame 100 tap Return 3
+frame 500 tap Return 3
+frame 900 tap Return 3
+# Wait for Continue load, open the in-game menu.
+frame 1300 button joystick1 7 down
+frame 1303 button joystick1 7 up
+# Walk down to Save & Quit.
+frame 2000 axis joystick1 1 1.0
+frame 2004 axis joystick1 1 0.0
+frame 2100 axis joystick1 1 1.0
+frame 2104 axis joystick1 1 0.0
+frame 2200 axis joystick1 1 1.0
+frame 2204 axis joystick1 1 0.0
+frame 2300 axis joystick1 1 1.0
+frame 2304 axis joystick1 1 0.0
+frame 2400 axis joystick1 1 1.0
+frame 2404 axis joystick1 1 0.0
+frame 2500 axis joystick1 1 1.0
+frame 2504 axis joystick1 1 0.0
+frame 2600 axis joystick1 1 1.0
+frame 2604 axis joystick1 1 0.0
+frame 2700 axis joystick1 1 1.0
+frame 2704 axis joystick1 1 0.0
+frame 2800 axis joystick1 1 1.0
+frame 2804 axis joystick1 1 0.0
+# Activate Save & Quit, then Continue -> Load Game slot from the title.
+frame 3300 tap Return 3
+frame 3900 tap Return 3
+frame 4300 tap Return 3
