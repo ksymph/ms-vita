@@ -1,0 +1,19 @@
+// tk2d/BlendVertexColor fragment program.
+//
+// The recovered PC math (see assets/shaders/tk2d_BlendVertexColor.shader):
+//     c   = tex * vertex * _Color
+//     out = (c.rgb * c.a, c.a)
+//
+// No 2x transfer and no 0.5/highlight curve here: the 2x is specific to 16bitMonsters. Blend
+// state is One OneMinusSrcAlpha, so the fragment premultiplies by its own alpha.
+uniform sampler2D _MainTex;
+#ifdef HAS__Color
+uniform float4 _Color;
+#else
+#define _Color float4(1.0, 1.0, 1.0, 1.0)
+#endif
+
+half4 main(half4 color : COLOR0, float2 texcoord : TEXCOORD0) : COLOR {
+    half4 c = (half4)tex2D(_MainTex, texcoord) * color * (half4)_Color;
+    return half4(c.rgb * c.a, c.a);
+}

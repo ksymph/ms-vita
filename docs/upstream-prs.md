@@ -258,6 +258,33 @@ types, official PC saves with non-default comparers.
 
 ---
 
+## 9. `build: add --dn2cpp-bcl to transpile against a target framework's CoreLib`
+
+- **Branch:** `tools/dn2cpp-target-bcl`
+- **Commit:** `669f33e`
+- **Files:** `tools/recovered/build.py` (+21/−2)
+- **Status:** ready, small, generic tooling.
+
+**Problem.** Building `--arch armv7` on a Linux host links nothing: `--auto-ref` adds the host
+(POSIX) `System.Private.CoreLib`, so the generated C++ calls `SystemNative_*`/`CryptoNative_*`
+P/Invokes. The Vita runtime (`runtime/dn2cpp/dn2cpp_win32_vita_shim.cpp`) implements the Windows
+CoreLib P/Invokes instead, so every `SystemNative_*`/`CryptoNative_*` is undefined
+(`SystemNative_SetErrNo`, `CryptoNative_EvpSha256`, …). The documented flow assumes the transpile
+runs on Windows.
+
+**Fix.** Add `--dn2cpp-bcl DIR`: load `DIR/System.Private.CoreLib.dll` as an explicit reference
+(which wins over `--auto-ref` in `AssemblyLoadSet.Resolve`) and let the transpiler pull the
+reference closure from that directory; `--fx-version` still names the host runtime. Point it at a
+Windows .NET 11 runtime pack (e.g. `Microsoft.NETCore.App.Runtime.win-x64`'s
+`runtimes/win-x64/lib/net11.0`) and the generated C++ has 0 `SystemNative_*` references and uses
+`CreateFileW`/`ReadFile`, which the Vita shim provides.
+
+**Testing.** Monster Sanctuary 2.2.2.1 `--arch armv7` package on Linux x64: before, link failed
+with ~100 undefined `SystemNative_*`/`CryptoNative_*`; after, the VPK links, boots in Vita3K 0.2.1
+to the title screen (`MainScene`), and runs 300 frames to `RESULT exit 0`.
+
+---
+
 ## Cross-cutting notes
 
 - Base all upstream branches on current `origin/main` (`884d2bb`) before opening PRs.

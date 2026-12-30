@@ -1,0 +1,9 @@
+# Monster Sanctuary's three game-specific shaders (docs/vita-shaders.md). Everything else the
+# game draws is a Unity built-in covered by runtime/render/builtin_cg.cpp.
+#
+# 16bitMonsters/{Blend,Additive}VertexColor share the fragment; only their blend state differs,
+# and that comes from the game's shader data.
+radical-cg-programs 1
+program	16bitMonsters/BlendVertexColor	0	-	sprite.vert.cg	16bit.frag.cg
+program	16bitMonsters/AdditiveVertexColor	0	-	sprite.vert.cg	16bit.frag.cg
+program	tk2d/BlendVertexColor	0	-	sprite.vert.cg	tk2d-blend.frag.cg

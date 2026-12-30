@@ -138,7 +138,8 @@
     "title_id": "MSVT00001",
     "title": "monster-sanctuary",
     "data": "ux0:radical-data/MSVT00001/Data",
-    "platform": "WindowsPlayer"
+    "platform": "WindowsPlayer",
+    "cg_programs": "cg/cg-programs.txt"
   },
   "pass_sources": [
     "passes/*.cs"

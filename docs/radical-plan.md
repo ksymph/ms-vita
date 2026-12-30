@@ -305,3 +305,55 @@ The runtime stubbed icalls are down to a handful of benign ones across this rout
 getters, audio pitch/one-shot helpers, `GUIUtility.get_systemCopyBuffer`,
 `Physics2D.defaultPhysicsScene`); `DebugLogHandler.Internal_Log` is now implemented.
 
+## Vita bring-up (2026-12-30)
+
+The pack already carries the `vita` section (`MSVT00001`, `ux0:radical-data/MSVT00001/Data`,
+`WindowsPlayer`). Work so far:
+
+- **armv7 package** builds locally with
+  `build.py --pack recovered --work work --arch armv7 --backend dn2cpp recover repair link il2cpp package`
+  (~37 s). The static audit (`audit_icalls.py --cpp-dir work/recovered/armv7-release-dn2cpp/il2cpp/cpp
+  --no-physics3d --no-navmesh`) reports **0 Class 1 (Vita-only parity) gaps**; the 21 Class 2
+  signature mismatches and 94 Class 3 stubs are identical on PC (pre-existing, mostly
+  UnityWebRequest/ParticleSystem/TextMesh/PhysicsScene entries).
+- **Cg** for the three game-specific shaders (`16bitMonsters/BlendVertexColor`,
+  `16bitMonsters/AdditiveVertexColor`, `tk2d/BlendVertexColor`) now lives in `recovered/cg/`
+  (`sprite.vert.cg`, `16bit.frag.cg`, `tk2d-blend.frag.cg`, `cg-programs.txt`), reproducing the
+  recovered PC math with a guarded `_Color` fade. `vita.cg_programs` points at the manifest and
+  the package embeds `cg/`; everything else the game draws is a built-in program.
+- **Local VPK build**: configured against the installed vitasdk (GCC 15.2) and `work/dn2cpp`
+  (`RADICAL_VITA_LTO=OFF` for the first build). The `vita_host` Docker image is only needed to run
+  in Vita3K, not to compile/link the VPK.
+- **Linux-host transpile fix (`--dn2cpp-bcl`)**: on a Linux host, `--auto-ref` transpiles against
+  the POSIX .NET CoreLib and emits `SystemNative_*`/`CryptoNative_*` P/Invokes, but the Vita
+  runtime implements the Windows CoreLib P/Invokes (`dn2cpp_win32_vita_shim.cpp`), so the link
+  fails. Radical's `build.py` now accepts `--dn2cpp-bcl DIR` naming a target framework directory
+  (a Windows .NET 11 runtime pack); the transpile then emits `CreateFileW`/`ReadFile` etc. The
+  generated cpp has 0 `SystemNative_*` references. This is generic tooling, not a game hack.
+- **Local environment notes** (not repo changes): `/home/ksymph/vitasdk` needed `dlfcn.h` copied
+  from `/usr/local/vitasdk` (which in turn lacks `SceNpCommunicationSignature`); the Windows
+  runtime pack is under `work/dotnet-win/` (gitignored).
+
+- **First Vita3K boot (local Vita3K 0.2.1, real display)**: the VPK installs and boots to
+  `MainMenu` → `MainScene`; the title screen renders and is interactive (observed on the
+  display). The game's Cg (and the built-ins it uses) compile with `libshacccg.suprx`, and 300
+  frames ran to completion (`RESULT exit 0`). Steady-state frame ~16–17 ms in Vita3K; C heap
+  ~31 MiB used / 60 MiB peak, CDRAM 38.5 MiB, GC heap 50 MiB, kernel free user 268 MiB.
+
+Findings from the boot:
+
+- **Memory**: with scene-texture prewarm and audio preload/decompress on, `MainScene` load
+  reached 282 MiB C heap and hit `std::bad_alloc` in frame 1. `RADICAL_SCENE_PREWARM=0`,
+  `RADICAL_AUDIO_PRELOAD=0`, `RADICAL_AUDIO_KEEP_COMPRESSED=1` drop the peak to 60 MiB. (Same
+  trap the old port recorded: preloaded decoded audio.) The reachable `vita.env` defaults and/or
+  a texture pack are the next step for a player-facing build.
+- **Vita3K readback**: `RADICAL_RENDER_SHOT` returns all-zero pixels on this machine, and
+  Radical's own engine probe fails 13 of its readback/clear/stencil/shadow/paletted checks
+  identically under Vulkan and OpenGL, lavapipe and the Intel GPU, offscreen and on the display.
+  So visual verification here needs the display (or a fixed emulator) rather than screenshots.
+- `Particles/Standard Unlit` pass 2 has no Cg program (logs "draws nothing"); the game's
+  materials may not use it in practice, but it is the one unbuilt-in pass seen at boot.
+
+Next: run the title → New Game route on the display and compare against the PC captures; carry
+the memory settings into `vita.env`; add a proper texture budget if needed.
+

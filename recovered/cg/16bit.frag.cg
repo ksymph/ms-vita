@@ -1,0 +1,30 @@
+// 16bitMonsters/BlendVertexColor and 16bitMonsters/AdditiveVertexColor fragment program.
+//
+// The recovered PC math (see assets/shaders/16bitMonsters_*.shader):
+//     base      = 2 * min(vertex.rgb, 0.5) * tex.rgb
+//     highlight = 2 * max(vertex.rgb - 0.5, 0)
+//     rgb       = base + highlight * (1 - base)
+//     alpha     = tex.a * vertex.a
+//     out       = (rgb * alpha, alpha)
+//
+// The max/min pair is the hover pulse: values at or below 0.5 are a normal 2x tint, values
+// above 0.5 blend toward white. _Color is the old port's material-fade extension; the PC
+// shader has only _MainTex, so it defaults to white when the game's program lacks it.
+// Blend state (One OneMinusSrcAlpha / One OneMinusSrcColor) comes from the shader data.
+uniform sampler2D _MainTex;
+#ifdef HAS__Color
+uniform float4 _Color;
+#else
+#define _Color float4(1.0, 1.0, 1.0, 1.0)
+#endif
+
+half4 main(half4 color : COLOR0, float2 texcoord : TEXCOORD0) : COLOR {
+    half4 c = (half4)tex2D(_MainTex, texcoord) * (half4)_Color;
+    half3 tint = color.rgb;
+    half3 low = min(tint, half3(0.5, 0.5, 0.5));
+    half3 high = max(tint - half3(0.5, 0.5, 0.5), half3(0.0, 0.0, 0.0));
+    half3 base = low * (half(2.0) * c.rgb);
+    half3 rgb = base + high * (half(2.0) * (half3(1.0, 1.0, 1.0) - base));
+    half a = c.a * color.a;
+    return half4(rgb * a, a);
+}
