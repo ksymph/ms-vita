@@ -1,0 +1,116 @@
+# Title -> New Game -> character name -> intro scenes -> familiar selection ->
+# familiar name -> KeepersStronghold intro dialogue -> MountainPath_North1
+# (movement, Jump climb, first Blob encounter, combat, reward, egg hatch tutorial,
+# inventory egg hatch -> Blob named) -> TransitionRight autosave.
+#
+# Run with RADICAL_INPUT_SCRIPT=<this file>, RADICAL_RENDER_SHOT=<frames>.
+# Input contract (see docs/radical-plan.md):
+#   Return = Rewired Confirm; Tab = ToggleDirectKeyboardInput; Escape = Cancel;
+#   joystick1 axis 0 = X (right), axis 1 = Y (down!); button 0 = Cross (Jump),
+#   button 7 = Start (Menu). Release the held axis before the tutorial or the
+#   player walks back into TransitionRight and the tutorial loop re-fires.
+#
+# Known stop: the map transition's autosave fails inside BinaryFormatter
+# (see docs/radical-plan.md, "Save/load blocker"), which returns to the title.
+
+frame -1 connect joystick1 "Pad"
+frame 200 tap Return 3
+frame 320 tap Return 3
+frame 450 tap Return 3
+frame 850 tap Tab 3
+frame 950 text "Vita"
+frame 1050 tap Return 3
+frame 1150 tap Return 3
+frame 1500 tap Return 3
+frame 1800 tap Return 3
+frame 2100 tap Return 3
+frame 2400 tap Return 3
+frame 2700 tap Return 3
+frame 3000 tap Return 3
+frame 3300 tap Return 3
+frame 3600 tap Return 3
+frame 3900 tap Return 3
+# Confirm "Selected Familiar" popup and advance intro dialogue.
+frame 4300 tap Return 3
+frame 4500 tap Return 3
+frame 4750 tap Return 3
+frame 5000 tap Return 3
+frame 5300 tap Return 3
+frame 5600 tap Return 3
+frame 5900 tap Return 3
+frame 6200 tap Return 3
+frame 6500 tap Return 3
+frame 6800 tap Return 3
+# Done is selected at 7600; confirm the name, then the Name Wolf? popup.
+frame 8300 tap Return 3
+frame 8600 tap Return 3
+frame 8900 tap Return 3
+frame 9200 tap Return 3
+frame 9500 tap Return 3
+frame 9800 tap Return 3
+frame 10100 tap Return 3
+frame 10400 tap Return 3
+frame 10700 tap Return 3
+frame 11000 tap Return 3
+frame 11300 tap Return 3
+frame 11600 tap Return 3
+frame 11900 tap Return 3
+frame 12200 tap Return 3
+# Hold right (X = axis 0) once we should be in the playable area.
+frame 12300 axis joystick1 0 1.0
+# Climb the ledge: Jump is Cross (joystick1 button 0).
+frame 13800 button joystick1 0 down
+frame 13803 button joystick1 0 up
+frame 14150 button joystick1 0 down
+frame 14153 button joystick1 0 up
+frame 14550 button joystick1 0 down
+frame 14553 button joystick1 0 up
+# Release right once the encounter has started (combat ignores movement).
+frame 14600 axis joystick1 0 0.0
+frame 14950 tap Return 3
+frame 15250 tap Return 3
+frame 15550 tap Return 3
+frame 15850 tap Return 3
+frame 16150 tap Return 3
+frame 16450 tap Return 3
+frame 17200 tap Return 3
+frame 17500 tap Return 3
+frame 17800 tap Return 3
+frame 18100 tap Return 3
+frame 18400 tap Return 3
+frame 18700 tap Return 3
+frame 19000 tap Return 3
+frame 19300 tap Return 3
+frame 19600 tap Return 3
+frame 19900 tap Return 3
+frame 20200 tap Return 3
+frame 20500 tap Return 3
+# Tutorial says open the inventory menu: Menu action = pad Start (button 7).
+frame 22000 button joystick1 7 down
+frame 22003 button joystick1 7 up
+# Menu opened at 22000: choose Inventory, select the Blob Egg, confirm Hatch.
+frame 22400 tap Return 3
+frame 23000 tap Return 3
+frame 23600 tap Return 3
+frame 24300 tap Return 3
+frame 24700 tap Return 3
+frame 25100 tap Return 3
+# Walk right into the now-unlocked TransitionRight to the next map.
+# Hatch complete (Blob named at 25100). Close the inventory and menu with Cancel.
+frame 25500 tap Escape 3
+frame 25900 tap Escape 3
+frame 26300 tap Return 3
+frame 26700 tap Return 3
+frame 27100 tap Return 3
+frame 27500 tap Return 3
+frame 27900 tap Return 3
+frame 28300 tap Return 3
+frame 28700 tap Return 3
+# Walk right into TransitionRight; the map change auto-saves.
+frame 29000 axis joystick1 0 1.0
+frame 30200 axis joystick1 0 0.0
+frame 30500 tap Return 3
+frame 30900 tap Return 3
+frame 31300 tap Return 3
+frame 31700 tap Return 3
+frame 32100 tap Return 3

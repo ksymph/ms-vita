@@ -189,6 +189,29 @@ resolved. Reviewers should check a title that uses custom camera matrices and tr
 
 ---
 
+## 7. `bindings: implement Unity 2018's 3-argument DebugLogHandler.Internal_Log`
+
+- **Branch:** `bindings/debug-log-legacy-overload`
+- **Commit:** `d297f18`
+- **Files:** `runtime/bindings/application.cpp` (+6)
+- **Status:** ready, tiny.
+
+**Problem.** Unity 2018/2019's `Debug.Log` goes through
+`DebugLogHandler.Internal_Log(LogType, string, Object)` — the overload without the `LogOption`
+parameter. It was left to the logging stub, so every `Debug.Log` from the game and from port
+shims was silently dropped. Monster Sanctuary lost ~4,000 messages on the title→first-map route
+(including the Rewired shim's initialisation diagnostics and the
+`SerializationException` behind the save failure).
+
+**Fix.** Implement the legacy 3-argument overload via the existing `debug_message()` path
+(`managed::send_log_callback` included), alongside the 4-argument one.
+
+**Testing.** Monster Sanctuary's title→first-playable-area run now logs the game's Debug output
+(combat, achievements, shim `[ReInput]` lines); before the fix `Internal_Log(LogType, string,
+Object)` was the second-most-called stub (446 calls, all dropped).
+
+---
+
 ## Cross-cutting notes
 
 - Base all upstream branches on current `origin/main` (`884d2bb`) before opening PRs.

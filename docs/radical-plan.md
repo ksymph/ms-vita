@@ -220,11 +220,59 @@ Also in this pass:
 - Custom-projection cameras (tk2dCamera/PixelCamera2D, whose pixel cameras sit off-screen) sort
   transparent draws by projection-space depth rather than the placeholder transform.
 
-Remaining known gaps (next):
+## First playable area verified (2026-12-29)
 
-- Continue past the familiar selection (`Ok`) and test the first playable area: movement, combat
-  trigger, save/load, and the first transition.
-- The runtime stubbed icalls are down to a handful of benign ones across the title/intro route
-  (`DebugLogHandler.Internal_Log`, `BoxCollider` getters, audio pitch/one-shot helpers,
-  `GUIUtility.get_systemCopyBuffer`); implement the log ones next for script diagnostics.
+The scripted route (`docs/routes/title-to-first-area.txt`) now runs title → New Game → name →
+intro scenes → familiar selection and naming → first playable map (`MountainPath_North1`) →
+movement, Jump climb, first Blob encounter and full combat (skills, crits, mana) → Combat Result
+reward (43G, Blob Egg, Small Potion, Copper) → egg-hatch tutorial → in-game Menu → Inventory →
+hatch Blob Egg → name "Blob" → tutorial follow-up → `TransitionRight`.
+Key evidence: `work/verify/play-*.png` (8300 familiar name keyboard, 13600 ledge Jump prompt,
+14200 Player Turn, 14600 combat UI, 18800 reward, 19800 hatch tutorial, 22300 in-game Menu,
+22600 Eggs tab, 23100 Hatch popup, 24000 Hatched: Blob!, 27300/27800 follow-up dialogue,
+29300 saving failed).
+
+Engine fix in this pass (Radical `bindings/debug-log-legacy-overload`, commit `d297f18`):
+Unity 2018/2019's `DebugLogHandler.Internal_Log(LogType, string, Object)` (3-arg, no LogOption)
+was stubbed, so every `Debug.Log` from the game and from the Rewired shim was silently dropped.
+Implementing it surfaced ~4,000 game messages, including the shim initialisation log and the
+combat/achievement messages. `GetSpriteIDMapForGUID` is logged very frequently by the game.
+
+Route notes (not engine bugs):
+
+- `joystick1 axis 1` is Y (down); X (right) is axis 0. Holding axis 0 through the tutorial makes
+  the player walk back into `TransitionRight` after the tutorial's MovePlayerAction(-16) pushes
+  them out, so the `TouchTrigger` chain (753→738→770→783→763→768) re-fires and the tutorial
+  dialogue loops. Release the axis once the encounter has started.
+- The in-game menu is the `Menu` action (pad Start = joystick1 button 7); Inventory opens on the
+  Eggs tab; Cancel is Escape; the egg flow is Egg → Hatch popup → "Hatched: Blob!" → name keyboard
+  (Done) → "Name Blob?" popup. The name keyboard ignores Confirm in direct-input mode.
+
+## Save/load blocker (next)
+
+The first auto-save (`SaveGameManager.SaveGame(true)` on the map transition) fails and returns to
+the title with "Saving failed! There was a corruption with the savegame...":
+
+    InitSavegames exception: System.Runtime.Serialization.SerializationException:
+        Type 'UnityEngine.Vector3' is not marked as serializable.
+    ... LoadSaveGame: End of Stream encountered before parsing was completed.
+
+The game's `SaveGameManager.CreateBinaryFormatter()` attaches a `SurrogateSelector` with
+`Vector3SerializationSurrogate` / `Vector2SerializationSurrogate` (Vector3/Vector2 are not
+`[Serializable]` in Unity 2018.4's managed CoreModule) and `ReferenceableSerializationSurrogate` /
+`MapDataSerializationSurrogate` for game types (they serialize only an `ID` and resolve through
+`WorldData.GetReferenceable(id)`). Radical's dn2cpp BinaryFormatter is intercepted at the
+`BinaryFormatter.Serialize`/`Deserialize` call sites (`tools/dn2cpp-radical/RadicalCallIntrinsics.cs`)
+and emits `dn2cpp_radical_bf_serialize(stream, graph)` — it ignores the formatter instance and its
+`SurrogateSelector`, and `runtime/dn2cpp/dn2cpp_nrbf.cpp` only does metadata field serialization,
+throwing for types without the Serializable flag.
+
+Next: implement `ISerializationSurrogate` support in that NRBF runtime (pass the formatter object
+through the intrinsic; on write call `GetObjectData` into a `SerializationInfo` and write its
+entries under the object's type; on read create the `SerializationInfo`, call `SetObjectData` and
+use its returned object), then re-run to the next map and verify Save & Quit → Continue.
+
+The runtime stubbed icalls are down to a handful of benign ones across this route (`BoxCollider`
+getters, audio pitch/one-shot helpers, `GUIUtility.get_systemCopyBuffer`,
+`Physics2D.defaultPhysicsScene`); `DebugLogHandler.Internal_Log` is now implemented.
 
