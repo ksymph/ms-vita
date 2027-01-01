@@ -139,7 +139,12 @@
     "title": "monster-sanctuary",
     "data": "ux0:radical-data/MSVT00001/Data",
     "platform": "WindowsPlayer",
-    "cg_programs": "cg/cg-programs.txt"
+    "cg_programs": "cg/cg-programs.txt",
+    "env": {
+      "RADICAL_AUDIO_KEEP_COMPRESSED": "1",
+      "RADICAL_AUDIO_PRELOAD": "0",
+      "RADICAL_SCENE_PREWARM": "0"
+    }
   },
   "pass_sources": [
     "passes/*.cs"

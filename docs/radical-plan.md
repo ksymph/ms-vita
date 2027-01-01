@@ -316,11 +316,19 @@ The pack already carries the `vita` section (`MSVT00001`, `ux0:radical-data/MSVT
   --no-physics3d --no-navmesh`) reports **0 Class 1 (Vita-only parity) gaps**; the 21 Class 2
   signature mismatches and 94 Class 3 stubs are identical on PC (pre-existing, mostly
   UnityWebRequest/ParticleSystem/TextMesh/PhysicsScene entries).
-- **Cg** for the three game-specific shaders (`16bitMonsters/BlendVertexColor`,
-  `16bitMonsters/AdditiveVertexColor`, `tk2d/BlendVertexColor`) now lives in `recovered/cg/`
-  (`sprite.vert.cg`, `16bit.frag.cg`, `tk2d-blend.frag.cg`, `cg-programs.txt`), reproducing the
-  recovered PC math with a guarded `_Color` fade. `vita.cg_programs` points at the manifest and
-  the package embeds `cg/`; everything else the game draws is a built-in program.
+- **Cg** for the game-specific shaders now lives in `recovered/cg/` (`sprite.vert.cg`,
+  `16bit.frag.cg`, `tk2d-blend.frag.cg`, `particle-standard-unlit.frag.cg`, `cg-programs.txt`):
+  `16bitMonsters/{Blend,Additive}VertexColor`, `tk2d/BlendVertexColor` (recovered PC math with a
+  guarded `_Color` fade), plus `Particles/Standard Unlit` pass 2 for the serialized
+  `_ALPHABLEND_ON` and no-keyword variants (`albedo = tex * _Color * vertexColor`; alpha kept for
+  `_ALPHABLEND_ON`, else 1; `Default-ParticleSystem` uses it with `_ALPHABLEND_ON`).
+  `vita.cg_programs` points at the manifest and the package embeds `cg/`; everything else the
+  game draws is a built-in program.
+- **Unity 2018 keyword resolution fix**: 2018.4 shaders have no `m_KeywordNames`; their flat
+  `m_KeywordIndices` index the pass `m_NameIndices` map. Radical now interns those names into
+  `ShaderData::keyword_names` (branch `render/unity-2018-shader-keywords`, PR candidate #10 in
+  `docs/upstream-prs.md`), so variant selection picks the material's keyword variant. This is what
+  let `Particles/Standard Unlit` pass 2 match `_ALPHABLEND_ON` instead of logging `keywords: none`.
 - **Local VPK build**: configured against the installed vitasdk (GCC 15.2) and `work/dn2cpp`
   (`RADICAL_VITA_LTO=OFF` for the first build). The `vita_host` Docker image is only needed to run
   in Vita3K, not to compile/link the VPK.
@@ -345,15 +353,26 @@ Findings from the boot:
 - **Memory**: with scene-texture prewarm and audio preload/decompress on, `MainScene` load
   reached 282 MiB C heap and hit `std::bad_alloc` in frame 1. `RADICAL_SCENE_PREWARM=0`,
   `RADICAL_AUDIO_PRELOAD=0`, `RADICAL_AUDIO_KEEP_COMPRESSED=1` drop the peak to 60 MiB. (Same
-  trap the old port recorded: preloaded decoded audio.) The reachable `vita.env` defaults and/or
-  a texture pack are the next step for a player-facing build.
+  trap the old port recorded: preloaded decoded audio.) These three defaults are now in
+  `vita.env` in `recovered/game-pack.json` and emitted into `app0:radical-game.txt` (override via
+  `run.txt` still wins). A rebuilt VPK verified with those `run.txt` overrides removed: the log
+  shows `env RADICAL_AUDIO_KEEP_COMPRESSED=1` / `RADICAL_AUDIO_PRELOAD=0` /
+  `RADICAL_SCENE_PREWARM=0` from the pack, C heap peak 60.0 MiB, `RESULT exit 0`, no `bad_alloc`.
 - **Vita3K readback**: `RADICAL_RENDER_SHOT` returns all-zero pixels on this machine, and
   Radical's own engine probe fails 13 of its readback/clear/stencil/shadow/paletted checks
   identically under Vulkan and OpenGL, lavapipe and the Intel GPU, offscreen and on the display.
   So visual verification here needs the display (or a fixed emulator) rather than screenshots.
-- `Particles/Standard Unlit` pass 2 has no Cg program (logs "draws nothing"); the game's
-  materials may not use it in practice, but it is the one unbuilt-in pass seen at boot.
+- **Particles/Standard Unlit pass 2 Cg**: the boot draw with the keyword fix is
+  `_ALPHABLEND_ON`; `particle-standard-unlit.frag.cg` (with shared `sprite.vert.cg`) covers the
+  `_ALPHABLEND_ON` and no-keyword variants. Both its vertex and fragment programs compile with
+  `libshacccg.suprx` in Vita3K (`shader cache miss ... Particles/Standard Unlit pass 2
+  vertex/fragment (the game's, for _ALPHABLEND_ON)`), and the rebuilt run has 0
+  `drawn with no Cg program` lines. PC run with `--cg-programs recovered/cg/cg-programs.txt`
+  also has no missing-Cg warning for it. `SOFTPARTICLES_ON` / `_ALPHATEST_ON` are not yet
+  implemented (not used by `Default-ParticleSystem`).
 
-Next: run the title → New Game route on the display and compare against the PC captures; carry
-the memory settings into `vita.env`; add a proper texture budget if needed.
+Next: run the title → New Game route on the display and compare against the PC captures; add a
+proper texture budget if needed. The manual check should record what is visible on the display
+at title, New Game → intro, and the first area (`MountainPath_North1`), plus `radical.log`,
+`frames.tsv` and memory/timing lines from the game's `ux0:data/radical-game/MSVT00001/` folder.
 

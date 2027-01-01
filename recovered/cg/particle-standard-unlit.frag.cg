@@ -1,0 +1,26 @@
+// Particles/Standard Unlit pass 2 (ForwardBase) fragment program.
+//
+// The recovered PC math for the variants Monster Sanctuary serializes (Unity 2018.4
+// UnityStandardParticles.cginc, no _NORMALMAP/_EMISSION/_FADING_ON/distortion):
+//     albedo = tex2D(_MainTex, uv) * _Color * vertexColor
+//     result = albedo, with alpha kept for _ALPHABLEND_ON and forced to 1 otherwise.
+//
+// Blend state (_SrcBlend/_DstBlend from the material: SrcAlpha/OneMinusSrcAlpha for
+// Default-ParticleSystem's _ALPHABLEND_ON) comes from the shader data. SOFTPARTICLES_ON and
+// _ALPHATEST_ON are not implemented; the game's only material using this shader is transparent
+// alpha-blended without soft particles.
+uniform sampler2D _MainTex;
+#ifdef HAS__Color
+uniform float4 _Color;
+#else
+#define _Color float4(1.0, 1.0, 1.0, 1.0)
+#endif
+
+half4 main(half4 color : COLOR0, float2 texcoord : TEXCOORD0) : COLOR {
+    half4 c = (half4)tex2D(_MainTex, texcoord) * color * (half4)_Color;
+#ifdef _ALPHABLEND_ON
+    return half4(c.rgb, c.a);
+#else
+    return half4(c.rgb, half(1.0));
+#endif
+}

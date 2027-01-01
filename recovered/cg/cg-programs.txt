@@ -1,9 +1,13 @@
-# Monster Sanctuary's three game-specific shaders (docs/vita-shaders.md). Everything else the
+# Monster Sanctuary's game-specific shaders (docs/vita-shaders.md). Everything else the
 # game draws is a Unity built-in covered by runtime/render/builtin_cg.cpp.
 #
 # 16bitMonsters/{Blend,Additive}VertexColor share the fragment; only their blend state differs,
-# and that comes from the game's shader data.
+# and that comes from the game's shader data. Particles/Standard Unlit's ForwardBase pass
+# (pass 2) uses the same vertex transform/UV/colour pass-through as the sprites; its fragment
+# implements the serialized _ALPHABLEND_ON and no-keyword variants (see the .frag.cg comment).
 radical-cg-programs 1
 program	16bitMonsters/BlendVertexColor	0	-	sprite.vert.cg	16bit.frag.cg
 program	16bitMonsters/AdditiveVertexColor	0	-	sprite.vert.cg	16bit.frag.cg
 program	tk2d/BlendVertexColor	0	-	sprite.vert.cg	tk2d-blend.frag.cg
+program	Particles/Standard Unlit	2	_ALPHABLEND_ON	sprite.vert.cg	particle-standard-unlit.frag.cg
+program	Particles/Standard Unlit	2	-	sprite.vert.cg	particle-standard-unlit.frag.cg

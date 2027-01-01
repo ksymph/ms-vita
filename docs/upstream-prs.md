@@ -285,6 +285,37 @@ to the title screen (`MainScene`), and runs 300 frames to `RESULT exit 0`.
 
 ---
 
+## 10. `render: resolve Unity 2018 shader keyword names through the pass name table`
+
+- **Branch:** `render/unity-2018-shader-keywords` (stacked on `55ecf35`, PR #2's shader commit)
+- **Commit:** `9888274` (`render: resolve Unity 2018 shader keyword names through the pass name table`)
+- **Files:** `runtime/render/shader.cpp` (+30/−12), `tests/render/shader_params_test.cpp` (+56/−0)
+- **Status:** ready; works for Monster Sanctuary; small unit test added.
+
+**Problem.** Unity 2018.4 shaders have no `m_ParsedForm.m_KeywordNames`/`m_KeywordFlags`.
+Subprogram `m_KeywordIndices` are indices into the pass's `m_NameIndices` map (the same table
+subprogram parameter names come from), but `read_stage()` (flat 2018 path) and `read_stage_raw()`
+stored the raw indices without resolving names. `ShaderData::keyword_names` therefore stayed
+empty, `select_variant()` never enabled a material keyword, and variant selection/Cg manifest
+matching picked the no-keyword/fewest-keyword variant for every draw. For Monster Sanctuary's
+`Particles/Standard Unlit` pass 2, the log reported `(keywords: none)` even though the material
+carries `_ALPHABLEND_ON`.
+
+**Fix.** Factor the existing 2020 pass-keyword name interning into `intern_pass_keyword()` and
+use it for flat `m_KeywordIndices` when `!data.has_keyword_space` (keeping shader-wide index
+resolution for newer shaders). This populates `keyword_names`/`keyword_flags` and maps each
+variant's keywords to the interned ids.
+
+**Testing.** New unit test in `tests/render/shader_params_test.cpp` builds a flat Unity 2018
+shader with no `m_KeywordNames`, a pass `m_NameIndices` map (`_MainTex`=19, `_ALPHABLEND_ON`=6)
+and two subprograms per stage, then checks keyword-name interning and that selecting with
+`_ALPHABLEND_ON` picks the keyword variant. `ctest --test-dir build-linux -R
+"shader_params|cg_programs|shader_bindings" --output-on-failure` passes (3/3). Monster Sanctuary
+PC run now logs `Particles/Standard Unlit pass 2 (keywords: _ALPHABLEND_ON)`; Vita3K run compiles
+and uses that variant's Cg program.
+
+---
+
 ## Cross-cutting notes
 
 - Base all upstream branches on current `origin/main` (`884d2bb`) before opening PRs.
